@@ -13,6 +13,7 @@ import {
   parseChallenge,
   parseHello,
   parseHostRequest,
+  parseHostInfo,
   parseHostServerMessage,
   parseSessionInfoList,
   parseWelcome,
@@ -200,5 +201,24 @@ describe('limits from the security review of PR #4', () => {
       const got = [...r1.frames, ...r2.frames].map((f) => new TextDecoder().decode(f.payload));
       assert.deepEqual(got, ['{"a":1}', '{"b":22}']);
     }
+  });
+});
+
+describe('info and drain', () => {
+  it('parse as requests with no arguments', () => {
+    for (const op of ['info', 'drain']) {
+      const ok = parseHostRequest(new TextEncoder().encode(JSON.stringify({ t: 'req', id: 1, op })));
+      assert.deepEqual(ok, { ok: true, value: { id: 1, request: { op } } });
+      assert.equal(parseHostRequest(new TextEncoder().encode(JSON.stringify({ t: 'req', id: 1, op, hostId: 'x' }))).ok, false);
+    }
+  });
+
+  it('parseHostInfo takes exactly the reported fields', () => {
+    const info = { protocol: 'agent-hangar.host.v1', versionId: '0.1.0-0123456789abcdef', instanceId: 'abc_DEF-1', pid: 42, draining: false, sessions: 2, running: 1 };
+    assert.deepEqual(parseHostInfo(info), info);
+    assert.equal(parseHostInfo({ ...info, extra: 1 }), undefined);
+    assert.equal(parseHostInfo({ ...info, versionId: '../x' }), undefined);
+    assert.equal(parseHostInfo({ ...info, pid: 0 }), undefined);
+    assert.equal(parseHostInfo({ ...info, draining: 'no' }), undefined);
   });
 });

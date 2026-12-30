@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const isWindows = process.platform === 'win32';
 // npm and npx are .cmd files on Windows, which Node only runs through a shell. Arguments here are fixed
@@ -20,7 +21,7 @@ const work = mkdtempSync(join(tmpdir(), 'agent-hangar-pack-'));
 try {
   const packed = JSON.parse(run('npm', ['pack', '--json', '--pack-destination', quote(work)], root));
   const files = packed[0].files.map((f) => f.path);
-  for (const required of ['dist/cli/main.js', 'dist/host/main.js', 'npm-shrinkwrap.json', 'package.json', 'LICENSE', 'README.md']) {
+  for (const required of ['dist/cli/main.js', 'dist/host/main.js', 'dist/host/entry.js', 'dist/host/launch.js', 'dist/platform/versions.js', 'npm-shrinkwrap.json', 'package.json', 'LICENSE', 'README.md']) {
     if (!files.includes(required)) throw new Error(`packed tarball is missing ${required}`);
   }
   const tarball = join(work, packed[0].filename);
@@ -49,6 +50,39 @@ try {
   ].join(' ');
   const ptyOut = execFileSync(process.execPath, ['-e', probe], { cwd: app, encoding: 'utf8', timeout: 60_000 }).trim();
   if (!ptyOut.endsWith('pty-ok')) throw new Error(`PTY module check failed: ${ptyOut}`);
+
+  // The installed-copy path (architecture §8.4), from the installed package's own dist: copy the host out of
+  // node_modules, start it detached from the copy, run a program in it, then drain it and see it shut down.
+  const home = join(work, 'home');
+  const dist = join(app, 'node_modules', 'agent-hangar', 'dist');
+  const url = (p) => pathToFileURL(join(dist, p)).href;
+  const copyCheck = `
+    const { installVersion, packageCopyFiles } = await import(${JSON.stringify(url('platform/versions.js'))});
+    const { startHost } = await import(${JSON.stringify(url('host/launch.js'))});
+    const { join } = await import('node:path');
+    const home = ${JSON.stringify(home)};
+    const paths = { state: join(home, 'state'), runtime: join(home, 'run'), config: join(home, 'config') };
+    const copy = installVersion(paths, ${JSON.stringify(version)}, packageCopyFiles());
+    if (copy.hostEntry.includes('node_modules')) throw new Error('host entry still in node_modules: ' + copy.hostEntry);
+    const host = await startHost(paths, { hostEntry: copy.hostEntry, versionId: copy.id });
+    const info = await host.client.info();
+    if (info.versionId !== copy.id) throw new Error('host runs ' + info.versionId);
+    const exited = new Promise((resolve) => host.client.on('exit', resolve));
+    const s = await host.client.spawn({ argv: [process.execPath, '-e', 'process.exit(5)'], cwd: home, env: { ...process.env }, cols: 80, rows: 24 });
+    const exit = await exited;
+    if (exit.exitCode !== 5) throw new Error('exit ' + JSON.stringify(exit));
+    await host.client.drain();
+    await host.client.forget(s.hostId);
+    const end = Date.now() + 10000;
+    const alive = () => { try { process.kill(host.pid, 0); return true; } catch { return false; } };
+    while (alive() && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
+    if (alive()) throw new Error('drained host did not exit');
+    console.log('copy-ok ' + copy.id);
+    process.exit(0);
+  `;
+  mkdirSync(home);
+  const copyOut = execFileSync(process.execPath, ['--input-type=module', '-e', copyCheck], { cwd: app, encoding: 'utf8', timeout: 90_000 }).trim();
+  if (!copyOut.includes('copy-ok')) throw new Error(`installed-copy check failed: ${copyOut}`);
 
   const out = run('npx', ['--no-install', 'agent-hangar', '--version'], app).trim();
   if (out !== version) throw new Error(`installed bin printed "${out}", expected "${version}"`);

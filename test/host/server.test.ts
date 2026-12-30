@@ -217,6 +217,32 @@ describe('sessions', () => {
     await closed;
   });
 
+  it('info reports the copy, draining and counts; drain fires onDrained once the last session is forgotten', async () => {
+    let drained = 0;
+    const own = new HostServer({ backend, secret, versionId: '1.0.0-0123456789abcdef', onDrained: () => drained++ });
+    const at = freshEndpoint();
+    await own.listen(at);
+    try {
+      const c = await HostClient.connect(at, secret);
+      clients.push(c);
+      assert.deepEqual(await c.info(), { protocol: 'agent-hangar.host.v1', versionId: '1.0.0-0123456789abcdef', instanceId: own.instanceId, pid: process.pid, draining: false, sessions: 0, running: 0 });
+      const { hostId } = await c.spawn(spawnReq);
+      await c.drain();
+      assert.deepEqual([(await c.info()).draining, (await c.info()).running], [true, 1]);
+      backend.processes.at(-1)!.exit({ exitCode: 0 });
+      await tick();
+      assert.equal(drained, 0, 'an exited session not yet forgotten keeps the host');
+      await c.forget(hostId);
+      await tick();
+      assert.equal(drained, 1);
+      await c.drain();
+      await tick();
+      assert.equal(drained, 1, 'reported once');
+    } finally {
+      await own.close();
+    }
+  });
+
   it('the endpoint is a lock: a second host cannot listen while the first is up', async () => {
     const second = new HostServer({ backend, secret });
     await assert.rejects(second.listen(endpoint));

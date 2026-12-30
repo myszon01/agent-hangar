@@ -16,11 +16,13 @@ import {
   handshakeProofInput,
   parseAttachResult,
   parseChallenge,
+  parseHostInfo,
   parseHostServerMessage,
   parseSessionInfoList,
   parseWelcome,
   type AttachResult,
   type HostErrorCode,
+  type HostInfo,
   type HostRequest,
   type HostSessionInfo,
   type OutputChunk,
@@ -170,6 +172,17 @@ export class HostClient extends EventEmitter<HostClientEvents> {
     const result = parseSessionInfoList(await this.#request({ op: 'list' }));
     if (result === undefined) throw new Error('bad list result from the session host');
     return result;
+  }
+
+  async info(): Promise<HostInfo> {
+    const result = parseHostInfo(await this.#request({ op: 'info' }));
+    if (result === undefined) throw new Error('bad info result from the session host');
+    return result;
+  }
+
+  /** Asks the host to accept no new sessions and shut down once its sessions have exited and been forgotten. */
+  async drain(): Promise<void> {
+    await this.#request({ op: 'drain' });
   }
 
   async write(hostId: string, data: string): Promise<void> {

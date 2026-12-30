@@ -233,6 +233,8 @@ export interface SpawnRequest {
 export type HostRequest =
   | ({ op: 'spawn' } & SpawnRequest)
   | { op: 'list' }
+  | { op: 'info' }
+  | { op: 'drain' }
   | { op: 'write'; hostId: string; data: string }
   | { op: 'resize'; hostId: string; cols: number; rows: number }
   | { op: 'kill'; hostId: string }
@@ -361,6 +363,8 @@ export function parseHostRequest(payload: Uint8Array): ParseResult<{ id: number;
       return spawn.ok ? { ok: true, value: { id, request: { op, ...spawn.value } } } : spawn;
     }
     case 'list':
+    case 'info':
+    case 'drain':
       return exactKeys(r, ['t', 'id', 'op']) ? { ok: true, value: { id, request: { op } } } : { ok: false, reason: 'unexpected_keys' };
     case 'write': {
       const data = r['data'];
@@ -472,6 +476,29 @@ export function parseSessionInfoList(value: unknown): HostSessionInfo[] | undefi
     out.push(info);
   }
   return out;
+}
+
+/**
+ * What `info` answers: which installed copy the host runs (section 8.4; `unversioned` when started from a
+ * checkout or the npx cache by hand), whether it is draining, and how many sessions it holds.
+ */
+export interface HostInfo {
+  protocol: string;
+  versionId: string;
+  instanceId: string;
+  pid: number;
+  draining: boolean;
+  sessions: number;
+  running: number;
+}
+
+export function parseHostInfo(value: unknown): HostInfo | undefined {
+  if (!isRecord(value) || !exactKeys(value, ['protocol', 'versionId', 'instanceId', 'pid', 'draining', 'sessions', 'running'])) return undefined;
+  const { protocol, versionId, instanceId, pid, draining, sessions, running } = value;
+  if (typeof protocol !== 'string' || protocol.length > 64 || typeof versionId !== 'string' || !/^[0-9A-Za-z.+_-]{1,100}$/.test(versionId)) return undefined;
+  if (typeof instanceId !== 'string' || !/^[0-9A-Za-z_-]{1,64}$/.test(instanceId) || !isInt(pid, 1, 2 ** 32) || typeof draining !== 'boolean') return undefined;
+  if (!isInt(sessions, 0, 100_000) || !isInt(running, 0, 100_000)) return undefined;
+  return { protocol, versionId, instanceId, pid, draining, sessions, running };
 }
 
 export function parseAttachResult(value: unknown): AttachResult | undefined {
