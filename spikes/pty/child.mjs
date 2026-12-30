@@ -22,6 +22,8 @@ if (mode === 'sleep') {
   process.stdout.write('BELL\x07\r\n');
   process.stdout.on('resize', () => process.stdout.write(`${size()}\r\n`));
   let buffer = '';
+  // Raw mode, as real agents use it. On Windows, libuv only reports console resizes while reading raw.
+  if (process.stdin.isTTY) process.stdin.setRawMode(true);
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (chunk) => {
     buffer += chunk;

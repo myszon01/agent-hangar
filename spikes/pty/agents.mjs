@@ -77,6 +77,7 @@ Object.assign(baseEnv, {
   CLAUDE_CONFIG_DIR: join(fakeHome, '.claude'),
   CODEX_HOME: join(fakeHome, '.codex'),
 });
+mkdirSync(baseEnv.CODEX_HOME, { recursive: true });
 
 const bin = (name) => join(dir, 'node_modules', '.bin', win ? `${name}.cmd` : name);
 const quiet = { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1', NO_COLOR: '1', CI: '1' };
