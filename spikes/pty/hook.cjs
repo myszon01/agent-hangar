@@ -8,5 +8,12 @@ try {
 } catch {
   // no stdin
 }
-const record = { event, argv: process.argv.slice(3), stdin, env: { AGENT_HANGAR_SESSION_ID: process.env.AGENT_HANGAR_SESSION_ID ?? null } };
+// MSYSTEM and SHELL tell whether the agent ran this hook through Git Bash (MSYS) or cmd.exe on Windows.
+const env = {
+  AGENT_HANGAR_SESSION_ID: process.env.AGENT_HANGAR_SESSION_ID ?? null,
+  MSYSTEM: process.env.MSYSTEM ?? null,
+  SHELL: process.env.SHELL ?? null,
+  PROMPT: process.env.PROMPT === undefined ? null : 'set',
+};
+const record = { event, argv: process.argv.slice(3), stdin, env };
 fs.writeFileSync(path.join(process.env.SPIKE_HOOK_DIR, `${event}-${Date.now()}-${process.pid}.json`), JSON.stringify(record, null, 2));

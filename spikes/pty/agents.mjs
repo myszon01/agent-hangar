@@ -3,7 +3,7 @@
 // Usage: node agents.mjs <node-pty module spec> <module name>. Prints SPIKE-AGENT lines; always exits 0.
 // Throwaway spike code (docs/spikes/pty.md).
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -113,14 +113,14 @@ for (const file of fired) {
   } catch {
     keys = 'unparsed';
   }
-  emit('hook-fired', { file, event: record.event, sessionEnv: record.env.AGENT_HANGAR_SESSION_ID, payloadKeys: keys, stdinBytes: record.stdin.length });
+  emit('hook-fired', { file, event: record.event, env: record.env, payloadKeys: keys, stdinBytes: record.stdin.length });
   // The payload as a contract-test fixture, with machine paths replaced by placeholders.
   const scrub = (text) => {
     let out = text;
-    for (const [path, name] of [[fakeHome, '<home>'], [dir, '<cwd>']]) {
+    for (const [path, name] of [[realpathSync(fakeHome), '<home>'], [fakeHome, '<home>'], [realpathSync(dir), '<cwd>'], [dir, '<cwd>']]) {
       for (const form of [path, JSON.stringify(path).slice(1, -1), path.replace(/\\/g, '/')]) out = out.split(form).join(name);
     }
-    return out;
+    return out.replace(/projects[\\/]+[^\\/"]+/g, 'projects/<project-slug>');
   };
   emit('fixture', { event: record.event, payload: scrub(record.stdin) });
 }
