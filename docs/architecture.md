@@ -79,7 +79,7 @@ One npm bin with subcommands:
 
 | Command | What it does |
 |---|---|
-| `agent-hangar` / `agent-hangar start` | Starts the coordinator in the foreground (or attaches to a running one), starts the session host if none is running, prints and opens the dashboard URL. |
+| `agent-hangar` / `agent-hangar start` | Starts the coordinator in the foreground (or attaches to a running one), starts the session host if none is running, and opens the dashboard through a `0600` launcher file ([5.6](#56-dashboard-authentication)). The URL it prints carries no code or credential. |
 | `agent-hangar notify <agent>:<event>` | The hook entry point. Reads the session from the environment, posts one event, exits 0. Never prints to stdout. See [6.2](#62-the-notify-cli). |
 | `agent-hangar host` | Runs the session host daemon (normally started by the coordinator, detached). |
 | `agent-hangar open` | Mints a one-time launch code and opens the dashboard in a new tab ([5.6](#56-dashboard-authentication)). |
@@ -244,9 +244,9 @@ does not leak it.
    Live sessions with metadata are re-registered; live sessions without metadata are shown as "unknown
    session" (adoptable, never killed automatically); metadata without a live session becomes a dead session
    that can be resumed.
-5. It writes `coordinator.json` atomically, mints a **one-time launch code** and opens
-   `http://127.0.0.1:<port>/#code=<launch-code>` (also printed). The URL never contains a long-lived credential:
-   the code is single-use and expires after 60 s ([5.6](#56-dashboard-authentication)).
+5. It writes `coordinator.json` atomically, mints a **one-time launch code** with the control secret, writes it
+   into a `0600` launcher file and opens that file, never a code-bearing URL ([5.6](#56-dashboard-authentication)).
+   It prints only the plain `http://127.0.0.1:<port>/` URL, with no code.
 
 ### 4.2 Launch
 
@@ -382,7 +382,10 @@ is from another instance or older than the buffer, the server sends a single `re
     Until then it sends nothing, queues no output for the socket and accepts no other frame. A wrong or late
     credential closes with 1008; an unknown session, after valid auth, closes with 4404.
   - **Cap on unauthenticated sockets**: at most 16 concurrent sockets that haven't authenticated yet (further
-    upgrades get `503`), each closed after the 5 s deadline.
+    upgrades get `503`). Each is closed as soon as its first frame isn't a valid auth frame, and otherwise after
+    the 5 s deadline. **Accepted availability risk**: another local user who reconnects in a loop can still keep
+    the slots full and delay the dashboard's terminal connections. That costs availability only, never
+    confidentiality or control; the server logs it, and the user can restart on another port.
 - **Size limit before parsing**: the `ws` server is created with `maxPayload: 64 KiB`, so an oversized message
   is refused while it is still arriving rather than after buffering (the `ws` default is 100 MiB). The frame
   validator's limits apply on top.
@@ -439,10 +442,18 @@ or an agent's own dev server. Any of them could replay it with a forged `Origin`
    client. Single use alone would only reveal that theft afterwards. Instead the CLI writes a **launcher page**,
    `<runtime>/open-<random>.html` (`0600`, in the user-only runtime directory), containing a small script that
    does `location.replace("http://127.0.0.1:<port>/#code=<code>")`, and opens *that file* (`file://…`) with the
-   system opener. Only the file path is in argv (the Jupyter approach). The file is deleted when the code is
-   exchanged or expires. The CLI also prints the plain dashboard URL **without** a code. If the browser can't be
-   opened (headless or SSH), `agent-hangar open --print` prints the code-bearing URL to the user's own terminal
-   on request, warning that it is valid for 60 s.
+   system opener. Only the file path is in argv (the Jupyter approach). The CLI also prints the plain dashboard
+   URL **without** a code.
+   - **Who deletes the file**: the coordinator, not the CLI, which may already have exited. It deletes the file
+     when the code is exchanged or expires (60 s), and on start it sweeps any stale `open-*.html` left in the
+     runtime directory.
+   - **Confined browsers**: Snap and Flatpak browsers (the default Firefox on Ubuntu is a snap) often can't read
+     files under `$XDG_RUNTIME_DIR` or in hidden home directories. If the coordinator sees no exchange within a few
+     seconds of opening the file, the CLI says so and suggests `agent-hangar open --print`. `doctor` also detects a
+     snap or Flatpak default browser.
+   - **`--print`**: for headless, SSH or confined-browser setups, `agent-hangar open --print` prints the
+     code-bearing URL to the user's own terminal on request, warning that it is valid for 60 s and is then in
+     the scrollback.
 3. **Exchange, atomically**: the SPA immediately calls `POST /api/auth/exchange {"code":…}` (Host and Origin
    checked). The coordinator looks the code up and **deletes it in the same synchronous step, before any
    `await`**, so two concurrent exchanges can't both win; the loser gets `401`. The SPA receives a **dashboard
@@ -1044,6 +1055,7 @@ Tracked here until each lands in the step named:
 | A fake agent that emits hooks like a real one, for end-to-end tests. | 4 / 5 |
 | A browser-level UI test (Playwright against the built SPA); also checks the CSP against xterm.js style injection. | 5 / 8 |
 | Spike: check whether Claude Code subagents share the parent's `session_id` in hook payloads (affects the child-attribution rules in [2.7](#27-where-the-later-services-live)). | 1.5 |
+| Code and tests for the conversation-ID validators and the per-target hook command encoders ([6.11](#611-conversation-references-are-untrusted), [10](#10-platform-notes)). | 5 / 7 |
 | Pin GitHub Actions to commit SHAs instead of `@v5` tags. Not done in PR #1: this session's GitHub access is limited to our own repositories, so it can't look up the upstream SHAs; do it with Dependabot (or a session that can read `actions/*`). | 2 |
 | Align with `hangar-plan/1` once hangar-crew's review settles: a `.hangar/runs/<plan-id>.jsonl` reader, interventions and decisions, per-task assignees and worktrees, the approval digest, and an undo mechanism. | v0.3 |
 

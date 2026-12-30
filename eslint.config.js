@@ -33,19 +33,21 @@ export default tseslint.config(
       ],
       'no-restricted-properties': [
         'error',
-        ...['process', 'Buffer', 'require', 'global', 'setImmediate'].map((property) => ({
+        ...['process', 'Buffer', 'require', 'global', 'setImmediate', 'eval', 'Function'].map((property) => ({
           object: 'globalThis',
           property,
           message: 'src/protocol must stay free of Node APIs.',
         })),
       ],
+      'no-eval': 'error',
+      'no-new-func': 'error',
       'no-restricted-syntax': [
         'error',
         { selector: 'ImportExpression', message: 'No dynamic imports in src/protocol: it must stay free of Node APIs.' },
       ],
       'no-restricted-globals': [
         'error',
-        ...['process', 'Buffer', 'require', 'module', '__dirname', '__filename', 'global', 'setImmediate'].map((name) => ({
+        ...['process', 'Buffer', 'require', 'module', '__dirname', '__filename', 'global', 'setImmediate', 'eval'].map((name) => ({
           name,
           message: 'src/protocol must stay free of Node APIs (it is shared with the dashboard).',
         })),
