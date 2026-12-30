@@ -97,8 +97,12 @@ function invokedDirectly(): boolean {
 }
 
 if (invokedDirectly()) {
-  process.exitCode = await runAsync(process.argv.slice(2), {
+  const argv = process.argv.slice(2);
+  const code = await runAsync(argv, {
     out: (text) => process.stdout.write(text),
     err: (text) => process.stderr.write(text),
   });
+  // The host has shut its sessions down by now; exit even if a native handle (a PTY's) still holds the loop.
+  if (argv[0] === 'host') process.exit(code);
+  process.exitCode = code;
 }

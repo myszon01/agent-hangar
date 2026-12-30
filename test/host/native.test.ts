@@ -19,6 +19,15 @@ import { parseProcStat } from '../../src/platform/process.ts';
 const CHILD = fileURLToPath(new URL('./fixtures/child.mjs', import.meta.url));
 const root = mkdtempSync(path.join(tmpdir(), 'ah-native-'));
 after(() => rmSync(root, { recursive: true, force: true }));
+// Diagnostics: if anything beyond what was active at the start still holds the event loop after the tests (and
+// the PTY module's one-second flush), name it in the CI log.
+const baseline = process.getActiveResourcesInfo();
+after(async () => {
+  await new Promise((r) => setTimeout(r, 2500).unref());
+  const left = [...process.getActiveResourcesInfo()];
+  for (const r of baseline) left.splice(left.indexOf(r), left.includes(r) ? 1 : 0);
+  if (left.length > 0) console.error(`native.test.ts: still active after the tests: ${left.join(', ')}`);
+});
 const win = process.platform === 'win32';
 
 let server: HostServer;

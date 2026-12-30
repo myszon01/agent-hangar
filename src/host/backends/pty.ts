@@ -68,11 +68,36 @@ function loadPty(): PtyModule {
   }
 }
 
+/** Internals of the Windows terminal used by releaseConoutWorker (pinned version 0.15.0). */
+interface WindowsPtyInternals {
+  _agent?: { _conoutSocketWorker?: { dispose?: () => void } };
+}
+
+/**
+ * On Windows the module reads ConPTY output in a worker thread, which it terminates only from `kill()`. After a
+ * program exits on its own, nothing does, and the thread keeps the host's event loop alive. `kill()` after exit
+ * is not safe: it signals the PIDs that were on the console, which Windows may already have reused. So we
+ * dispose just the worker, after the module's own one-second data flush. Checked against 0.15.0; a version bump
+ * must re-check it (docs/spikes/pty.md, "Supply chain").
+ */
+function releaseConoutWorker(pty: PtyProcess): void {
+  try {
+    (pty as unknown as WindowsPtyInternals)._agent?._conoutSocketWorker?.dispose?.();
+  } catch {
+    // Already disposed.
+  }
+}
+
 class PtyBackendProcess implements BackendProcess {
   readonly #pty: PtyProcess;
 
   constructor(pty: PtyProcess) {
     this.#pty = pty;
+    if (process.platform === 'win32') {
+      pty.onExit(() => {
+        setTimeout(() => releaseConoutWorker(pty), 1500).unref();
+      });
+    }
   }
 
   get pid(): number {
