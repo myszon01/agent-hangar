@@ -126,7 +126,8 @@ export function classifyCommand(command: string): RiskTier {
 
 interface Segment {
   words: string[];
-  redirectsOutput: boolean;
+  /** Files written by `>`/`>>` redirects (`/dev/null` excluded). */
+  outputs: string[];
 }
 
 /**
@@ -139,12 +140,12 @@ function splitSegments(command: string): Segment[] | undefined {
   let words: string[] = [];
   let word = '';
   let inWord = false;
-  let redirectsOutput = false;
+  let outputs: string[] = [];
   let pending: 'out' | 'in' | undefined;
   const endWord = () => {
     if (!inWord) return;
     if (pending === 'out') {
-      if (word !== '/dev/null') redirectsOutput = true;
+      if (word !== '/dev/null') outputs.push(word);
     } else if (pending === undefined) words.push(word);
     pending = undefined;
     word = '';
@@ -153,9 +154,9 @@ function splitSegments(command: string): Segment[] | undefined {
   const endSegment = () => {
     endWord();
     if (pending === 'out') return false; // `cmd >` with no target
-    if (words.length > 0 || redirectsOutput) segments.push({ words, redirectsOutput });
+    if (words.length > 0 || outputs.length > 0) segments.push({ words, outputs });
     words = [];
-    redirectsOutput = false;
+    outputs = [];
     pending = undefined;
     return true;
   };
@@ -212,31 +213,65 @@ function splitSegments(command: string): Segment[] | undefined {
   return segments;
 }
 
-const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const ENV_ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
+/**
+ * Environment prefixes that can't change what a program runs. Anything else (`GIT_PAGER=…`, `LD_PRELOAD=…`,
+ * `PATH=…`, `NODE_OPTIONS=…`) can, so it makes the command `unknown`.
+ */
+const SAFE_ENV = new Set(['CI', 'NODE_ENV', 'FORCE_COLOR', 'NO_COLOR', 'TZ', 'LANG', 'LC_ALL']);
+
+/**
+ * A write target we can call local: a relative path with no `..` segment, no home or variable expansion and no
+ * glob, so it stays inside the session's cwd. Anything else is `unknown` (the Write tool rule, for shell writes).
+ */
+function isLocalTarget(path: string): boolean {
+  if (path === '' || path.startsWith('-') || path.startsWith('/') || path.startsWith('~') || path.startsWith('\\')) return false;
+  if (/^[A-Za-z]:/.test(path) || /[$*?[\]{}~`]/.test(path)) return false;
+  return !path.replace(/\\/g, '/').split('/').some((segment) => segment === '..');
+}
+
+function writesTo(targets: readonly string[]): RiskTier {
+  if (targets.length === 0) return 'unknown';
+  return targets.every(isLocalTarget) ? 'writes-local' : 'unknown';
+}
 
 const READ_ONLY_PROGRAMS = new Set([
-  'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'pwd', 'echo', 'printf', 'which', 'type',
-  'whoami', 'date', 'file', 'stat', 'du', 'df', 'tree', 'less', 'more', 'diff', 'cmp', 'sort', 'uniq', 'cut', 'tr',
-  'basename', 'dirname', 'realpath', 'readlink', 'true', 'false', 'test', '[', 'printenv', 'uname', 'jq',
-  'sha256sum', 'shasum', 'md5sum', 'nl', 'column', 'fd',
+  'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'pwd', 'echo', 'printf', 'which', 'type', 'whoami',
+  'date', 'stat', 'du', 'df', 'diff', 'cmp', 'cut', 'tr', 'basename', 'dirname', 'realpath', 'readlink', 'true',
+  'false', 'test', '[', 'printenv', 'uname', 'jq', 'sha256sum', 'shasum', 'md5sum', 'nl', 'column',
 ]);
-const LOCAL_WRITE_PROGRAMS = new Set(['mkdir', 'touch', 'cp', 'mv', 'ln', 'chmod', 'tee', 'tsc', 'eslint', 'prettier']);
+/** Programs that write only to the operands they are given. Every operand must be a local target. */
+const OPERAND_WRITERS = new Set(['mkdir', 'touch', 'cp', 'mv', 'ln', 'tee']);
 const DESTRUCTIVE_PROGRAMS = new Set(['rm', 'rmdir', 'unlink', 'shred', 'dd', 'mkfs', 'truncate', 'wipefs', 'del', 'rd']);
 const REMOTE_PROGRAMS = new Set([
-  'curl', 'wget', 'ssh', 'scp', 'rsync', 'sftp', 'ftp', 'nc', 'gh', 'aws', 'gcloud', 'az', 'helm',
+  'curl', 'wget', 'ssh', 'scp', 'rsync', 'sftp', 'ftp', 'nc', 'gh', 'aws', 'gcloud', 'az', 'helm', 'kubectl',
   'heroku', 'vercel', 'netlify', 'fly', 'flyctl',
 ]);
-/** Programs that run arbitrary other programs or code: their effect is unknowable here. */
-const WRAPPERS = new Set(['sudo', 'doas', 'su', 'env', 'command', 'builtin', 'xargs', 'nohup', 'time', 'timeout', 'nice', 'watch', 'sh', 'bash', 'zsh', 'fish', 'pwsh', 'powershell', 'cmd', 'node', 'python', 'python3', 'ruby', 'perl', 'deno', 'bun', 'npx', 'pnpx', 'make', 'awk', 'docker', 'ssh-agent']);
+/** A word that, anywhere in a remote CLI's arguments, makes it destructive (`gh repo delete`, `aws s3 rb`, …). */
+const DESTRUCTIVE_REMOTE_WORD = /^(delete|destroy|rb|rm|remove|uninstall|terminate|drain|purge|replace|DELETE)$|^(delete|terminate|remove)-/;
+/**
+ * Programs that run other programs or code, or load code from config (sudo, interpreters, build tools,
+ * linters and formatters with JS configs, `fd -x`): their effect is not visible here.
+ */
+const WRAPPERS = new Set([
+  'sudo', 'doas', 'su', 'env', 'command', 'builtin', 'xargs', 'nohup', 'time', 'timeout', 'nice', 'watch', 'sh', 'bash',
+  'zsh', 'fish', 'pwsh', 'powershell', 'cmd', 'node', 'python', 'python3', 'ruby', 'perl', 'deno', 'bun', 'npx', 'pnpx',
+  'make', 'awk', 'docker', 'ssh-agent', 'eslint', 'prettier', 'fd', 'less', 'more', 'file', 'tree', 'ag',
+]);
 
 function classifySegment(segment: Segment): RiskTier {
   const words = [...segment.words];
-  while (words.length > 0 && ENV_ASSIGNMENT.test(words[0]!)) words.shift();
-  if (words.length === 0) return segment.redirectsOutput ? 'writes-local' : 'read-only';
+  while (words.length > 0) {
+    const assignment = ENV_ASSIGNMENT.exec(words[0]!);
+    if (assignment === null) break;
+    if (!SAFE_ENV.has(assignment[1]!) || /[$`]/.test(assignment[2]!)) return 'unknown';
+    words.shift();
+  }
+  const redirect: RiskTier = segment.outputs.length === 0 ? 'read-only' : writesTo(segment.outputs);
+  if (words.length === 0) return redirect;
   const program = basename(words[0]!);
   const args = words.slice(1);
-  const base = classifyProgram(program, args);
-  return segment.redirectsOutput ? maxRisk(base, 'writes-local') : base;
+  return maxRisk(classifyProgram(program, args), redirect);
 }
 
 function basename(word: string): string {
@@ -244,49 +279,96 @@ function basename(word: string): string {
   return (parts[parts.length - 1] ?? '').toLowerCase().replace(/\.(exe|cmd|bat)$/, '');
 }
 
+const operands = (args: readonly string[]) => args.filter((a) => !a.startsWith('-'));
+
 function classifyProgram(program: string, args: string[]): RiskTier {
-  if (program === 'git') return classifyGit(args);
-  if (program === 'npm' || program === 'pnpm' || program === 'yarn') return classifyPackageManager(args);
-  if (program === 'find') return classifyFind(args);
-  if (program === 'sed') return classifySed(args);
-  if (program === 'kubectl') return classifyKubectl(args);
-  if (program === 'terraform' || program === 'tofu') return classifyTerraform(args);
+  switch (program) {
+    case 'git':
+      return classifyGit(args);
+    case 'npm':
+    case 'pnpm':
+    case 'yarn':
+      return classifyPackageManager(args);
+    case 'find':
+      return classifyFind(args);
+    case 'terraform':
+    case 'tofu':
+      return classifyTerraform(args);
+    case 'sed':
+      return classifySed(args);
+    case 'rg':
+      // --pre runs a program on every file; --pre-glob only narrows it.
+      return args.some((a) => a === '--pre' || a.startsWith('--pre=') || a.startsWith('--pre-glob')) ? 'unknown' : 'read-only';
+    case 'sort':
+      return args.some((a) => a === '-o' || /^-[A-Za-z]*o/.test(a) || a.startsWith('--output') || a.startsWith('--compress-program')) ? 'unknown' : 'read-only';
+    case 'uniq': {
+      // `uniq input output` writes its second operand.
+      const files = operands(args);
+      return files.length >= 2 ? writesTo(files.slice(1)) : 'read-only';
+    }
+    case 'chmod':
+      // The first operand is the mode.
+      return writesTo(operands(args).slice(1));
+    case 'tsc':
+      return args.some((a) => a.startsWith('--outDir') || a.startsWith('--outFile') || a === '-p' || a.startsWith('--project')) ? 'unknown' : 'writes-local';
+  }
   if (DESTRUCTIVE_PROGRAMS.has(program)) return 'destructive';
   if (READ_ONLY_PROGRAMS.has(program)) return 'read-only';
-  if (LOCAL_WRITE_PROGRAMS.has(program)) return 'writes-local';
-  if (REMOTE_PROGRAMS.has(program)) return 'touches-remote';
-  if (WRAPPERS.has(program)) return 'unknown'; // runs other code: its effect is not visible here
+  if (OPERAND_WRITERS.has(program)) return writesTo(operands(args));
+  if (REMOTE_PROGRAMS.has(program)) return args.some((a) => DESTRUCTIVE_REMOTE_WORD.test(a)) ? 'destructive' : 'touches-remote';
+  if (WRAPPERS.has(program)) return 'unknown';
   return 'unknown';
 }
 
-function hasFlag(args: string[], ...flags: string[]): boolean {
+function hasFlag(args: readonly string[], ...flags: string[]): boolean {
   return args.some((a) => flags.includes(a) || flags.some((f) => f.startsWith('--') && a.startsWith(`${f}=`)));
 }
 
-function hasShortFlag(args: string[], letter: string): boolean {
+function hasShortFlag(args: readonly string[], letter: string): boolean {
   return args.some((a) => /^-[A-Za-z]+$/.test(a) && a.includes(letter));
 }
 
-/** Drops git's global options (`-C <dir>`, `-c k=v`, `--no-pager`, …) and returns the subcommand and its args. */
-function gitSubcommand(args: string[]): { sub: string; rest: string[] } | undefined {
+/**
+ * Git's global options. `-c`, `--config-env` and `--exec-path` can point git at any program (a pager, an
+ * alias, an editor), so they make the command `unknown`. `-C <dir>` moves git out of the cwd: only read-only
+ * commands keep their tier with it. Note: hooks and config already in the repository can also run programs; the
+ * classifier can't see them, which is one more reason it only labels and never approves.
+ */
+function gitSubcommand(args: string[]): { sub: string; rest: string[]; elsewhere: boolean } | undefined {
   let i = 0;
+  let elsewhere = false;
   while (i < args.length) {
     const a = args[i]!;
-    if (a === '-C' || a === '-c' || a === '--git-dir' || a === '--work-tree' || a === '--namespace') i += 2;
-    else if (a.startsWith('--git-dir=') || a.startsWith('--work-tree=') || a === '--no-pager' || a === '-P' || a === '--bare') i += 1;
+    if (a === '-c' || a.startsWith('--config-env') || a.startsWith('--exec-path') || a.startsWith('-c')) return undefined;
+    if (a === '-C' || a === '--git-dir' || a === '--work-tree' || a === '--namespace') {
+      elsewhere = true;
+      i += 2;
+    } else if (a.startsWith('--git-dir=') || a.startsWith('--work-tree=')) {
+      elsewhere = true;
+      i += 1;
+    } else if (a === '--no-pager' || a === '-P' || a === '--bare') i += 1;
     else if (a.startsWith('-')) return undefined;
-    else return { sub: a, rest: args.slice(i + 1) };
+    else return { sub: a, rest: args.slice(i + 1), elsewhere };
   }
   return undefined;
 }
 
-const GIT_READ = new Set(['status', 'log', 'diff', 'show', 'blame', 'rev-parse', 'ls-files', 'ls-tree', 'describe', 'shortlog', 'grep', 'reflog', 'cat-file', 'merge-base', 'rev-list', 'whatchanged']);
-const GIT_LOCAL = new Set(['add', 'commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'fetch', 'pull', 'init', 'mv', 'am', 'apply', 'notes', 'bisect']);
+const GIT_READ = new Set(['status', 'log', 'diff', 'show', 'blame', 'rev-parse', 'ls-files', 'ls-tree', 'describe', 'shortlog', 'grep', 'cat-file', 'merge-base', 'rev-list', 'whatchanged']);
+const GIT_LOCAL = new Set(['add', 'commit', 'merge', 'cherry-pick', 'revert', 'fetch', 'pull', 'init', 'mv', 'am', 'apply', 'notes']);
+/** Options that make otherwise read-only git commands run a program or write a file. */
+const GIT_RUNS_OR_WRITES = ['--output', '-o', '-O', '--open-files-in-pager', '--ext-diff', '--exec', '-x', '--upload-pack', '--receive-pack', '--exec-path'];
 
 function classifyGit(args: string[]): RiskTier {
   const parsed = gitSubcommand(args);
   if (parsed === undefined) return 'unknown';
-  const { sub, rest } = parsed;
+  const tier = classifyGitSubcommand(parsed.sub, parsed.rest);
+  return parsed.elsewhere && tier !== 'read-only' ? 'unknown' : tier;
+}
+
+function classifyGitSubcommand(sub: string, rest: string[]): RiskTier {
+  if (rest.some((a) => GIT_RUNS_OR_WRITES.some((flag) => a === flag || a.startsWith(`${flag}=`) || (flag.length === 2 && a.startsWith(flag) && !a.startsWith('--'))))) {
+    return 'unknown';
+  }
   if (GIT_READ.has(sub)) return 'read-only';
   switch (sub) {
     case 'push':
@@ -312,56 +394,70 @@ function classifyGit(args: string[]): RiskTier {
     case 'stash':
       if (rest[0] === 'drop' || rest[0] === 'clear') return 'destructive';
       return rest[0] === 'list' || rest[0] === 'show' ? 'read-only' : 'writes-local';
+    case 'reflog':
+      if (rest[0] === 'expire' || rest[0] === 'delete') return 'destructive';
+      return rest.length === 0 || rest[0] === 'show' || rest[0] === 'exists' ? 'read-only' : 'unknown';
     case 'worktree':
       if (rest[0] === 'remove' || rest[0] === 'prune') return 'destructive';
       return rest[0] === 'list' ? 'read-only' : 'writes-local';
     case 'remote':
       return rest.length === 0 || (rest.length === 1 && rest[0] === '-v') ? 'read-only' : 'writes-local';
     case 'config':
-      return hasFlag(rest, '--get', '--list', '--get-all') || hasShortFlag(rest, 'l') ? 'read-only' : 'writes-local';
+      // Writing config can install a pager, alias or hook path that runs later.
+      return hasFlag(rest, '--get', '--list', '--get-all') || hasShortFlag(rest, 'l') ? 'read-only' : 'unknown';
+    case 'rebase':
+      return 'writes-local'; // `-x/--exec` is caught above
+    case 'bisect':
+      return rest[0] === 'run' ? 'unknown' : 'writes-local';
     default:
       return GIT_LOCAL.has(sub) ? 'writes-local' : 'unknown';
   }
 }
 
+/**
+ * Package managers. Anything that can run lifecycle or package scripts (install, ci, add, update, run, test,
+ * start, exec, pack, rebuild, link) runs arbitrary code, so it is `unknown`.
+ */
 function classifyPackageManager(args: string[]): RiskTier {
   const sub = args.find((a) => !a.startsWith('-'));
   if (sub === undefined) return 'unknown';
   if (sub === 'publish' || sub === 'deprecate' || sub === 'dist-tag' || sub === 'owner' || sub === 'login' || sub === 'adduser') return 'touches-remote';
   if (sub === 'unpublish') return 'destructive';
-  if (sub === 'config') return args.includes('set') || args.includes('delete') ? 'writes-local' : 'read-only';
-  if (['ls', 'list', 'view', 'info', 'outdated', 'why', 'explain', 'audit', 'help'].includes(sub)) return args.includes('fix') ? 'writes-local' : 'read-only';
-  if (['install', 'i', 'ci', 'add', 'remove', 'uninstall', 'rm', 'update', 'up', 'upgrade', 'test', 't', 'run', 'run-script', 'build', 'exec', 'dedupe', 'prune', 'pack', 'link', 'start'].includes(sub)) return 'writes-local';
+  if (sub === 'config') return args.includes('set') || args.includes('delete') ? 'unknown' : 'read-only';
+  if (['ls', 'list', 'view', 'info', 'outdated', 'why', 'explain', 'help'].includes(sub)) return 'read-only';
+  if (sub === 'audit') return args.includes('fix') ? 'unknown' : 'read-only';
+  if (['remove', 'uninstall', 'rm', 'un', 'prune', 'dedupe'].includes(sub)) return 'writes-local';
   return 'unknown';
 }
 
-/** `sed` is read-only only for a plain substitution or print script; `-i` edits files; `w`/`e` can't be told apart. */
+/** `sed` is read-only only for a plain substitution or print script; in-place edits write their operands. */
 function classifySed(args: string[]): RiskTier {
-  if (args.some((a) => a.startsWith('-i') || a.startsWith('--in-place'))) return 'writes-local';
+  const inPlace = args.some((a) => a.startsWith('--in-place') || (/^-[A-Za-z]/.test(a) && !a.startsWith('--') && a.slice(1).includes('i')));
   if (args.some((a) => a === '-e' || a === '-f' || a.startsWith('--expression') || a.startsWith('--file'))) return 'unknown';
-  const script = args.find((a) => !a.startsWith('-'));
+  const [script, ...files] = operands(args);
   if (script === undefined) return 'unknown';
   const substitution = /^s(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[gip0-9]*$/.test(script);
   const print = /^[0-9,$]*[pd]$/.test(script) || /^\/[^/]*\/[pd]$/.test(script);
-  return substitution || print ? 'read-only' : 'unknown';
+  if (!substitution && !print) return 'unknown';
+  return inPlace ? writesTo(files) : 'read-only';
 }
 
 function classifyFind(args: string[]): RiskTier {
   if (args.includes('-delete')) return 'destructive';
-  if (args.some((a) => a === '-exec' || a === '-execdir' || a === '-ok' || a === '-okdir' || a === '-fprint' || a === '-fprintf' || a === '-fls')) return 'unknown';
-  return 'read-only';
-}
-
-function classifyKubectl(args: string[]): RiskTier {
-  const sub = args.find((a) => !a.startsWith('-'));
-  if (sub === 'delete' || sub === 'drain' || sub === 'replace') return 'destructive';
-  return 'touches-remote';
+  if (args.some((a) => a === '-exec' || a === '-execdir' || a === '-ok' || a === '-okdir')) return 'unknown';
+  const outputs: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '-fprint' || args[i] === '-fprint0' || args[i] === '-fls') outputs.push(args[i + 1] ?? '');
+    if (args[i] === '-fprintf') outputs.push(args[i + 1] ?? '');
+  }
+  return outputs.length > 0 ? writesTo(outputs) : 'read-only';
 }
 
 function classifyTerraform(args: string[]): RiskTier {
   const sub = args.find((a) => !a.startsWith('-'));
   if (sub === 'destroy' || (sub === 'apply' && args.includes('-destroy'))) return 'destructive';
   if (sub === 'state' && (args.includes('rm') || args.includes('push'))) return 'destructive';
-  if (sub === 'fmt' || sub === 'validate' || sub === 'version') return sub === 'fmt' ? 'writes-local' : 'read-only';
+  if (sub === 'validate' || sub === 'version') return 'read-only';
+  if (sub === 'fmt') return 'writes-local';
   return 'touches-remote';
 }

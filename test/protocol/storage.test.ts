@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   STORAGE_LIMITS,
+  fitInboxFile,
   loadGroupsFile,
   loadInboxFile,
   loadSessionsFile,
@@ -30,6 +31,15 @@ describe('envelope', () => {
     assert.deepEqual(loadSessionsFile('[]'), { ok: false, reason: 'not_object' });
     assert.deepEqual(loadSessionsFile('{"sessions":[{"__proto__":{"x":1}}]}'), { ok: false, reason: 'forbidden_key' });
     assert.deepEqual(loadSessionsFile('{"schemaVersion":2,"sessions":[]}'), { ok: false, reason: 'future_schema' });
+  });
+
+  it('requires an integer schemaVersion, except in hand-written settings', () => {
+    assert.deepEqual(loadSessionsFile('{"sessions":[]}'), { ok: false, reason: 'bad_schema' });
+    assert.deepEqual(loadSessionsFile('{"schemaVersion":"1","sessions":[]}'), { ok: false, reason: 'bad_schema' });
+    assert.deepEqual(loadGroupsFile('{"schemaVersion":0}'), { ok: false, reason: 'bad_schema' });
+    assert.deepEqual(loadInboxFile('{"schemaVersion":1.5,"items":[]}'), { ok: false, reason: 'bad_schema' });
+    assert.deepEqual(loadSettingsFile('{"maxSessions":10}'), { ok: true, value: { schemaVersion: 1, maxSessions: 10 }, dropped: 0 });
+    assert.deepEqual(loadSettingsFile('{"schemaVersion":"x"}'), { ok: false, reason: 'bad_schema' });
   });
 
   it('counts multi-byte characters against the limit', () => {
@@ -84,6 +94,44 @@ describe('sessions.json', () => {
     if (!first.ok) return;
     const again = loadSessionsFile(serializeStoredFile(first.value));
     assert.deepEqual(again, { ok: true, value: first.value, dropped: 0 });
+  });
+});
+
+describe('fitInboxFile', () => {
+  const item = (n: number, resolved: boolean) => ({
+    id: `i_01JH${String(n).padStart(22, '0')}`,
+    sessionId: S1,
+    kind: 'question' as const,
+    title: `q${n}`,
+    detail: { text: 'x'.repeat(4000) },
+    risk: 'unknown' as const,
+    confidence: 'hook' as const,
+    createdAt: new Date(Date.UTC(2026, 11, 30) + n * 1000).toISOString(),
+    stale: false,
+    ...(resolved && { resolution: { outcome: 'dismissed' as const, resolvedBy: { principal: 'local-owner', via: 'desktop' as const }, at: new Date(Date.UTC(2026, 11, 30) + n * 1000).toISOString() } }),
+  });
+
+  it('keeps a file that fits as it is', () => {
+    const file = { schemaVersion: 1 as const, lifecycle: {}, items: [item(1, false)] };
+    assert.deepEqual(fitInboxFile(file), { file, droppedResolved: 0, shortened: 0, droppedOpen: 0 });
+  });
+
+  it('drops the oldest resolved items first, so the file always loads back', () => {
+    const items = [...Array.from({ length: 1500 }, (_, n) => item(n, true)), item(9999, false)];
+    const { file, droppedResolved, droppedOpen } = fitInboxFile({ schemaVersion: 1, lifecycle: {}, items });
+    assert.ok(droppedResolved > 0);
+    assert.equal(droppedOpen, 0);
+    assert.ok(file.items.some((i) => i.title === 'q9999'), 'the open item survives');
+    assert.ok(!file.items.some((i) => i.title === 'q0'), 'the oldest resolved item went first');
+    const loaded = loadInboxFile(serializeStoredFile(file));
+    assert.ok(loaded.ok);
+  });
+
+  it('shortens, then drops, open items only when nothing else is left', () => {
+    const items = Array.from({ length: 2000 }, (_, n) => item(n, false));
+    const { file, shortened } = fitInboxFile({ schemaVersion: 1, lifecycle: {}, items }, 512 * 1024);
+    assert.ok(shortened > 0);
+    assert.ok(serializeStoredFile(file).length <= 512 * 1024);
   });
 });
 

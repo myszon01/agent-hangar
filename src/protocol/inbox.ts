@@ -50,6 +50,10 @@ export const INBOX_LIMITS = {
   maxDetailChars: 4096,
   maxRequestIdChars: 128,
   maxOpenPerSession: 50,
+  /** Resolved items kept per session; the oldest are dropped first. Bounds memory, CPU and inbox.json. */
+  maxResolvedPerSession: 200,
+  /** Detail text kept on a resolved item. */
+  maxResolvedDetailChars: 512,
   /** Resolved items are kept this long, then pruned. */
   retainResolvedMs: 7 * 24 * 60 * 60 * 1000,
   /** A hook item this soon after a fallback item for the same session supersedes it. */
@@ -126,6 +130,8 @@ export interface TransitionResult {
   state: SessionInboxState;
   created: InboxItem[];
   updated: InboxItem[];
+  /** IDs of resolved items dropped by retention (age or the per-session cap). */
+  removed: string[];
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -152,8 +158,47 @@ function cleanRequestId(value: string | undefined): string | undefined {
   return /^[A-Za-z0-9_.:-]{1,128}$/.test(value) ? value : undefined;
 }
 
+function shortenDetail(detail: InboxDetail | undefined): InboxDetail | undefined {
+  if (detail === undefined) return undefined;
+  const out: InboxDetail = {};
+  for (const key of ['command', 'cwd', 'tool', 'text'] as const) {
+    const value = detail[key];
+    if (value !== undefined) out[key] = value.slice(0, INBOX_LIMITS.maxResolvedDetailChars);
+  }
+  return out;
+}
+
 function resolve(item: InboxItem, outcome: ResolutionOutcome, via: ResolvedVia, principal: string, now: number): InboxItem {
-  return { ...item, stale: false, resolution: { outcome, resolvedBy: { principal, via }, at: iso(now) } };
+  const detail = shortenDetail(item.detail);
+  const next: InboxItem = { ...item, stale: false, resolution: { outcome, resolvedBy: { principal, via }, at: iso(now) } };
+  if (detail === undefined) delete next.detail;
+  else next.detail = detail;
+  return next;
+}
+
+/**
+ * Retention, applied on every transition: drops items resolved more than seven days ago, then the oldest
+ * resolved items beyond the per-session cap. Open items are never dropped here (they are capped on creation).
+ */
+function retain(items: InboxItem[], now: number): { items: InboxItem[]; removed: string[] } {
+  const removed: string[] = [];
+  let kept = items.filter((item) => {
+    const keep = item.resolution === undefined || now - Date.parse(item.resolution.at) <= INBOX_LIMITS.retainResolvedMs;
+    if (!keep) removed.push(item.id);
+    return keep;
+  });
+  const resolved = kept.filter((i) => i.resolution !== undefined);
+  if (resolved.length > INBOX_LIMITS.maxResolvedPerSession) {
+    const drop = new Set(
+      resolved
+        .sort((a, b) => (a.resolution!.at < b.resolution!.at ? -1 : a.resolution!.at > b.resolution!.at ? 1 : 0))
+        .slice(0, resolved.length - INBOX_LIMITS.maxResolvedPerSession)
+        .map((i) => i.id),
+    );
+    kept = kept.filter((i) => !drop.has(i.id));
+    removed.push(...drop);
+  }
+  return { items: kept, removed };
 }
 
 /**
@@ -172,7 +217,8 @@ export function applySignal(
 ): TransitionResult {
   const created: InboxItem[] = [];
   const updated = new Map<string, InboxItem>();
-  const items = state.items.slice();
+  const before = retain(state.items.slice(), ctx.now);
+  const items = before.items;
   let lifecycle = state.lifecycle;
 
   const update = (index: number, next: InboxItem) => {
@@ -196,6 +242,9 @@ export function applySignal(
     if (openCount >= INBOX_LIMITS.maxOpenPerSession) return; // a flood of forged events can't grow memory
     const detail = cleanDetail(fields.detail);
     const agentRequestId = cleanRequestId(fields.agentRequestId);
+    // First wins: a second open item with the same agent request ID is refused, so a forged event can't
+    // replace or shadow the item a later decision (6.9) would be matched against.
+    if (agentRequestId !== undefined && items.some((i) => isOpen(i) && i.agentRequestId === agentRequestId)) return;
     const item: InboxItem = {
       id: ctx.newId('inbox'),
       sessionId,
@@ -218,7 +267,11 @@ export function applySignal(
       break;
     case 'prompt-submitted':
       lifecycle = 'running';
-      supersedeWaiting(['permission', 'question', 'review']);
+      supersedeWaiting(['permission', 'question']);
+      // The user carried on in the terminal: that accepts the finished turn (6.1).
+      items.forEach((item, i) => {
+        if (isOpen(item) && item.kind === 'review') update(i, resolve(item, 'accepted', 'terminal', LOCAL_OWNER, ctx.now));
+      });
       break;
     case 'tool-started':
     case 'tool-finished': {
@@ -250,16 +303,21 @@ export function applySignal(
       addItem('error', { title: signal.title, ...(signal.text !== undefined && { detail: { text: signal.text } }) }, 'hook');
       break;
     case 'fallback':
+      // A bell or OSC 9 right after a hook item is the same event seen twice (6.7): don't add a second item.
+      if (items.some((i) => i.confidence === 'hook' && ctx.now - Date.parse(i.createdAt) <= INBOX_LIMITS.fallbackSupersedeMs)) break;
       addItem('question', { title: signal.title }, 'fallback');
       break;
   }
 
   // Updated items that were also created in this call are reported once, as created.
   const createdIds = new Set(created.map((c) => c.id));
+  const after = retain(items, ctx.now);
+  const removedIds = new Set([...before.removed, ...after.removed]);
   return {
-    state: { lifecycle, items },
+    state: { lifecycle, items: after.items },
     created,
-    updated: [...updated.values()].filter((u) => !createdIds.has(u.id)),
+    updated: [...updated.values()].filter((u) => !createdIds.has(u.id) && !removedIds.has(u.id)),
+    removed: [...removedIds],
   };
 }
 
@@ -287,7 +345,7 @@ export function acknowledgeReview(state: SessionInboxState, principal: string, n
     updated.push(next);
     return next;
   });
-  return { state: { lifecycle: state.lifecycle, items }, created: [], updated };
+  return { state: { lifecycle: state.lifecycle, items }, created: [], updated, removed: [] };
 }
 
 /** The outcomes `POST /api/inbox/:id/resolve` accepts in v0.1 (deciding from Hangar is the 6.9 seam). */
@@ -302,7 +360,7 @@ export function parseResolveRequest(body: unknown): ResolveRequest | undefined {
   return outcome === 'accepted' || outcome === 'dismissed' ? { outcome } : undefined;
 }
 
-export type ResolveError = 'not_found' | 'already_resolved' | 'outcome_not_allowed';
+export type ResolveError = 'not_found' | 'already_resolved' | 'outcome_not_allowed' | 'expired';
 
 /** Resolves one item by ID from the dashboard. `accepted` applies only to review items. */
 export function resolveItem(
@@ -316,11 +374,15 @@ export function resolveItem(
   if (index < 0) return { ok: false, error: 'not_found' };
   const item = state.items[index]!;
   if (!isOpen(item)) return { ok: false, error: 'already_resolved' };
+  // Reserved kinds (decide, connector-write) are resolved only by their own flows (6.9, v0.2), never here.
+  if (!V01_INBOX_KINDS.includes(item.kind)) return { ok: false, error: 'outcome_not_allowed' };
   if (request.outcome === 'accepted' && item.kind !== 'review') return { ok: false, error: 'outcome_not_allowed' };
+  // expiresAt is set by the v0.2 remote flows; v0.1 items have none.
+  if (item.expiresAt !== undefined && now > Date.parse(item.expiresAt)) return { ok: false, error: 'expired' };
   const next = resolve(item, request.outcome, 'desktop', principal, now);
   const items = state.items.slice();
   items[index] = next;
-  return { ok: true, result: { state: { lifecycle: state.lifecycle, items }, created: [], updated: [next] } };
+  return { ok: true, result: { state: { lifecycle: state.lifecycle, items }, created: [], updated: [next], removed: [] } };
 }
 
 /** Drops items resolved more than seven days ago. Open items are always kept. */

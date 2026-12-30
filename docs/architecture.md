@@ -547,6 +547,13 @@ Rules:
   most one per session.
 - Tool events match open items by `agentRequestId`; when either side has none, the item is marked `stale`.
 - At most 50 open items per session: further events are dropped, so a flood of forged events can't grow memory.
+  At most 200 resolved items per session (the oldest go first), pruned on every transition along with those
+  older than seven days. Resolved items keep 512 characters of detail.
+- A second open item with the same `agentRequestId` is refused: the first one wins, so a forged event can't
+  shadow the item a decision (6.9) will be matched against.
+- A fallback signal within 2 s *after* a hook item is the same event seen twice and adds nothing.
+- Reserved kinds (`decide`, `connector-write`) can't be resolved through `POST /api/inbox/:id/resolve`.
+  `expiresAt` is set only by the v0.2 remote flows; an expired item can't be resolved.
 - Attention priority: `needs-you` (open `permission`, `question` or the reserved kinds) → `review` → `error`
   (an open `error` item, or the lifecycle state) → the lifecycle state.
 
@@ -712,13 +719,24 @@ step 2 and used in v0.1 only to label inbox items.
 | Tier | Examples |
 |---|---|
 | `read-only` | reading files, `git status`, `ls`, searches |
-| `writes-local` | editing files in the session's cwd, `npm install`, local commits |
+| `writes-local` | editing files in the session's cwd, `cp`/`mv`/`>` to relative paths inside it, local commits |
 | `touches-remote` | `git push`, `kubectl`, `terraform apply`, network writes, connector writes |
 | `destructive` | `rm -rf`, `git reset --hard`, force-push, deleting branches or worktrees |
 | `unknown` | anything not matched |
 
 It **fails closed**: `unknown` is ranked as the highest tier everywhere a tier gates an action, and a parse
-failure yields `unknown`. Claude Code's `Notification` hook and Codex's OSC 9 carry only display text, so items
+failure yields `unknown`. In particular `unknown` covers:
+
+- any environment prefix except `CI`, `NODE_ENV`, `FORCE_COLOR`, `NO_COLOR`, `TZ`, `LANG` and `LC_ALL` with plain
+  values (`GIT_PAGER=…`, `LD_PRELOAD=…` and `PATH=…` change what runs);
+- a write whose target isn't a relative path without `..`, `~`, `$` or globs;
+- anything that runs scripts or a configured program: `npm install`/`run`/`test` and the like, `make`, linters
+  and formatters with JS configs, `git -c`, `git --config-env`, `git rebase -x`, `git bisect run`, `git grep -O`,
+  `--output`, `--ext-diff`, `fd -x` and `rg --pre`.
+
+Remote CLIs are `destructive` when any argument is a destructive verb (`delete`, `rb`, `uninstall`,
+`terminate-…`, `-X DELETE`). Hooks and config already in a repository can still run programs the classifier
+can't see, which is one more reason it never approves anything. Claude Code's `Notification` hook and Codex's OSC 9 carry only display text, so items
 from them are always `unknown` until a structured hook (6.9) supplies the tool name and arguments. The classifier
 only ever makes approval *harder*; it never auto-approves.
 
@@ -812,7 +830,9 @@ lifecycle state per session), `tokens/credentials.json`, `tokens/control` and `t
 `sessions/<id>/` (hook config files), `logs/`. Each JSON file has a `schemaVersion`. Writes are atomic (write to
 `<file>.<pid>.tmp`, `fsync`, rename; on Windows retry the rename on `EPERM`/`EBUSY` for up to 1 s). Readers
 sanitise: unknown keys dropped, wrong types replaced by defaults, oversized files (> 5 MiB) refused with a
-backup kept as `<file>.corrupt-<time>`. A file with a newer `schemaVersion` than this build knows is refused the
+backup kept as `<file>.corrupt-<time>`. `schemaVersion` must be an integer from 1 to the current version; only
+the hand-written `config/settings.json` may omit it. Before each write, `inbox.json` is fitted under 4 MiB
+(oldest resolved items first, then shortened details, then the oldest open items), so it always loads back. A file with a newer `schemaVersion` than this build knows is refused the
 same way, never downgraded. A session read back as `running` becomes `lost` until the host confirms it, and a
 persisted `running` lifecycle state becomes `unknown`. The sanitisers are in `src/protocol/storage.ts`.
 

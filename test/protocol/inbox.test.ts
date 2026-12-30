@@ -169,6 +169,80 @@ describe('applySignal', () => {
   });
 });
 
+describe('review fixes (PR #2)', () => {
+  it('bounds resolved items under a permission → prompt flood, in linear time', () => {
+    const h = harness();
+    const started = performance.now();
+    for (let i = 0; i < 20_000; i++) {
+      h.apply({ type: 'permission', title: `p${i}`, detail: { text: 'x'.repeat(4000) } });
+      h.apply({ type: 'prompt-submitted' });
+    }
+    const elapsed = performance.now() - started;
+    assert.ok(h.state.items.length <= INBOX_LIMITS.maxResolvedPerSession + INBOX_LIMITS.maxOpenPerSession);
+    assert.equal(h.state.items.filter((i) => i.resolution !== undefined).length, INBOX_LIMITS.maxResolvedPerSession);
+    assert.ok(h.state.items.every((i) => (i.detail?.text?.length ?? 0) <= INBOX_LIMITS.maxResolvedDetailChars));
+    assert.ok(JSON.stringify(h.state).length < 1024 * 1024, 'one session stays well under the file limit');
+    assert.ok(elapsed < 20_000, `took ${Math.round(elapsed)} ms`);
+  });
+
+  it('reports items dropped by retention', () => {
+    const h = harness();
+    for (let i = 0; i < INBOX_LIMITS.maxResolvedPerSession; i++) {
+      h.apply({ type: 'question', title: `q${i}` });
+      h.apply({ type: 'prompt-submitted' });
+      h.advance(1);
+    }
+    h.apply({ type: 'question', title: 'one more' });
+    const result = h.apply({ type: 'prompt-submitted' }); // the 201st resolved item
+    assert.equal(result.removed.length, 1);
+    assert.ok(!result.updated.some((u) => u.id === result.removed[0]));
+    assert.ok(!h.state.items.some((i) => i.id === result.removed[0]));
+  });
+
+  it('refuses a second open item with the same agent request ID', () => {
+    const h = harness();
+    const first = h.apply({ type: 'permission', title: 'real', agentRequestId: 'tu_1' }).created[0]!;
+    assert.equal(h.apply({ type: 'permission', title: 'forged', agentRequestId: 'tu_1' }).created.length, 0);
+    assert.deepEqual(openInbox(h.state.items).map((i) => i.id), [first.id]);
+    h.apply({ type: 'tool-finished', agentRequestId: 'tu_1' });
+    assert.equal(h.apply({ type: 'permission', title: 'again', agentRequestId: 'tu_1' }).created.length, 1, 'allowed once the first is resolved');
+  });
+
+  it('suppresses a fallback item within 2 s after a hook item', () => {
+    const h = harness();
+    h.apply({ type: 'permission', title: 'p', agentRequestId: 'tu_1' });
+    h.advance(100);
+    assert.equal(h.apply({ type: 'fallback', title: 'Bell' }).created.length, 0);
+    h.apply({ type: 'tool-finished', agentRequestId: 'tu_1' });
+    assert.equal(deriveSessionAttention(h.state.items, h.state.lifecycle), 'running');
+    h.advance(INBOX_LIMITS.fallbackSupersedeMs + 1);
+    assert.equal(h.apply({ type: 'fallback', title: 'Bell' }).created.length, 1, 'a later bell is a new event');
+  });
+
+  it('a new prompt resolves the review as accepted, the waiting items as superseded', () => {
+    const h = harness();
+    h.apply({ type: 'turn-finished' });
+    h.apply({ type: 'question', title: 'q' });
+    const { updated } = h.apply({ type: 'prompt-submitted' });
+    const byKind = Object.fromEntries(updated.map((u) => [u.kind, u.resolution?.outcome]));
+    assert.deepEqual(byKind, { review: 'accepted', question: 'superseded' });
+  });
+
+  it('resolveItem refuses reserved kinds and expired items', () => {
+    const base = { sessionId: SID, title: 't', risk: 'unknown' as const, confidence: 'hook' as const, createdAt: '2026-12-30T10:00:00.000Z', stale: false };
+    const state: SessionInboxState = {
+      lifecycle: 'idle',
+      items: [
+        { ...base, id: 'i_01JH0000000000000000000001', kind: 'decide' },
+        { ...base, id: 'i_01JH0000000000000000000002', kind: 'question', expiresAt: '2026-12-30T10:00:05.000Z' },
+      ],
+    };
+    assert.deepEqual(resolveItem(state, 'i_01JH0000000000000000000001', { outcome: 'dismissed' }, 'local-owner', T0), { ok: false, error: 'outcome_not_allowed' });
+    assert.deepEqual(resolveItem(state, 'i_01JH0000000000000000000002', { outcome: 'dismissed' }, 'local-owner', T0 + 10_000), { ok: false, error: 'expired' });
+    assert.ok(resolveItem(state, 'i_01JH0000000000000000000002', { outcome: 'dismissed' }, 'local-owner', T0 + 1_000).ok);
+  });
+});
+
 describe('deriveSessionAttention', () => {
   it('falls back to the lifecycle state', () => {
     assert.equal(deriveSessionAttention([], 'unknown'), 'unknown');

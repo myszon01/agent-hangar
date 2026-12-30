@@ -18,7 +18,14 @@ import {
 } from './session.ts';
 import { utf8ByteLength } from './terminal.ts';
 
-export const STORAGE_LIMITS = { maxFileBytes: 5 * 1024 * 1024, maxSessions: 1000, maxInboxItems: 10_000 } as const;
+export const STORAGE_LIMITS = {
+  /** Files above this are refused on read. */
+  maxFileBytes: 5 * 1024 * 1024,
+  /** inbox.json is fitted below this before every write (fitInboxFile), so it always loads back. */
+  maxInboxWriteBytes: 4 * 1024 * 1024,
+  maxSessions: 1000,
+  maxInboxItems: 10_000,
+} as const;
 
 /** Current schema version of each file. A file with a higher version is refused, never downgraded. */
 export const SCHEMA_VERSIONS = { sessions: 1, groups: 1, settings: 1, inbox: 1 } as const;
@@ -26,7 +33,9 @@ export type StoredFile = keyof typeof SCHEMA_VERSIONS;
 
 export type LoadResult<T> =
   | { ok: true; value: T; dropped: number }
-  | { ok: false; reason: 'too_large' | 'not_json' | 'forbidden_key' | 'not_object' | 'future_schema' };
+  | { ok: false; reason: LoadRefusal };
+
+export type LoadRefusal = 'too_large' | 'not_json' | 'forbidden_key' | 'not_object' | 'future_schema' | 'bad_schema';
 
 export interface SessionsFile {
   schemaVersion: 1;
@@ -45,13 +54,21 @@ export interface InboxFile {
   items: InboxItem[];
 }
 
-function envelope(raw: string, file: StoredFile): { ok: true; body: Record<string, unknown> } | { ok: false; reason: 'too_large' | 'not_json' | 'forbidden_key' | 'not_object' | 'future_schema' } {
+/**
+ * Size, JSON and schema checks shared by every file. `schemaVersion` must be an integer from 1 to the current
+ * version. Only settings.json may omit it, because people write that file by hand; it then counts as current.
+ */
+function envelope(raw: string, file: StoredFile): { ok: true; body: Record<string, unknown> } | { ok: false; reason: LoadRefusal } {
   if (raw.length > STORAGE_LIMITS.maxFileBytes || utf8ByteLength(raw) > STORAGE_LIMITS.maxFileBytes) return { ok: false, reason: 'too_large' };
   const parsed = parseJsonStrict(raw);
   if (!parsed.ok) return parsed;
   if (!isRecord(parsed.value)) return { ok: false, reason: 'not_object' };
   const version = parsed.value.schemaVersion;
-  if (typeof version === 'number' && version > SCHEMA_VERSIONS[file]) return { ok: false, reason: 'future_schema' };
+  if (version === undefined) {
+    if (file !== 'settings') return { ok: false, reason: 'bad_schema' };
+  } else if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+    return { ok: false, reason: 'bad_schema' };
+  } else if (version > SCHEMA_VERSIONS[file]) return { ok: false, reason: 'future_schema' };
   return { ok: true, body: parsed.value };
 }
 
@@ -151,6 +168,52 @@ export function loadInboxFile(raw: string): LoadResult<InboxFile> {
     }
   }
   return { ok: true, value: { schemaVersion: 1, lifecycle, items }, dropped };
+}
+
+/**
+ * Fits inbox.json under maxInboxWriteBytes before a write: first drops the oldest resolved items, then shortens
+ * the detail of open items, and only then drops the oldest open items. The per-session caps in inbox.ts make
+ * the later steps rare, but without this an oversized file would be refused on the next start and the whole
+ * inbox lost.
+ */
+export function fitInboxFile(file: InboxFile, maxBytes: number = STORAGE_LIMITS.maxInboxWriteBytes): { file: InboxFile; droppedResolved: number; shortened: number; droppedOpen: number } {
+  const size = (f: InboxFile) => utf8ByteLength(serializeStoredFile(f));
+  let items = file.items.slice();
+  const result = { droppedResolved: 0, shortened: 0, droppedOpen: 0 };
+  const fits = () => size({ ...file, items }) <= maxBytes;
+  if (fits()) return { file: { ...file, items }, ...result };
+
+  const byAge = (a: InboxItem, b: InboxItem) => {
+    const at = (i: InboxItem) => i.resolution?.at ?? i.createdAt;
+    return at(a) < at(b) ? -1 : at(a) > at(b) ? 1 : 0;
+  };
+  // Drop in chunks, re-measuring, so a large file costs a few serialisations rather than one per item.
+  const dropOldest = (select: (i: InboxItem) => boolean) => {
+    let dropped = 0;
+    while (!fits()) {
+      const candidates = items.filter(select).sort(byAge);
+      if (candidates.length === 0) break;
+      const chunk = new Set(candidates.slice(0, Math.max(1, Math.ceil(candidates.length / 8))).map((i) => i.id));
+      items = items.filter((i) => !chunk.has(i.id));
+      dropped += chunk.size;
+    }
+    return dropped;
+  };
+  result.droppedResolved = dropOldest((i) => i.resolution !== undefined);
+  if (!fits()) {
+    items = items.map((i) => {
+      if (i.detail === undefined) return i;
+      result.shortened++;
+      const detail: NonNullable<InboxItem['detail']> = {};
+      for (const key of ['command', 'cwd', 'tool', 'text'] as const) {
+        const value = i.detail[key];
+        if (value !== undefined) detail[key] = value.slice(0, 512);
+      }
+      return { ...i, detail };
+    });
+  }
+  result.droppedOpen = dropOldest(() => true);
+  return { file: { ...file, items }, ...result };
 }
 
 /** Serialises a file for an atomic write. Stable key order keeps diffs of the state directory readable. */
