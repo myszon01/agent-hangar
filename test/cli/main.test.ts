@@ -25,6 +25,24 @@ describe('agent-hangar CLI', () => {
     assert.deepEqual(capture(['--version']), { code: 0, out: `${pkg.version}\n`, err: '' });
   });
 
+  it('accepts the short flags -h and -v', () => {
+    assert.deepEqual(capture(['-h']), { code: 0, out: HELP, err: '' });
+    assert.deepEqual(capture(['-v']), { code: 0, out: `${pkg.version}\n`, err: '' });
+  });
+
+  it('exits 1 with a message when AGENT_HANGAR_HOME is relative', () => {
+    const saved = process.env['AGENT_HANGAR_HOME'];
+    process.env['AGENT_HANGAR_HOME'] = 'relative/dir';
+    try {
+      const result = capture(['paths']);
+      assert.equal(result.code, 1);
+      assert.match(result.err, /AGENT_HANGAR_HOME must be an absolute path/);
+    } finally {
+      if (saved === undefined) delete process.env['AGENT_HANGAR_HOME'];
+      else process.env['AGENT_HANGAR_HOME'] = saved;
+    }
+  });
+
   it('exits 2 on an unknown command', () => {
     const result = capture(['frobnicate']);
     assert.equal(result.code, 2);

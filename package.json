@@ -23,11 +23,13 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "eslint .",
     "test": "node --test \"test/**/*.test.ts\"",
     "check": "npm run lint && npm run typecheck && npm test && npm run build",
-    "dev": "node src/cli/main.ts"
+    "dev": "node src/cli/main.ts",
+    "pack:smoke": "node scripts/pack-smoke.mjs"
   },
   "keywords": [
     "agents",

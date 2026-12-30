@@ -69,8 +69,12 @@ describe('parseTerminalClientFrame', () => {
     assert.equal(reject('{"type":"resume","offset":0}'), 'unknown_type');
   });
 
-  it('rejects oversized frames before parsing', () => {
+  it('rejects oversized frames before parsing, and accepts a frame exactly at the limit', () => {
     assert.equal(reject(' '.repeat(TERMINAL_LIMITS.maxFrameChars + 1)), 'too_large');
+    const frame = '{"type":"resize","cols":80,"rows":24}';
+    const atLimit = frame + ' '.repeat(TERMINAL_LIMITS.maxFrameChars - frame.length);
+    assert.equal(atLimit.length, TERMINAL_LIMITS.maxFrameChars);
+    assert.ok(parseTerminalClientFrame(atLimit).ok);
   });
 });
 

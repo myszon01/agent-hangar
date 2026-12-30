@@ -5,7 +5,7 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { resolveHangarPaths } from '../platform/paths.ts';
+import { HangarPathError, resolveHangarPaths } from '../platform/paths.ts';
 
 export const HELP = `Usage: agent-hangar [command]
 
@@ -43,9 +43,15 @@ export function run(argv: readonly string[], io: Io): number {
       io.out(`${readVersion()}\n`);
       return 0;
     case 'paths': {
-      const paths = resolveHangarPaths({ platform: process.platform, env: process.env, home: homedir() });
-      io.out(`${JSON.stringify(paths, null, 2)}\n`);
-      return 0;
+      try {
+        const paths = resolveHangarPaths({ platform: process.platform, env: process.env, home: homedir() });
+        io.out(`${JSON.stringify(paths, null, 2)}\n`);
+        return 0;
+      } catch (error) {
+        if (!(error instanceof HangarPathError)) throw error;
+        io.err(`agent-hangar: ${error.message}\n`);
+        return 1;
+      }
     }
     default:
       io.err(`agent-hangar: unknown command "${command}"\n\n${HELP}`);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { resolveHangarPaths } from '../../src/platform/paths.ts';
+import { HangarPathError, resolveHangarPaths } from '../../src/platform/paths.ts';
 
 describe('resolveHangarPaths', () => {
   it('uses XDG directories on Linux', () => {
@@ -59,5 +59,59 @@ describe('resolveHangarPaths', () => {
       resolveHangarPaths({ platform: 'win32', home: 'C:\\Users\\u', env: { AGENT_HANGAR_HOME: 'D:\\h' } }).state,
       'D:\\h\\state',
     );
+  });
+
+  it('rejects a relative AGENT_HANGAR_HOME instead of resolving it against the cwd', () => {
+    for (const [platform, value] of [
+      ['linux', 'rel'],
+      ['darwin', './h'],
+      ['win32', 'rel'],
+      ['win32', 'C:rel'],
+      ['win32', '\\rel'],
+    ] as const) {
+      assert.throws(() => resolveHangarPaths({ platform, home: '/home/u', env: { AGENT_HANGAR_HOME: value } }), HangarPathError);
+    }
+  });
+
+  it('accepts a UNC AGENT_HANGAR_HOME on Windows', () => {
+    assert.equal(
+      resolveHangarPaths({ platform: 'win32', home: 'C:\\Users\\u', env: { AGENT_HANGAR_HOME: '\\\\srv\\share\\h' } }).state,
+      '\\\\srv\\share\\h\\state',
+    );
+  });
+
+  it('falls back to the profile on Windows when LOCALAPPDATA and APPDATA are unset or relative', () => {
+    const expected = {
+      state: 'C:\\Users\\u\\AppData\\Local\\agent-hangar',
+      runtime: 'C:\\Users\\u\\AppData\\Local\\agent-hangar\\run',
+      config: 'C:\\Users\\u\\AppData\\Roaming\\agent-hangar',
+    };
+    assert.deepEqual(resolveHangarPaths({ platform: 'win32', home: 'C:\\Users\\u', env: {} }), expected);
+    assert.deepEqual(
+      resolveHangarPaths({ platform: 'win32', home: 'C:\\Users\\u', env: { LOCALAPPDATA: 'Local', APPDATA: 'D:rel' } }),
+      expected,
+    );
+  });
+
+  it('handles homes with spaces and non-ASCII characters', () => {
+    assert.equal(
+      resolveHangarPaths({ platform: 'darwin', home: '/Users/Zoë Smith', env: {} }).state,
+      '/Users/Zoë Smith/Library/Application Support/agent-hangar',
+    );
+    assert.equal(
+      resolveHangarPaths({ platform: 'win32', home: 'C:\\Users\\Zoë Smith', env: {} }).config,
+      'C:\\Users\\Zoë Smith\\AppData\\Roaming\\agent-hangar',
+    );
+  });
+
+  it('ignores XDG variables on macOS', () => {
+    assert.equal(
+      resolveHangarPaths({ platform: 'darwin', home: '/Users/u', env: { XDG_STATE_HOME: '/x', XDG_CONFIG_HOME: '/y' } }).config,
+      '/Users/u/Library/Application Support/agent-hangar',
+    );
+  });
+
+  it('rejects a relative home directory', () => {
+    assert.throws(() => resolveHangarPaths({ platform: 'linux', home: 'u', env: {} }), HangarPathError);
   });
 });

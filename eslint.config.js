@@ -1,3 +1,4 @@
+import { builtinModules } from 'node:module';
 import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
 
@@ -22,7 +23,20 @@ export default tseslint.config(
     rules: {
       'no-restricted-imports': [
         'error',
-        { patterns: [{ group: ['../*', 'node:*'], message: 'src/protocol must stay self-contained and free of Node APIs.' }] },
+        {
+          paths: builtinModules.map((name) => ({ name, message: 'src/protocol must stay free of Node APIs.' })),
+          patterns: [
+            { group: ['node:*'], message: 'src/protocol must stay free of Node APIs.' },
+            { group: ['../*'], message: 'src/protocol must stay self-contained.' },
+          ],
+        },
+      ],
+      'no-restricted-globals': [
+        'error',
+        ...['process', 'Buffer', 'require', 'module', '__dirname', '__filename', 'global', 'setImmediate'].map((name) => ({
+          name,
+          message: 'src/protocol must stay free of Node APIs (it is shared with the dashboard).',
+        })),
       ],
     },
   },
@@ -53,6 +67,11 @@ export default tseslint.config(
   },
   {
     files: ['src/cli/main.ts', 'test/**'],
+    rules: { 'no-console': 'off' },
+  },
+  {
+    files: ['scripts/**/*.mjs'],
+    languageOptions: { globals: { URL: 'readonly', console: 'readonly', process: 'readonly' } },
     rules: { 'no-console': 'off' },
   },
 );

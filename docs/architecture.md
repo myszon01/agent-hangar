@@ -82,12 +82,13 @@ One npm bin with subcommands:
 | `agent-hangar` / `agent-hangar start` | Starts the coordinator in the foreground (or attaches to a running one), starts the session host if none is running, prints and opens the dashboard URL. |
 | `agent-hangar notify <agent>:<event>` | The hook entry point. Reads the session from the environment, posts one event, exits 0. Never prints to stdout. See [6.2](#62-the-notify-cli). |
 | `agent-hangar host` | Runs the session host daemon (normally started by the coordinator, detached). |
+| `agent-hangar open` | Mints a one-time launch code and opens the dashboard in a new tab ([5.6](#56-dashboard-authentication)). |
 | `agent-hangar status` | Reads the discovery file and reports whether the coordinator and host are up. |
 | `agent-hangar stop` | Stops the coordinator; with `--all`, also asks the host to end every session (confirmation required). |
 | `agent-hangar doctor` | Checks node-pty loads, agents are on PATH and their versions, state directory permissions. |
 
 The CLI starts fast: `notify` must not load the coordinator, React, or node-pty. It is a separate entry module
-with only `node:` imports.
+that imports only `node:` built-ins, `src/protocol` and `src/platform`.
 
 ### 2.2 Coordinator
 
@@ -108,7 +109,7 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
 - **Settings and persistence**: atomic JSON files in the state directory.
 - **Discovery**: writes `coordinator.json` (port, pid, protocol version, start time) so the CLI, hooks and a second
   `agent-hangar` invocation find it.
-- **Auth**: the dashboard token and per-session hook tokens (see [11](#11-threat-model)).
+- **Auth**: one-time launch codes, dashboard credentials and per-session hook tokens ([5.6](#56-dashboard-authentication), [11](#11-threat-model)).
 
 The coordinator holds no terminal process. If it crashes or is upgraded, sessions keep running in the host and
 it re-adopts them on start.
@@ -237,7 +238,9 @@ does not leak it.
    Live sessions with metadata are re-registered; live sessions without metadata are shown as "unknown
    session" (adoptable, never killed automatically); metadata without a live session becomes a dead session
    that can be resumed.
-5. It writes `coordinator.json` atomically and opens `http://127.0.0.1:<port>/#token=<dashboard-token>`.
+5. It writes `coordinator.json` atomically, mints a **one-time launch code** and opens
+   `http://127.0.0.1:<port>/#code=<launch-code>` (also printed). The URL never contains a long-lived credential:
+   the code is single-use and expires after 60 s ([5.6](#56-dashboard-authentication)).
 
 ### 4.2 Launch
 
@@ -294,10 +297,13 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
   state directory.
 - **Framing**: length-prefixed frames: 4-byte big-endian length, 1-byte type (`0x01` JSON, `0x02` binary
   output), payload. Max frame 1 MiB.
-- **Handshake**: `{"t":"hello","protocol":"agent-hangar.host.v1","role":"coordinator","proof":…}` → host replies
-  with its version, `hostInstanceId` and its own proof. Both proofs are HMACs over a fresh nonce with the host
-  secret (32 random bytes in `<state>/tokens/host`, `0600`), so neither side sends the secret itself. A client
-  that fails the handshake is disconnected.
+- **Handshake (challenge-response)**: on connect the host sends `{"t":"challenge","protocol":…,"hostNonce":Nh}`.
+  The client answers `{"t":"hello","role":"coordinator","clientNonce":Nc,"proof":HMAC(k,"coordinator"‖Nh‖Nc)}`. The
+  host verifies it, then replies `{"t":"welcome","hostInstanceId":…,"proof":HMAC(k,"host"‖Nh‖Nc)}`, which the
+  client verifies. `k` is the host secret (32 random bytes in `<state>/tokens/host`, `0600`); nonces are 32 random
+  bytes; HMAC-SHA-256, compared in constant time. Both proofs bind both nonces and the role, so a recorded
+  handshake can't be replayed or reflected, and neither side sends the secret. A client that fails, or doesn't
+  answer within 2 s, is disconnected.
 - **Compatibility and upgrades**: hosts are versioned separately from the coordinator (`host.v1`, `host.v2`, …),
   and an upgrade never forces `stop --all`:
   - A coordinator speaks the current host protocol **and the previous major version**. It keeps talking to an
@@ -319,13 +325,18 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
 
 ### 5.2 HTTP JSON (dashboard ⇄ coordinator)
 
-All routes are under `/api`, require auth (except `/api/health` and `/api/auth/session`), accept and return
-`application/json`, and limit request bodies to 64 KiB.
+All routes are under `/api` and accept and return `application/json` with request bodies of at most 64 KiB.
+Dashboard routes require `Authorization: Bearer <dashboard-credential>` ([5.6](#56-dashboard-authentication));
+there are no cookies. `/api/health` and `/api/auth/exchange` need no credential, and `/api/hooks/*` uses the hook
+token instead. Every request must pass the `Host` check (L2). Dashboard routes that change state also require an
+`Origin` equal to our own. The hook route works the other way round: `notify` sends no `Origin`, so the route
+**rejects any request that carries one** (a browser always sends it on cross-origin POSTs), and it accepts only
+`Content-Type: application/json`.
 
 | Method and route | Purpose |
 |---|---|
 | `GET /api/health` | `{ok, protocol, version}`; no auth, no state |
-| `POST /api/auth/session` | Exchanges the dashboard token for a session cookie |
+| `POST /api/auth/exchange` | Exchanges a one-time launch code for a dashboard credential ([5.6](#56-dashboard-authentication)) |
 | `GET /api/state` | Sessions, groups (with revision), attention, settings, capabilities, `eventsSeq` |
 | `POST /api/sessions` | Launch |
 | `PATCH /api/sessions/:id` | Rename, colour, group move |
@@ -336,7 +347,7 @@ All routes are under `/api`, require auth (except `/api/health` and `/api/auth/s
 | `GET /api/fs/dirs?path=&q=` | Launcher directory browsing (directories only, no file contents) |
 | `PUT /api/groups` | Replace the group model with `If-Match: <revision>` |
 | `PATCH /api/settings` | Settings, including the terminal read-only switch |
-| `POST /api/hooks/:sessionId` | Hook ingress from `notify` (hook token auth, not cookie) |
+| `POST /api/hooks/:sessionId` | Hook ingress from `notify` (hook token; requests with an `Origin` header are refused) |
 | `GET /api/packs` | Loaded packs (crew-core) |
 
 ### 5.3 SSE `/api/events`
@@ -353,7 +364,14 @@ is from another instance or older than the buffer, the server sends a single `re
 
 ### 5.4 Terminal WebSocket `/api/sessions/:id/terminal?offset=<n>`
 
-- **Subprotocol**: `agent-hangar.terminal.v1`; the server refuses an upgrade without it.
+- **Subprotocol**: `agent-hangar.terminal.v1`; the server refuses an upgrade without it, or with an `Origin`
+  other than our own.
+- **Authentication in the first message**: browsers can't set headers on a WebSocket, and credentials never go in
+  URLs. The first client frame must be `{"type":"auth","credential":"…"}` within 5 s. The server sends nothing,
+  and accepts no other frame, until it has verified it; a wrong or late credential closes the socket with 1008.
+- **Size limit before parsing**: the `ws` server is created with `maxPayload: 64 KiB`, so an oversized message
+  is refused while it is still arriving rather than after buffering (the `ws` default is 100 MiB). The frame
+  validator's limits apply on top.
 - **Resume point in the URL**: the client puts the last output offset it rendered in the upgrade URL
   (`?offset=<n>`, omitted on first attach). The offset is not a secret and not a credential. Because the
   server knows where to start before it sends anything, there is no window in which live output can race the
@@ -386,10 +404,35 @@ is from another instance or older than the buffer, the server sends a single `re
 
 ### 5.5 Hook ingress
 
-`POST /api/hooks/:sessionId` with `Authorization: Bearer <hook-token>` and body
+`POST /api/hooks/:sessionId` with `Authorization: Bearer <hook-token>`, no `Origin` header, and body
 `{"agent":"claude","event":"notification","payload":{…}}` (max 64 KiB). The coordinator compares the token in
 constant time against the session's token, hands the payload to the adapter's `parseHook`, and answers `204`.
 The payload is untrusted text: it is bounded, stripped of control characters and only ever rendered as text.
+
+### 5.6 Dashboard authentication
+
+There is **no ambient credential**. Browsers don't isolate cookies by port, and `SameSite` ignores ports, so a
+cookie set by `127.0.0.1:4317` would also be sent to every other server on `127.0.0.1:*`: another user's server,
+or an agent's own dev server. Any of them could replay it with a forged `Origin`. So:
+
+1. **Launch code**: `agent-hangar start` (or `agent-hangar open`) asks the coordinator for a launch code: 128
+   random bits, single use, valid for 60 s, kept only in coordinator memory. Only the code appears in the URL it
+   opens and prints (`#code=…`). The fragment isn't sent to the server, and the code is useless once exchanged
+   or expired, so `ps`/`/proc/*/cmdline` (visible to other local users), browser history, history sync and
+   terminal scrollback expose nothing reusable.
+2. **Exchange**: the SPA immediately calls `POST /api/auth/exchange {"code":…}` (Host and Origin checked),
+   gets a **dashboard credential** (256 random bits, stored hashed in the coordinator, idle expiry 12 h, absolute
+   expiry 7 days) and removes the fragment from the address bar with `history.replaceState`.
+3. **Storage**: the credential is kept in `sessionStorage`, which is scoped to the exact origin (port included)
+   and to one tab. Other tabs of the same dashboard origin get it over a `BroadcastChannel` from a tab that has
+   it; otherwise they need a new launch code (`agent-hangar open`).
+4. **Use**: sent as `Authorization: Bearer …` on every fetch (SSE included, since we read SSE with `fetch`)
+   and as the first WebSocket message (5.4). It is never put in a URL, cookie or log.
+5. **Restart**: credential hashes are persisted (`tokens/credentials.json`, `0600`), so a coordinator restart
+   doesn't log the dashboard out; `agent-hangar stop --logout` revokes them all.
+
+The persistent material on disk (`tokens/*`) is readable only by the user (`0600`, per-user ACL on Windows); no
+long-lived secret is ever passed on a command line.
 
 ## 6. Attention and the hook flow per agent
 
@@ -466,7 +509,8 @@ agent-hangar notify <agent>:<event> [json-arg]
 - Never writes to stdout (Claude Code treats stdout of some hooks as context or decisions) and never to stderr
   unless `AGENT_HANGAR_DEBUG=1`.
 - Never blocks the agent's decision: it doesn't return hook decisions or exit 2.
-- Starts in under ~60 ms: only `node:` built-ins and the protocol module.
+- Starts in under ~60 ms: it imports only `node:` built-ins, `src/protocol` and `src/platform` (the same rule as
+  [2.1](#21-agent-hangar-cli) and [12](#12-repository-layout), enforced by ESLint).
 
 The hook command is written as an absolute path to the Node binary plus the **installed copy** of the CLI script,
 `"<node>" "<state>/versions/<version>/notify.js"` ([8.4](#84-installed-copies-and-upgrades)), never a path inside
@@ -489,24 +533,27 @@ the user's own settings, so their hooks keep running; ours are additive.
 | `Stop` | `claude:stop` | `review` item; open permission/question items superseded |
 | `SessionEnd` | `claude:session-end` | `idle` / exited |
 
-Resume: `claude --resume <session_id>`. The hook JSON on stdin carries `session_id`, `cwd` and
-`hook_event_name`; the adapter reads only those and the notification `message` (bounded).
+Resume: `claude --resume=<session_id>` ([6.11](#611-conversation-references-are-untrusted)). The hook JSON on stdin
+carries `session_id`, `cwd` and `hook_event_name`; the adapter reads only those and the notification `message`
+(bounded). `session_id` must be a UUID, or it is ignored.
 
 ### 6.4 Codex
 
-Injected with `codex -c 'notify=["<node>","<…>/notify.js","codex:notify"]'`. Codex runs the `notify` program
-with a JSON argument (`type: "agent-turn-complete"`, thread ID, last assistant message) at the end of each turn.
+Injected with two argv elements, `-c` and `notify=[<node>,<notify.js>,"codex:notify"]` (no shell is involved).
+The value is TOML. Each array element is encoded with `JSON.stringify`, because JSON string escapes are valid
+TOML basic-string escapes, so a Windows path such as `C:\Users\n…\node_modules` stays a path instead of gaining
+a newline (`\n`) or an invalid `\U` escape. Codex runs the `notify` program with a JSON argument
+(`type: "agent-turn-complete"`, thread ID, last assistant message) at the end of each turn.
 
-- `agent-turn-complete` → `review` item, and the thread ID becomes the conversation reference (`codex resume <id>`).
+- `agent-turn-complete` → `review` item, and the thread ID becomes the conversation reference
+  (`codex resume -- <id>`, see [6.11](#611-conversation-references-are-untrusted)).
 - Codex's `notify` doesn't fire on approval requests in the versions we know. Permission waits therefore come
   from the fallback: we also set `-c tui.notifications=true` so the Codex TUI emits a terminal notification
   (OSC 9) when it needs approval, which the host detects. This is still deterministic (emitted by Codex's code,
   not the model) but carries less detail. If a pinned Codex version offers a richer hook, the adapter switches
   to it.
-- `-c notify=…` replaces a user's own `notify` setting for that session. The adapter reads the user's
-  `~/.codex/config.toml` (or `$CODEX_HOME`), and if a `notify` is set there, passes it to our CLI as
-  `AGENT_HANGAR_CHAIN_NOTIFY` (JSON argv) so `notify` runs it after posting. Their program is run with an
-  argument array, never a shell.
+- `-c notify=…` replaces a user's own `notify` setting for Hangar sessions. v0.1 does not chain to it, and the
+  launcher says so when the user's `config.toml` has one; chaining is a possible later addition.
 
 ### 6.5 OpenCode
 
@@ -605,6 +652,37 @@ failure yields `unknown`. Claude Code's `Notification` hook and Codex's OSC 9 ca
 from them are always `unknown` until a structured hook (6.9) supplies the tool name and arguments. The classifier
 only ever makes approval *harder*; it never auto-approves.
 
+### 6.11 Conversation references are untrusted
+
+The conversation reference (Claude `session_id`, Codex thread ID, OpenCode session ID, pi session file) arrives
+in hook payloads. The hook token is in the agent's environment, so **the agent, or a prompt injection steering
+it, can call `notify` itself** with any payload. A reference therefore must never be able to change what a
+resume runs:
+
+- **Strict validation per adapter**: Claude Code and Codex IDs must be UUIDs; OpenCode IDs must match its ID
+  charset (`^ses_[A-Za-z0-9]{1,64}$` or as pinned); pi session files must be a canonical path inside pi's
+  sessions directory, with no `..` and no symlink out of it. No reference may start with `-`. Anything else is
+  dropped and logged (without the value).
+- **Argument form that can't become a flag**: `--resume=<id>` where the agent's parser supports the `=` form,
+  otherwise `--` before the positional ID. Adapter tests check the exact argv.
+- **Validated again at resume time**, not only on receipt, because the persisted file could have been edited.
+- **Windows `cmd.exe` fallback** ([10](#10-platform-notes)): `cmd.exe` re-parses `%…%`, `"`, `!` (delayed
+  expansion) and `^`, and batch files re-read `%*` (BatBadBut). Instead of escaping, the fallback **refuses** any
+  argument that contains `%`, `"`, `!`, `^`, `&`, `|`, `<`, `>`, a newline or a NUL, and reports the session as
+  not launchable that way (the user can install a native `.exe` or a standard npm shim).
+
+**Accepted risk (forged attention)**: the same access lets an agent fake attention events, e.g. mark itself
+"Ready for review" or raise a permission item. That contradicts the "never from the model" goal in [1](#1-scope)
+only for an agent that deliberately abuses its own environment. Here is what we accept, and its limits:
+
+- Hooks are deterministic for a cooperating agent: they come from the agent program's code, not from a tool call
+  the model may forget. They are not a security boundary against the agent itself.
+- A forged event can change only that session's attention display and inbox items, and a conversation reference
+  that passes the validation above. It can't launch, stop or resume anything, resolve an item, approve a decision
+  (6.9 decisions come from a person's principal) or affect another session (the token is per session).
+- Items show their source (`confidence`), and permission items created only by `notify` never enable
+  one-click approval. Approval needs the structured blocking hook (6.9), whose request the agent program makes.
+
 ## 7. Reconnect and resync
 
 The rule: **never replay human keystrokes**. Output can be replayed; input cannot.
@@ -628,7 +706,7 @@ The rule: **never replay human keystrokes**. Output can be replayed; input canno
   repainting. The spike measures both with the four agents and picks one.
 - **SSE**: `Last-Event-ID` resume or `reset` → refetch `/api/state` (see [5.3](#53-sse-apievents)).
 - **Coordinator restart**: the SPA sees both streams drop, polls `/api/health`, re-authenticates with its
-  cookie, refetches state, and reattaches terminals with their offsets. Host offsets are per host target, so
+  credential from `sessionStorage`, refetches state, and reattaches terminals with their offsets. Host offsets are per host target, so
   they survive a coordinator restart.
 - **Host restart** (crash or upgrade): processes die with it (the PTY master closes). Metadata remains;
   sessions show as exited and resumable where a conversation reference exists.
@@ -645,12 +723,14 @@ The rule: **never replay human keystrokes**. Output can be replayed; input canno
 
 `AGENT_HANGAR_HOME` overrides all of them (one directory with `state/`, `run/`, `config/`). Tests and
 development always set it, so they never touch a user's live coordinator. Unix socket paths are limited to
-about 104 bytes, so when the runtime path is too long we fall back to a short directory under `os.tmpdir()` named
-by a hash of the state path, created `0700`.
+about 104 bytes, so when the runtime path is too long we fall back to a short directory created with
+`fs.mkdtemp` under `os.tmpdir()` (an unpredictable name), and record its path in `<state>/run-dir`. Before every
+use, the coordinator and host `lstat` it and require: a directory, not a symlink, owned by our UID, mode `0700`.
+If any check fails, they refuse to use it and create a new one; they never use a predictable shared path.
 
 ### 8.2 Files
 
-`coordinator.json` (discovery), `sessions.json`, `groups.json`, `settings.json`, `tokens/dashboard` and `tokens/host` (`0600`),
+`coordinator.json` (discovery), `sessions.json`, `groups.json`, `settings.json`, `tokens/credentials.json` and `tokens/host` (`0600`),
 `sessions/<id>/` (hook config files), `logs/`. Each JSON file has a `schemaVersion`. Writes are atomic (write to
 `<file>.<pid>.tmp`, `fsync`, rename; on Windows retry the rename on `EPERM`/`EBUSY` for up to 1 s). Readers
 sanitise: unknown keys dropped, wrong types replaced by defaults, oversized files (> 5 MiB) refused with a
@@ -664,7 +744,7 @@ settings (bind address, auth) are user-config or flag only.
 | Setting | Default |
 |---|---|
 | Bind | `127.0.0.1`, port 4317 (fallback to a free port) |
-| Auth | On (dashboard token + cookie; see [11](#11-threat-model)) |
+| Auth | On (launch code → dashboard credential in `sessionStorage`, no cookies; see [5.6](#56-dashboard-authentication)) |
 | Terminal writable | On (read-only switch per session and global) |
 | Ring buffer | 2 MiB per session |
 | Max sessions | 50 |
@@ -702,11 +782,15 @@ v0.1 loads the **crew-core** pack (planner, tester, developer and reviewer roles
 - **Apply**: at launch, if the user ticks "crew-core" in the launcher, Hangar applies the pack to that session
   through agentic-bundle's library: per session where the agent supports it (e.g. a session-scoped
   `--settings` / config directory), otherwise as a project install that is recorded and can be undone.
-- **Trust**: v0.1 refuses any pack that declares hooks or MCP servers (crew-core's `mcp.json` is empty). Skill
-  scripts (crew-core's `check-plan.mjs`, `run-phase.mjs`, `worktree.mjs`) are helpers that the agent runs
-  through its own tool permissions, not code Hangar runs; v0.1 allows them only for first-party packs pinned by
-  version and hash, and lists them in the UI. Third-party packs, and the review-and-approve flow for anything
-  that runs code, are v0.3.
+- **Trust (the one pack policy, also stated in L11)**:
+  - Packs that declare hooks or MCP servers are refused (crew-core's `mcp.json` is empty).
+  - Skill scripts (crew-core's `check-plan.mjs`, `run-phase.mjs`, `worktree.mjs`) are allowed **only for
+    first-party packs** pinned by version and by an **integrity hash shipped in Agent Hangar's own source**.
+    They are helpers that the agent runs under its own tool permissions, not code Hangar runs, and the UI lists
+    them.
+  - Packs are fetched with `npm install --ignore-scripts` (or `npm pack` + extract), so no npm lifecycle script
+    ever runs, and the tarball's integrity is checked against the shipped hash before anything is read.
+  - Third-party packs, and the review-and-approve flow for anything that runs code, are v0.3.
 
 **Plan and task format**: owned by hangar-crew, [`docs/plan-format.md`](https://github.com/myszon01/hangar-crew/blob/main/docs/plan-format.md),
 format id **`hangar-plan/1`**: one Markdown file (by convention `.hangar/plans/<plan-id>.md`) holding exactly
@@ -732,15 +816,22 @@ checks it.
 - ConPTY via node-pty (Windows 10 1809+ / Windows Server 2019+). winpty is not supported.
 - Agents installed through npm are `.cmd` shims (`claude.cmd`, `codex.cmd`). ConPTY's `CreateProcess` can't
   run a `.cmd` directly. The adapter resolves the shim to the underlying Node script where the shim follows npm's
-  standard layout and runs `node <script>`; otherwise it falls back to `cmd.exe /d /s /c` with arguments quoted
-  by a single, tested quoting function (cmd's metacharacters escaped). Native `.exe` agents are spawned
-  directly.
+  standard layout and runs `node <script>`; otherwise it falls back to `cmd.exe /d /s /c`, and that fallback
+  **refuses** arguments containing cmd metacharacters rather than trying to escape them
+  ([6.11](#611-conversation-references-are-untrusted)). Native `.exe` agents are spawned directly.
 - `PATHEXT` and case-insensitive path comparison; drive-letter normalisation.
 - Process-tree termination: node-pty `kill()` then `taskkill /T /F /PID <pid>` as a last resort.
 - Named pipes instead of Unix sockets, authenticated by the host handshake secret (Node cannot set a pipe DACL); no file modes, so the token files are created in
   `%LOCALAPPDATA%` (per-user ACL by default).
-- Hook commands are written with `"<node.exe>" "<notify.js>"` quoting suitable for each agent's config format;
-  this is the most likely source of Windows bugs and gets its own tests.
+- **Hook command encoding**: each agent's config wants the hook command in a different form, so there is one
+  encoder per target, all in `src/agents/` and unit-tested:
+  - argv arrays (Codex `notify`, OpenCode/pi plugins spawning `notify`): no quoting, elements passed as-is;
+    in TOML each element is written with `JSON.stringify`;
+  - a command string run by a POSIX shell (Claude Code hooks on macOS/Linux): each element single-quoted, with
+    `'` written as `'\''`, so `$`, backticks, `"` and spaces are inert;
+  - a command string on Windows: elements double-quoted per the MSVCRT rules; paths containing `%`, `"`, `!` or
+    `^` are refused (they can't be passed safely through `cmd.exe`), and the user is told to move the install.
+  - Tests cover paths with spaces, `$`, `%`, `&`, `'`, `"` and non-ASCII characters on each OS.
 
 **tmux backend** (optional): only on Linux/macOS, only for adoption, uses a socket the user names explicitly,
 attaches through a grouped session so our viewer never changes the user's window selection, and never kills
@@ -778,17 +869,17 @@ ingress) · terminal output ⇄ dashboard rendering · pack content ⇄ agents �
 
 | # | Threat | Mitigation |
 |---|---|---|
-| L1 | A malicious website sends requests to the coordinator (CSRF) or opens the terminal WebSocket (cross-site WebSocket hijacking) | Every request needs auth; the session cookie is `HttpOnly; SameSite=Strict; Path=/`; state-changing routes require `Content-Type: application/json` (forces a CORS preflight, which we never approve) and an `Origin` that equals our own origin; WS upgrades require that `Origin` and the subprotocol. No CORS headers are ever sent. |
-| L2 | DNS rebinding: `evil.example` resolves to `127.0.0.1` and becomes same-origin | `Host` header must be `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`; anything else gets `421`. Cookies are host-bound, so a rebound origin has none. |
-| L3 | **Another local user** connects to the loopback port and types into a terminal | Auth is **on by default**, also on loopback. This departs from the brief's original default (auth off): loopback TCP is reachable by every user on the machine. The dashboard token is 32 random bytes, stored `0600` (per-user ACL on Windows), and reaches the browser only in the URL fragment (`#token=`), which isn't sent to the server or written to logs; the SPA exchanges it for the cookie and removes it from the address bar. |
-| L4 | Another local user connects to the host IPC endpoint | Unix socket in a `0700` directory, socket `0600`, and the first frame must be the handshake from a client that can read the `0600` host secret file in the state directory (Node has no portable peer-credential API, so we rely on file permissions); on Windows, Node can't set a named pipe's DACL, so the same handshake secret is the control there, and the pipe name carries a random suffix stored in the user's state directory. The coordinator refuses a host that can't prove it holds the secret (prevents squatting). |
-| L5 | Forged hook events (from another session or user) mark a session "done" or "needs permission" | Per-session hook token, compared in constant time; the session ID in the URL must match the token's session. Tokens live in the agent's environment only, never on disk or in the hook config files. Hook payloads never trigger actions, only attention state. |
-| L6 | Terminal output attacks the dashboard: escape sequences that write the clipboard (OSC 52), set misleading titles, or produce links to dangerous schemes; HTML in titles or hook text | xterm.js renders into canvas/DOM text, never HTML. OSC 52 clipboard read disabled; clipboard write needs a user gesture setting (off by default). Links open only for `http(s):` with `noopener`, after showing the target. Titles and hook text are plain text, bounded and stripped of control characters. |
+| L1 | A malicious website sends requests to the coordinator (CSRF) or opens the terminal WebSocket (cross-site WebSocket hijacking) | No ambient credentials: the browser never sends anything automatically (no cookies, no HTTP auth), so a cross-site request carries no credential. Dashboard routes need the `Authorization` header (only our own origin's script has the credential, in `sessionStorage`); state-changing routes also require `Content-Type: application/json` (forces a CORS preflight, which we never approve) and our own `Origin`. WS upgrades need our `Origin`, the subprotocol and the credential as the first message. The hook route refuses any request with an `Origin`. No CORS headers are ever sent. |
+| L2 | DNS rebinding: `evil.example` resolves to `127.0.0.1` and becomes same-origin | `Host` header must be `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`; anything else gets `421`. A rebound origin also has no credential, since nothing is ambient and `sessionStorage` is per origin. |
+| L3 | **Another local user** (or another server on `127.0.0.1:*`) connects to the loopback port and types into a terminal | Auth is **on by default**, also on loopback. This departs from the brief's original default (auth off): loopback TCP is reachable by every user on the machine. Credentials are never ambient (cookies would leak to every localhost port, [5.6](#56-dashboard-authentication)). Only a **one-time, 60-second launch code** ever appears in a URL or a command line (`ps` and `/proc/*/cmdline` are readable by other users; history and scrollback persist). Persistent credentials stay in coordinator memory, `0600` files and the tab's `sessionStorage`. |
+| L4 | Another local user connects to the host IPC endpoint | Unix socket in a `0700` directory (the `mkdtemp` fallback is checked for owner, mode and symlinks before each use, [8.1](#81-directories)), socket `0600`, and the first exchange must be the challenge-response handshake ([5.1](#51-host-protocol-v1-coordinator--session-host)) from a client that can read the `0600` host secret file in the state directory (Node has no portable peer-credential API, so we rely on file permissions); on Windows, Node can't set a named pipe's DACL, so the same handshake secret is the control there, and the pipe name carries a random suffix stored in the user's state directory. The coordinator refuses a host that can't prove it holds the secret (prevents squatting). |
+| L5 | Forged hook events (from another session or user) mark a session "done" or "needs permission" | Per-session hook token, compared in constant time; the session ID in the URL must match the token's session. Tokens live in the agent's environment only, never on disk or in the hook config files. Hook payloads never trigger actions, only attention state. The agent itself can forge events for *its own* session; that is an accepted risk with stated limits ([6.11](#611-conversation-references-are-untrusted)), and conversation references from payloads are strictly validated before any resume. |
+| L6 | Terminal output attacks the dashboard: escape sequences that write the clipboard (OSC 52), set misleading titles, or produce links to dangerous schemes; HTML in titles or hook text | xterm.js renders into canvas/DOM text, never HTML. OSC 52 clipboard read disabled; clipboard write needs a user gesture setting (off by default). Links open only for `http(s):` with `noopener`, after showing the target. Titles and hook text are plain text, bounded and stripped of control characters. Because the credential sits in `sessionStorage`, script injection would expose it, so the SPA is served with a strict CSP (`default-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'`, no inline script) and never renders HTML from any source. |
 | L7 | Path tricks in the launcher (`..`, symlinks, UNC paths, device names) | cwd canonicalised with `realpath.native`; must be an existing directory; Windows device paths (`\\.\`, `\\?\`) and UNC paths refused in v0.1; directory listing returns names only. |
-| L8 | Command injection through names, cwd or args | Argument arrays only; the one Windows `cmd.exe` fallback uses a single, fuzz-tested quoting function; session names are never put in argv. |
-| L9 | Resource exhaustion (huge output, many sessions, big payloads) | Ring buffer cap, frame and body limits, max sessions, PTY pause/backpressure, slow-consumer drop, log rotation. |
-| L10 | Secrets leaking into logs or Notion | Tokens never logged (a redaction helper wraps every logger call that could include headers or env); hook payload text is not logged unless debug is on; env passed to agents is the user's own environment plus our three variables, never anything we read from config files. |
-| L11 | Malicious or compromised pack content | v0.1 loads only crew-core, pinned by version and content hash, and refuses packs with executable parts. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
+| L8 | Command injection through names, cwd, args or hook-supplied IDs | Argument arrays only; IDs from hook payloads validated strictly and passed as `--resume=<id>` or after `--`; the one Windows `cmd.exe` fallback refuses metacharacters instead of escaping them; hook command strings use per-shell encoders ([10](#10-platform-notes)); session names are never put in argv. |
+| L9 | Resource exhaustion (huge output, many sessions, big payloads) | Ring buffer cap, frame and body limits (`ws` `maxPayload` 64 KiB so oversized messages are refused before buffering), max sessions, PTY pause/backpressure, slow-consumer drop, log rotation. |
+| L10 | Secrets leaking into logs or Notion | Tokens never logged (a redaction helper wraps every logger call that could include headers or env); hook payload text is not logged unless debug is on; env passed to agents is the user's own environment plus the variables we add, listed exhaustively in each adapter (`AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL`, `AGENT_HANGAR_HOOK_TOKEN`, and per agent e.g. `OPENCODE_CONFIG`), never anything we read from config files. |
+| L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only first-party crew-core, pinned by version and an integrity hash shipped in our source, installed with `--ignore-scripts`; hooks and MCP servers refused; skill scripts allowed only for such pinned first-party packs. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
 | L12 | Supply chain (node-pty prebuilds, ws, xterm) | Few runtime dependencies (target: `node-pty`, `ws` only; the SPA is bundled at build time); committed lockfile; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (Founder action). |
 | L13 | A second coordinator or an old host squats the endpoint | Discovery file and host handshake carry instance IDs and protocol versions; the coordinator refuses a host it didn't verify; the endpoint path is per-user and per-state-directory. |
 
@@ -804,7 +895,7 @@ constraints, and its own threat-model update is part of that work:
 | # | Threat | Required mitigation |
 |---|---|---|
 | R1 | Port exposed to the internet or LAN | Never bind `0.0.0.0` by default. Remote access goes through a private overlay (e.g. Tailscale) or a user-run tunnel; Hangar binds the overlay interface only when the user enables it, and shows the exposure in the UI. |
-| R2 | Token theft over plaintext | TLS required for any non-loopback bind (the overlay's certificates, or a local CA the user installs); HSTS; cookies `Secure`. |
+| R2 | Token theft over plaintext | TLS required for any non-loopback bind (the overlay's certificates, or a local CA the user installs); HSTS; credentials only in `Authorization` headers and first WebSocket messages, never cookies or URLs. |
 | R3 | Stolen or lost phone | Per-device tokens from QR pairing (short-lived one-time code shown on the desktop, confirmed there), listed with last-seen time, revocable from the desktop; tokens stored hashed server-side. |
 | R4 | Over-privileged devices | Scopes per device: `view` (default), `answer`, `approve`. No terminal input from remote devices in the first remote version; quick actions only. |
 | R5 | Phished or mis-tapped approvals | Approvals reach the agent only through the blocking decision hook ([6.9](#69-blocking-decision-hook-seam)), which falls back to the terminal on timeout and never defaults to allow. Risk comes from the fail-closed classifier ([6.10](#610-risk-classifier)). Risky actions (commands that write remotely or delete) need step-up (press-and-hold plus a passkey/WebAuthn on the phone); the approval card shows the exact command, cwd and branch; approvals already handled on the desktop are shown as such. |
@@ -830,6 +921,7 @@ src/
 web/            dashboard SPA (React + Vite + xterm.js), built into dist/web
 test/           unit tests (node:test), mirrors src/
 docs/           this document and later design notes
+scripts/        repository scripts (pack smoke test)
 ```
 
 Import rules (checked by ESLint `no-restricted-imports`): `protocol` imports nothing else; `cli/notify` imports
@@ -869,7 +961,7 @@ Small PRs, each green on all three OSes, each merged by the Founder:
   defaults.
 - **3. Session host**: host protocol v1 with version negotiation and draining, pty backend, ring buffer, IPC
   endpoints per OS, installed copies ([8.4](#84-installed-copies-and-upgrades)), native tests.
-- **4. Coordinator core**: HTTP server, auth (token + cookie, Host/Origin checks), discovery, launch/stop/close with
+- **4. Coordinator core**: HTTP server, auth (launch code, credential exchange, Host/Origin checks), discovery, launch/stop/close with
   a fake agent, persistence, adoption.
 - **5. Claude Code end to end** (pulled forward): adapter, `notify`, hook ingress and inbox for one agent, with a
   terminal WS and a minimal SPA, so the whole path is proven early.
@@ -896,6 +988,7 @@ Tracked here until each lands in the step named:
 | A push outbox (queued notifications with retry) for the v0.2 phone app. | v0.2 |
 | A fake agent that emits hooks like a real one, for end-to-end tests. | 4 / 5 |
 | A browser-level UI test (Playwright against the built SPA). | 8 |
+| Pin GitHub Actions to commit SHAs instead of `@v5` tags. Not done in PR #1: this session's GitHub access is limited to our own repositories, so it can't look up the upstream SHAs; do it with Dependabot (or a session that can read `actions/*`). | 2 |
 | Align with `hangar-plan/1` once hangar-crew's review settles: a `.hangar/runs/<plan-id>.jsonl` reader, interventions and decisions, per-task assignees and worktrees, the approval digest, and an undo mechanism. | v0.3 |
 
 ## 15. Open questions and dependencies
