@@ -98,10 +98,12 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   [3](#3-identities)); PIDs, pipe paths, hook tokens and conversation file paths stay server-side.
 - **Launch**: validates the request, canonicalises cwd, resolves the agent executable, builds the argument array
   and environment through the agent adapter (hook injection included), and asks the host to spawn.
-- **Groups**: automatic cwd buckets plus durable custom groups, with pure model functions shared with the SPA
+- **Groups**: automatic buckets plus durable custom groups. An automatic bucket is keyed by the repository's git
+  common dir when the cwd is inside a git repository (so worktrees of one repo share a bucket), otherwise by the
+  canonical cwd. Group rules are pure model functions shared with the SPA
   (so keyboard and drag-and-drop follow the same rules). Writes carry a revision number; a stale revision gets
   `409` instead of silently overwriting another window.
-- **Attention**: ingests hook events and fallback signals, keeps one attention state per session, and publishes
+- **Attention and inbox**: ingests hook events and fallback signals, keeps inbox items and a summary state per session ([6.1](#61-model)), and publishes
   changes on SSE.
 - **Settings and persistence**: atomic JSON files in the state directory.
 - **Discovery**: writes `coordinator.json` (port, pid, protocol version, start time) so the CLI, hooks and a second
@@ -171,6 +173,35 @@ theme preferences.
 | MCP gateway | `/api/mcp` reserved; adapters accept an optional `mcpServers` launch input that is empty in v0.1 | v0.2 |
 | Plan board | Sessions carry an optional `taskRef` (`<plan-id>#T<n>`, per `hangar-plan/1`) in metadata; no routes | v0.3 |
 | Worktrees | `LaunchRequest.worktree` reserved, rejected if set | v0.3 |
+| Blocking decision hook | `agent-hangar decide` reserved; `InboxItem.kind = 'permission'` with `resolvedBy`; see [6.9](#69-blocking-decision-hook-seam) | v0.2 |
+| Risk classifier | `classifyRisk()` in `src/protocol/risk.ts`, pure and fail-closed; see [6.10](#610-risk-classifier) | v0.1 (used for display only) |
+
+### 2.7 Where the later services live
+
+Route prefixes alone are not a design, so each later service has a home now, even though none is built in v0.1.
+
+| Service | Process | Survives a coordinator restart? | Notes |
+|---|---|---|---|
+| **Browser service** (v0.2) | A supervisor module in the coordinator that starts one worker process per owning session (Playwright + system Chrome/Edge). Workers are children of the coordinator, not the host: a browser crash must never touch terminals, and browser state is not worth keeping across a coordinator restart. | No; workers are restarted lazily, tabs restored from the last URL list | Owner IDs and the control token are in [3](#3-identities). One **control token** per browser decides who drives: `agent:<sessionId>` or `human:<principal>`; "Take over" moves it to the human and pauses agent actions with a structured `user_driving` error. |
+| **MCP connector gateway** (v0.2) | A separate **gateway process** (`agent-hangar gateway`), started and supervised by the coordinator, holding connector tokens. Agents connect to it over Streamable HTTP on loopback with a per-session MCP token. | Yes: it is its own process, so agents' MCP connections stay up while the coordinator restarts; it re-registers with the new coordinator. Calls needing approval wait (bounded) until the coordinator is back. | Tokens live in the OS keychain. That needs a native keychain module (or shelling out to `security` / `secret-tool` / Windows Credential Manager), which goes beyond L12's two-runtime-dependency target. That is accepted for the gateway only, as an optional dependency loaded only when a connector is configured. |
+| **Check runner** (v0.3) | A coordinator module that runs a plan task's `test`/`checks` commands itself (the "re-run by Hangar" evidence on Review and Decide), as child processes in the task's worktree, with a timeout, output cap and no TTY. | No; a run in flight is marked `interrupted` and re-run | Exit codes are the only red/green signal (`hangar-plan/1` §6). Runs never inherit the hook token or MCP token. |
+| **Worktree manager** (v0.3) | A coordinator module calling `git` with argument arrays. | n/a (state is in git and metadata) | Groups key on the repository's **git common dir** (`git rev-parse --git-common-dir`), not cwd, so a repo and its worktrees stay in one group. One writer per worktree is enforced here. |
+| **Remote access / PWA** (v0.2) | The coordinator, on a second listener bound to the overlay interface only when enabled. | Same as the coordinator | See [11.5](#115-remote-access-not-in-v01-design-constraints-for-v02). |
+
+**Child and sub-agent processes** inherit the agent's environment, including `AGENT_HANGAR_SESSION_ID` and the hook
+token. Without care their hooks would be attributed to the parent session (a subagent's `Stop` marking the parent
+ready for review). Rules:
+
+- Adapters tell top-level events from child events wherever the agent says so: Claude Code has separate
+  `SubagentStop` (ignored for attention) and every hook payload carries the `session_id` of the conversation that
+  fired it; Codex `notify` payloads carry the thread ID; OpenCode events carry the session ID and parent ID; pi's
+  extension reports only for the top-level session ([6.6](#66-pi)).
+- The coordinator pins the **first** conversation ID reported for a session as its top-level ID. Events carrying
+  a different conversation ID are recorded as child activity (shown as a counter, never changing attention) unless
+  the adapter marks them as a deliberate new top-level conversation (e.g. Claude Code `/clear`, which fires
+  `SessionStart` with `source: "clear"`).
+- Child agents launched as *separate Hangar sessions* (v0.3 dispatch) get their own session ID and token; the
+  launcher strips the parent's `AGENT_HANGAR_*` variables first.
 
 ## 3. Identities
 
@@ -183,7 +214,10 @@ Kept separate on purpose (from the brief):
 | Conversation reference | Claude session ID, Codex thread ID, OpenCode session ID, pi session file | Coordinator only (used for resume); the SPA gets `resumable: true` |
 | Group ID / cwd bucket | `g_…` / canonical cwd | Everyone |
 | Hook token | 32 random bytes, base64url | Agent process env and coordinator memory only |
-| Principal | `local-owner` | Coordinator |
+| Principal | `local-owner` (v0.1); later `device:<id>` for paired phones | Coordinator; shown as `resolvedBy` on inbox items |
+| Inbox item ID | `i_01JH…` (ULID) | Everyone; see [6.1](#61-model) |
+| Agent request ID | Claude `tool_use_id`, OpenCode permission ID, … | Coordinator; used to match a decision to the agent's own request |
+| Browser owner / control token (v0.2) | owner = session ID; control = `agent:<sessionId>` or `human:<principal>` | Everyone (who is driving); grants are coordinator-only |
 
 The browser receives a `SessionView` built by an allowlist projection (name, cwd, kind, status, attention, group,
 colour, resumable, createdAt, recreatedFromId). A unit test asserts that adding a field to the registry record
@@ -229,10 +263,20 @@ Wording follows the UX review:
 - **Stop agent**: the coordinator asks the host to end the process tree (SIGHUP then SIGTERM then SIGKILL after
   timeouts on Unix; ConPTY close then process-tree kill on Windows). Metadata stays; the session is resumable if
   a conversation reference was reported.
+- **Restart fresh**: stop, then start the same agent in the same cwd with a *new* conversation (no resume). Kept
+  as a separate, explicit action so a fresh start is never what "Resume" silently does.
 - **Close & remove**: stop, then delete metadata and the session directory (confirmation in the UI).
+- **Close & remove worktree** (v0.3, sessions launched in a Hangar worktree): stop, then check the worktree with
+  `git status --porcelain` and `git log <base>..HEAD`; if anything is uncommitted or unpushed, the confirmation
+  lists it and needs an explicit "discard" choice. Then `git worktree remove` (never `rm -rf`) and branch deletion
+  only if merged.
 - **Resume**: spawns the agent again with `adapter.resumeArgs(ref)` in the same cwd, new host target, same session
   ID, and `recreatedFromId` kept for lineage. Never silently starts a fresh conversation: no reference means no
   Resume button.
+
+Exit states are distinct: **exited** (exit code 0 after Stop or a normal quit), **crashed** (non-zero exit or a
+signal Hangar didn't send; shows the exit code or signal and offers Resume / Restart fresh), and **lost** (the host
+went away; [7](#7-reconnect-and-resync)).
 
 A termination failure leaves the session in place with the error shown. The host never signals PID 0 or a
 negative PID, and only signals processes it spawned.
@@ -253,8 +297,18 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
 - **Handshake**: `{"t":"hello","protocol":"agent-hangar.host.v1","role":"coordinator","proof":…}` → host replies
   with its version, `hostInstanceId` and its own proof. Both proofs are HMACs over a fresh nonce with the host
   secret (32 random bytes in `<state>/tokens/host`, `0600`), so neither side sends the secret itself. A client
-  that fails the handshake is disconnected. Mismatched major version: the coordinator refuses and tells the user to run
-  `agent-hangar stop --all` or keep the old version until sessions end.
+  that fails the handshake is disconnected.
+- **Compatibility and upgrades**: hosts are versioned separately from the coordinator (`host.v1`, `host.v2`, …),
+  and an upgrade never forces `stop --all`:
+  - A coordinator speaks the current host protocol **and the previous major version**. It keeps talking to an
+    older host that still has sessions, but launches new sessions only in a host of the current version.
+  - An older host is **drained**: it accepts no new spawns, keeps serving its sessions until they all exit, then
+    shuts itself down. Several hosts can therefore run at once, one per protocol version, each with its own
+    endpoint (`host-v1.sock`, `host-v2.sock`; pipe names likewise).
+  - A host older than the previous major version is shown as "needs the older Agent Hangar to view"; its
+    sessions keep running and are never killed by the newer coordinator.
+  - The host binary a session runs in is the versioned copy described in [8.4](#84-installed-copies-and-upgrades),
+    so an upgraded npm package doesn't change code under a running host.
 - **Requests** (JSON, correlated by `id`): `spawn`, `list`, `write`, `resize`, `kill`, `attach`
   (`{hostId, fromOffset}`), `detach`.
 - **Events**: `data` (binary frame: `hostId`, `offset`, bytes), `exit` (`hostId`, `exitCode`, `signal`),
@@ -277,6 +331,7 @@ All routes are under `/api`, require auth (except `/api/health` and `/api/auth/s
 | `PATCH /api/sessions/:id` | Rename, colour, group move |
 | `POST /api/sessions/:id/stop` · `/resume` · `/attention/ack` | Lifecycle and attention actions |
 | `DELETE /api/sessions/:id` | Close & remove |
+| `GET /api/inbox` · `POST /api/inbox/:id/resolve` | Inbox and Ready-for-review items; v0.1 resolve accepts only `accepted`/`dismissed` |
 | `GET /api/agents` | Detected agents and versions |
 | `GET /api/fs/dirs?path=&q=` | Launcher directory browsing (directories only, no file contents) |
 | `PUT /api/groups` | Replace the group model with `If-Match: <revision>` |
@@ -289,26 +344,45 @@ All routes are under `/api`, require auth (except `/api/health` and `/api/auth/s
 Small lifecycle events, not terminal bytes. Each event has a coordinator-wide `id` (monotonic integer for this
 coordinator instance) and the `instanceId` it belongs to:
 
-`session.created | session.updated | session.exited | session.removed | attention.changed | groups.changed |
-settings.changed | packs.changed | reset`
+`session.created | session.updated | session.exited | session.removed | attention.changed | inbox.created |
+inbox.updated | groups.changed | settings.changed | packs.changed | reset`
 
 The coordinator keeps the last 1,000 events in memory. On reconnect the client sends `Last-Event-ID`; if the ID
 is from another instance or older than the buffer, the server sends a single `reset` and the client refetches
 `/api/state`. The client uses `fetch` streaming (not `EventSource`) so it can send headers and control retries.
 
-### 5.4 Terminal WebSocket `/api/sessions/:id/terminal`
+### 5.4 Terminal WebSocket `/api/sessions/:id/terminal?offset=<n>`
 
 - **Subprotocol**: `agent-hangar.terminal.v1`; the server refuses an upgrade without it.
-- **Server → client**: binary frames are raw terminal output. JSON text frames are control:
-  `{"type":"hello","offset":n,"cols":c,"rows":r,"readOnly":bool}`, `{"type":"replay-start","from":n}`,
-  `{"type":"replay-end","offset":n}`, `{"type":"gap","from":n,"to":m}` (requested offset fell out of the ring
-  buffer), `{"type":"exit","code":n}`.
-- **Client → server** (text frames only): `{"type":"input","data":"…"}` (max 8,192 UTF-8 bytes),
-  `{"type":"resize","cols":120,"rows":40}` (cols 2–500, rows 1–200), `{"type":"resume","offset":n}`.
-  Unknown types, extra keys, prototype keys (`__proto__`, `constructor`, `prototype`) and oversized frames are
-  rejected and the socket is closed with code 1008.
+- **Resume point in the URL**: the client puts the last output offset it rendered in the upgrade URL
+  (`?offset=<n>`, omitted on first attach). The offset is not a secret and not a credential. Because the
+  server knows where to start before it sends anything, there is no window in which live output can race the
+  replay.
+- **Order on attach**: `hello` → `replay-start` → replayed binary frames → `replay-end` → live binary frames.
+  The server queues live output for that viewer until `replay-end` has been sent.
+- **Server → client, binary frames**: an 8-byte header (the stream offset of the frame's first byte, as two
+  big-endian uint32 halves, high then low) followed by raw terminal bytes. Every frame carries its offset, so
+  the client always knows exactly where it is and can detect a gap itself.
+- **Server → client, JSON text frames**: `{"type":"hello","offset":n,"cols":c,"rows":r,"readOnly":bool,"sizeOwner":bool}`,
+  `{"type":"replay-start","from":n}`, `{"type":"replay-end","offset":n}`, `{"type":"gap","from":n,"to":m}` (the
+  requested offset fell out of the ring buffer), `{"type":"mode","readOnly":bool}` (sent when the read-only
+  switch changes after `hello`), `{"type":"size","cols":c,"rows":r,"sizeOwner":bool}` (the PTY was resized or
+  size ownership moved), `{"type":"exit","code":n,"signal":s|null}`.
+- **Client → server** (text frames only): `{"type":"input","data":"…"}` (max 8,192 UTF-8 bytes) and
+  `{"type":"resize","cols":120,"rows":40}` (cols 2–500, rows 1–200). Unknown types, extra keys, prototype keys
+  (`__proto__`, `constructor`, `prototype`) and oversized frames are rejected and the socket is closed with code
+  1008.
+- **Pastes and large input**: the 8 KiB limit is per frame, not per paste. The client splits larger input into
+  frames of at most 8,192 UTF-8 bytes, cutting only on code-point boundaries and never inside a bracketed-paste
+  marker (`ESC[200~` … `ESC[201~` are sent whole), and sends them in order on the same socket. The server
+  forwards them in order; a paste interrupted by a disconnect is not resent ([7](#7-reconnect-and-resync)).
+  Pastes over 1 MiB ask for confirmation in the UI.
+- **Terminal size ownership**: the PTY has one size. The **size owner** is the most recently *focused writable*
+  viewer (keyboard focus or input in the terminal); only its `resize` frames change the PTY. Other viewers render
+  at the owner's size (scaled or scrolled). A remote viewer (v0.2 phone) never becomes size owner unless the user
+  taps "Fit to this screen", which takes ownership until the desktop sends input again.
 - **Read-only**: when the session or global switch is read-only, input frames are dropped and counted, never
-  forwarded.
+  forwarded; the change is announced with a `mode` frame.
 
 ### 5.5 Hook ingress
 
@@ -321,24 +395,61 @@ The payload is untrusted text: it is bounded, stripped of control characters and
 
 ### 6.1 Model
 
-Each session has one attention state, derived from the latest signal:
+Two layers, kept separate: **session attention** (a summary state per session, for the sidebar) and **inbox
+items** (one record per thing that wants a person, for the inbox and later the phone).
+
+**Session attention** is derived from the session's open inbox items and its latest lifecycle signal:
 
 | State | Meaning | Shape and word in the UI |
 |---|---|---|
-| `needs-permission` | Agent is waiting for a permission decision in its TUI | ◆ Needs you |
-| `needs-input` | Agent asked a question or is idle waiting for a prompt after asking | ◆ Needs you |
-| `done` | Turn finished; result ready for review | ✓ Done |
-| `error` | Agent reported an error or exited non-zero | ✕ Failed |
+| `needs-you` | At least one open `permission` or `question` item | ◆ Needs you |
+| `review` | At least one open `review` item and nothing that needs you | ✓ Ready for review |
+| `error` | Agent reported an error or crashed | ✕ Failed |
 | `running` | Prompt submitted / tool running | ring, Running |
 | `idle` | Nothing pending | ○ Idle |
-| `unknown` | No hooks installed (adopted tmux session, unsupported version) | ? Status unknown |
+| `unknown` | No hook seen (adopted session, unsupported version, hooks broken) | ? Status unknown |
 
-Signals carry `source: 'hook' | 'fallback'`. A hook signal always wins over a fallback one. Acknowledging
-(selecting the session, or the inbox action) moves `done` to `idle`; `needs-*` clears only when the next hook
-says the agent moved on (`running`, `done`), because the decision itself happens in the agent's TUI. The inbox
-is a list over sessions in `needs-*`, `done` and `error`, oldest first.
+**Inbox items** are first-class records in the coordinator:
 
-The attention marker is not the decision UI: in v0.1 the user answers permission prompts in the real terminal.
+```ts
+interface InboxItem {
+  id: string;                     // i_<ULID>
+  sessionId: string;
+  kind: 'permission' | 'question' | 'review' | 'error'
+      | 'connector-write' | 'decide';  // last two reserved: v0.2 MCP gateway, v0.3 plan board
+  agentRequestId?: string;        // the agent's own ID for the request (e.g. Claude tool_use_id), when it gives one
+  title: string;                  // bounded plain text
+  detail?: { command?: string; cwd?: string; tool?: string; text?: string };  // bounded, as reported
+  risk: RiskTier;                 // from classifyRisk(); 'unknown' is treated as the highest tier (6.10)
+  confidence: 'hook' | 'fallback'; // hook = from the agent's own event; fallback = bell/OSC
+  createdAt: string;              // RFC 3339
+  expiresAt?: string;             // after this, the item can no longer be acted on remotely
+  stale: boolean;                 // the agent moved on (a later hook) without Hangar seeing a resolution
+  resolution?: {
+    outcome: 'allowed' | 'denied' | 'answered' | 'accepted' | 'changes-requested' | 'dismissed' | 'superseded';
+    resolvedBy: { principal: string; via: 'desktop' | 'phone' | 'terminal' | 'agent' };
+    at: string;
+  };
+}
+```
+
+Rules:
+
+- Hooks create items (`claude:permission` → `permission`, `claude:stop` → `review`, …). A later hook for the same
+  session that shows the agent moved on (`UserPromptSubmit`, a tool result, `Stop` after a permission) resolves
+  open `permission`/`question` items as `superseded` with `via: 'terminal'` when Hangar didn't resolve them itself;
+  if it can't tell, the item is marked `stale` instead of being guessed closed.
+- `review` items (a finished turn) go to a separate **Ready for review** list, not the inbox, matching the mocks:
+  the inbox is for things blocked on you. Acknowledging a review item (select the session or press Done) resolves it
+  as `accepted` by the desktop principal.
+- Items are kept 7 days after resolution, then pruned; open items survive a coordinator restart (persisted).
+- Fallback signals create items with `confidence: 'fallback'` and `risk: 'unknown'`; a hook item for the same
+  session within 2 s supersedes them.
+- The inbox lists open items oldest first; the sidebar never duplicates it (UX review, item 3).
+
+In v0.1 the attention marker is not the decision UI: the user answers permission prompts in the real terminal,
+so v0.1 items are resolved only via `terminal` or by acknowledgement. Deciding from Hangar is the
+[6.9](#69-blocking-decision-hook-seam) seam.
 
 ### 6.2 The `notify` CLI
 
@@ -357,8 +468,12 @@ agent-hangar notify <agent>:<event> [json-arg]
 - Never blocks the agent's decision: it doesn't return hook decisions or exit 2.
 - Starts in under ~60 ms: only `node:` built-ins and the protocol module.
 
-The hook command is written as an absolute path to the running Node binary plus the CLI script
-(`"<node>" "<…>/dist/cli/notify.js"`), so it works when `agent-hangar` is run through `npx` and isn't on PATH.
+The hook command is written as an absolute path to the Node binary plus the **installed copy** of the CLI script,
+`"<node>" "<state>/versions/<version>/notify.js"` ([8.4](#84-installed-copies-and-upgrades)), never a path inside
+the npx cache. A cache clean or an upgrade therefore can't break the hooks of a running session.
+
+`notify` is deliberately **non-blocking**: it only reports. Anything that waits for a person's decision goes through
+the separate decision hook ([6.9](#69-blocking-decision-hook-seam)).
 
 ### 6.3 Claude Code
 
@@ -369,9 +484,9 @@ the user's own settings, so their hooks keep running; ours are additive.
 |---|---|---|
 | `SessionStart` | `claude:session-start` | records `session_id` as the conversation reference; `idle` |
 | `UserPromptSubmit` | `claude:prompt` | `running` |
-| `Notification` (matcher `permission_prompt`) | `claude:permission` | `needs-permission` |
-| `Notification` (matcher `idle_prompt`) | `claude:idle` | `needs-input` |
-| `Stop` | `claude:stop` | `done` |
+| `Notification` (matcher `permission_prompt`) | `claude:permission` | `permission` item |
+| `Notification` (matcher `idle_prompt`) | `claude:idle` | `question` item (idle after asking) |
+| `Stop` | `claude:stop` | `review` item; open permission/question items superseded |
 | `SessionEnd` | `claude:session-end` | `idle` / exited |
 
 Resume: `claude --resume <session_id>`. The hook JSON on stdin carries `session_id`, `cwd` and
@@ -382,7 +497,7 @@ Resume: `claude --resume <session_id>`. The hook JSON on stdin carries `session_
 Injected with `codex -c 'notify=["<node>","<…>/notify.js","codex:notify"]'`. Codex runs the `notify` program
 with a JSON argument (`type: "agent-turn-complete"`, thread ID, last assistant message) at the end of each turn.
 
-- `agent-turn-complete` → `done`, and the thread ID becomes the conversation reference (`codex resume <id>`).
+- `agent-turn-complete` → `review` item, and the thread ID becomes the conversation reference (`codex resume <id>`).
 - Codex's `notify` doesn't fire on approval requests in the versions we know. Permission waits therefore come
   from the fallback: we also set `-c tui.notifications=true` so the Codex TUI emits a terminal notification
   (OSC 9) when it needs approval, which the host detects. This is still deterministic (emitted by Codex's code,
@@ -403,8 +518,8 @@ the event JSON on stdin:
 | OpenCode event | Our event | Attention |
 |---|---|---|
 | `session.created` / `session.updated` | `opencode:session` | conversation reference (session ID) |
-| `permission.updated` (asked) | `opencode:permission` | `needs-permission` |
-| `session.idle` | `opencode:idle` | `done` |
+| `permission.updated` (asked) | `opencode:permission` | `permission` item (OpenCode's permission ID as `agentRequestId`) |
+| `session.idle` | `opencode:idle` | `review` item |
 | `session.error` | `opencode:error` | `error` |
 
 The plugin is fire-and-forget (`spawn` with `detached`, no await on the result) so it can't slow the agent.
@@ -417,10 +532,10 @@ pi loads TypeScript extensions; the adapter passes `--extension <session-dir>/pi
 extension listens to pi's lifecycle events (`session_start`, `agent_start`, `agent_end`) and to events from the
 permission and ask-user extensions when present, and spawns `notify` the same way as the OpenCode plugin.
 
-- `agent_start` → `running`; `agent_end` → `done`; `session_start` → conversation reference (session file,
+- `agent_start` → `running`; `agent_end` → `review` item; `session_start` → conversation reference (session file,
   kept server-side).
 - pi has no built-in permission prompt. If `@gotgenes/pi-permission-system` or `pi-ask-user` is installed, their
-  prompt events map to `needs-permission` / `needs-input`. Without them, pi's own `agent_end` is the only signal
+  prompt events map to `permission` / `question` items. Without them, pi's own `agent_end` is the only signal
   besides the fallback.
 - Child agents (pi-subagents) must not overwrite the top-level conversation reference: the extension only
   reports `session_start` for the top-level session, and the coordinator ignores a reference change after the
@@ -430,7 +545,7 @@ permission and ask-user extensions when present, and spawns `notify` the same wa
 
 The host scans PTY output with a small state machine (not regexes over text): BEL (`0x07`) outside any escape
 sequence, `OSC 9 ; <text> ST` and `OSC 777 ; notify ; <title> ; <body> ST`. These raise a
-`source: 'fallback'` signal → `needs-input` with the bounded text, unless a hook signal arrived in the last 2 s.
+`confidence: 'fallback'` `question` item (risk `unknown`) with the bounded text, unless a hook signal arrived in the last 2 s.
 We don't scrape screen contents for prompts.
 
 ### 6.8 Hook flow (sequence)
@@ -441,7 +556,7 @@ Agent (e.g. Claude Code)          notify CLI                   Coordinator      
    |---- runs hook, JSON on stdin --->|                             |                        |
    |                                  |-- POST /api/hooks/:id ----->|                        |
    |                                  |   Bearer <hook token>       |-- adapter.parseHook    |
-   |                                  |<---------- 204 -------------|-- attention: needs-permission
+   |                                  |<---------- 204 -------------|-- inbox item: permission
    |<---- exit 0, no output ----------|                             |-- SSE attention.changed ->|
    |                                  |                             |                        |-- inbox row ◆
    |  (user answers in the terminal; next hook UserPromptSubmit/Stop moves state on)          |
@@ -450,6 +565,46 @@ Agent (e.g. Claude Code)          notify CLI                   Coordinator      
 If the coordinator is down, `notify` gets a connection refusal in a few milliseconds and exits 0; the agent is
 unaffected and the state is corrected on the next hook after the coordinator is back.
 
+### 6.9 Blocking decision-hook seam
+
+Reserved, not built in v0.1. Phone approvals (v0.2), one-click approvals from the inbox, connector write actions
+and Decide need the agent to **wait** for an answer from Hangar. This is a different contract from `notify`, so it
+is a separate entry point:
+
+```txt
+agent-hangar decide <agent>:<event>     # reserved; exits 0 with no output in v0.1 (= "no decision, ask in the terminal")
+```
+
+- Used only where an agent offers a *blocking* hook that can return a decision. Claude Code's `PreToolUse` /
+  permission-request hooks can return allow/deny; Codex, OpenCode and pi are checked per pinned version. Agents
+  without one keep deciding in the terminal.
+- Creates a `permission` inbox item with the agent's request ID, then waits up to a **timeout** (default 60 s,
+  never more than the agent's own hook timeout minus a margin) for a resolution. On timeout, coordinator down, or
+  any error it returns **"no decision"**, which makes the agent fall back to its normal terminal prompt. It never
+  returns "allow" by default.
+- Only `principal`s with the `approve` scope can resolve it; risk tiers above `writes-local` need the step-up of
+  R5 on remote devices. The decision is matched to the request by `agentRequestId` and expires with the item.
+- The terminal stays authoritative: if the user answers in the terminal first, the item is resolved `via:
+  'terminal'` and a late Hangar decision is discarded.
+
+### 6.10 Risk classifier
+
+`classifyRisk(request) → RiskTier` in `src/protocol/risk.ts` (pure, no I/O, shared with the SPA), reserved for
+step 2 and used in v0.1 only to label inbox items.
+
+| Tier | Examples |
+|---|---|
+| `read-only` | reading files, `git status`, `ls`, searches |
+| `writes-local` | editing files in the session's cwd, `npm install`, local commits |
+| `touches-remote` | `git push`, `kubectl`, `terraform apply`, network writes, connector writes |
+| `destructive` | `rm -rf`, `git reset --hard`, force-push, deleting branches or worktrees |
+| `unknown` | anything not matched |
+
+It **fails closed**: `unknown` is ranked as the highest tier everywhere a tier gates an action, and a parse
+failure yields `unknown`. Claude Code's `Notification` hook and Codex's OSC 9 carry only display text, so items
+from them are always `unknown` until a structured hook (6.9) supplies the tool name and arguments. The classifier
+only ever makes approval *harder*; it never auto-approves.
+
 ## 7. Reconnect and resync
 
 The rule: **never replay human keystrokes**. Output can be replayed; input cannot.
@@ -457,10 +612,20 @@ The rule: **never replay human keystrokes**. Output can be replayed; input canno
 - **Terminal WS**: the client tracks the last output `offset` it rendered. On disconnect it shows a
   "Reconnecting…" overlay and makes input read-only locally (keystrokes typed while disconnected are dropped
   with a visible note, not queued). It reconnects with exponential backoff (250 ms doubling to 10 s, with
-  jitter) and sends `{"type":"resume","offset":n}`. The server replays from the ring buffer (`replay-start` …
-  `replay-end`) and continues live. If the offset is gone, it sends `gap`; the client resets the terminal and
-  replays the whole buffer, which agent TUIs then repaint on the next resize (the client sends one after
-  replay).
+  jitter), putting its offset in the upgrade URL ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)). The
+  server replays from the ring buffer (`replay-start` … `replay-end`) and continues live. If the offset is gone,
+  it sends `gap`; the client resets the terminal and replays what the buffer holds.
+- **Replay boundaries (known problem, spike before step 6)**: replay from an arbitrary offset can start in the
+  middle of an escape sequence, and the bytes before it may have switched to the alternate screen, set scroll
+  regions, modes or colours that the replay never shows. Two options, to be decided by a spike:
+  1. **Terminal-state snapshot**: the coordinator (not the host) keeps a headless terminal emulator per session
+     (`@xterm/headless` + the serialize addon) fed from the stream, and on reconnect sends a serialized screen
+     (alternate screen, modes, cursor) followed by live output from the snapshot's offset.
+  2. **Safe boundary + forced repaint**: the host records offsets where the parser was in the ground state;
+     replay starts at the latest safe offset before the requested one, and after replay the coordinator nudges a
+     repaint (resize by one column and back, which full-screen TUIs answer with a redraw).
+  Option 1 is more faithful but costs memory and CPU per session; option 2 is cheap but relies on the TUI
+  repainting. The spike measures both with the four agents and picks one.
 - **SSE**: `Last-Event-ID` resume or `reset` → refetch `/api/state` (see [5.3](#53-sse-apievents)).
 - **Coordinator restart**: the SPA sees both streams drop, polls `/api/health`, re-authenticates with its
   cookie, refetches state, and reattaches terminals with their offsets. Host offsets are per host target, so
@@ -504,6 +669,20 @@ settings (bind address, auth) are user-config or flag only.
 | Ring buffer | 2 MiB per session |
 | Max sessions | 50 |
 | Browser, remote, MCP gateway | Off and not available in v0.1 |
+
+### 8.4 Installed copies and upgrades
+
+`npx agent-hangar` runs from npm's cache, which can be cleaned or replaced at any time. Anything a *running*
+session depends on is therefore copied out of it on start:
+
+- `<state>/versions/<version>/` holds `notify.js`, `decide.js`, the host entry and its bundled dependencies
+  (node-pty's prebuilt binary for this platform included), written once per version, read-only afterwards,
+  verified by a content hash recorded next to it.
+- Hook config files and the host are started from that copy. The Node binary path is recorded too; if it
+  disappears (e.g. an nvm switch), `doctor` and the session view say "hooks broken" and offer Restart.
+- A version directory is deleted only when no session, host or hook config refers to it (reference list in
+  `<state>/versions/refs.json`), so an upgrade never pulls code out from under a live session.
+- The coordinator itself may run from the npx cache: restarting it is safe ([7](#7-reconnect-and-resync)).
 
 ## 9. Packs (Hangar Crew)
 
@@ -628,7 +807,7 @@ constraints, and its own threat-model update is part of that work:
 | R2 | Token theft over plaintext | TLS required for any non-loopback bind (the overlay's certificates, or a local CA the user installs); HSTS; cookies `Secure`. |
 | R3 | Stolen or lost phone | Per-device tokens from QR pairing (short-lived one-time code shown on the desktop, confirmed there), listed with last-seen time, revocable from the desktop; tokens stored hashed server-side. |
 | R4 | Over-privileged devices | Scopes per device: `view` (default), `answer`, `approve`. No terminal input from remote devices in the first remote version; quick actions only. |
-| R5 | Phished or mis-tapped approvals | Risky actions (commands that write remotely or delete) need step-up (press-and-hold plus a passkey/WebAuthn on the phone); the approval card shows the exact command, cwd and branch; approvals already handled on the desktop are shown as such. |
+| R5 | Phished or mis-tapped approvals | Approvals reach the agent only through the blocking decision hook ([6.9](#69-blocking-decision-hook-seam)), which falls back to the terminal on timeout and never defaults to allow. Risk comes from the fail-closed classifier ([6.10](#610-risk-classifier)). Risky actions (commands that write remotely or delete) need step-up (press-and-hold plus a passkey/WebAuthn on the phone); the approval card shows the exact command, cwd and branch; approvals already handled on the desktop are shown as such. |
 | R6 | Brute force and abuse | Rate limits per device and per IP on auth and actions; lockout with desktop notification. |
 | R7 | Push notification leakage | Push payloads carry no command text or code, only "session X needs you"; content is fetched after the app opens. |
 | R8 | Audit | Every remote action is logged locally with device, scope and time; visible in the dashboard. |
@@ -677,25 +856,52 @@ only `protocol` and `platform`; `host` doesn't import `coordinator` or `agents`;
 
 Small PRs, each green on all three OSes, each merged by the Founder:
 
-1. **This PR**: architecture, scaffold (TypeScript, lint, tests, CI), protocol seed (terminal frame validator) and
-   platform paths.
-2. **Protocol and models**: identities, `SessionView` projection, group model functions, attention state
-   machine, storage sanitisers, settings defaults.
-3. **Session host**: host protocol v1, pty backend, ring buffer, IPC endpoints per OS, native tests.
-4. **Coordinator core**: HTTP server, auth (token + cookie, Host/Origin checks), discovery, launch/stop/close with
-   a fake agent, persistence, adoption.
-5. **Terminal WS + minimal SPA**: Vite + React shell, xterm.js terminal, input/resize, read-only switch.
-6. **Reconnect and resync**: offsets, replay, gap handling, SSE resume/reset.
-7. **Agent adapters + notify**: Claude Code, Codex, OpenCode, pi; hook ingress; fallback detector.
-8. **Dashboard**: launcher, groups, attention inbox, command palette, accessibility pass.
-9. **Packs**: crew-core loader and per-session apply (depends on hangar-crew).
-10. **tmux adopt backend** (optional), `doctor`, packaging smoke test from a packed tarball.
+- **1. This PR**: architecture, scaffold (TypeScript, lint, tests, CI), protocol seed (terminal frames, output frame
+  header, paste chunking, resume offset) and platform paths.
+- **1.5. Windows-first spike** (on `windows-latest`, Node 26, before steps 3 and 7; throwaway code, findings
+  written up in `docs/spikes/`):
+  - node-pty prebuilds load when installed through `npx` (go/no-go for the easy install);
+  - ConPTY with `.cmd` shims, OSC 9 passthrough and resize;
+  - each of the four agents honours its injected hook, with real payloads recorded as contract-test fixtures;
+  - the replay-boundary question of [7](#7-reconnect-and-resync) (snapshot vs safe boundary + repaint).
+- **2. Protocol and models**: identities, `SessionView` projection, inbox items and session attention, risk
+  classifier (fail-closed), group model functions (git common dir buckets), storage sanitisers, settings
+  defaults.
+- **3. Session host**: host protocol v1 with version negotiation and draining, pty backend, ring buffer, IPC
+  endpoints per OS, installed copies ([8.4](#84-installed-copies-and-upgrades)), native tests.
+- **4. Coordinator core**: HTTP server, auth (token + cookie, Host/Origin checks), discovery, launch/stop/close with
+  a fake agent, persistence, adoption.
+- **5. Claude Code end to end** (pulled forward): adapter, `notify`, hook ingress and inbox for one agent, with a
+  terminal WS and a minimal SPA, so the whole path is proven early.
+- **6. Reconnect and resync**: offsets, replay per the spike's choice, gap handling, SSE resume/reset.
+- **7. Other adapters**: Codex, OpenCode, pi; fallback detector.
+- **8. Dashboard**: launcher, groups, inbox and Ready for review, command palette, accessibility pass.
+- **9. Packs**: crew-core loader and per-session apply (depends on hangar-crew PR #1).
+- **10. `doctor`**, packaging smoke test from a packed tarball.
+
+### Follow-ups from the design review (2026-12-30)
+
+Tracked here until each lands in the step named:
+
+| Follow-up | Step |
+|---|---|
+| Move fallback attention detection (BEL/OSC parsing and its meaning) out of the session host into the coordinator; the host only streams bytes. Keeps meaning out of the process whose restart kills sessions. | 3 / 7 |
+| Drop the tmux adopt backend from v0.1 (revisit after v0.1). | 3 |
+| Drop Codex chain-notify from v0.1; document that our `-c notify` overrides the user's own for Hangar sessions. | 7 |
+| Defer undoable project-level pack installs; v0.1 applies packs per session only and refuses agents that can't. | 9 |
+| Mutual HMAC host handshake: keep on Windows (no pipe DACL from Node); on Unix rely on the `0700`/`0600` socket and add HMAC later. | 3 |
+| Hook liveness: no `SessionStart` (or the agent's first event) within N seconds of launch → `unknown` with "hooks may be broken". | 5 |
+| API capability negotiation for a cached, offline PWA: `/api` reports `HTTP_API_VERSION` and capabilities; the client checks before use. | 4 |
+| A version field in the hook-ingress body and in SSE events. | 2 / 5 |
+| A push outbox (queued notifications with retry) for the v0.2 phone app. | v0.2 |
+| A fake agent that emits hooks like a real one, for end-to-end tests. | 4 / 5 |
+| A browser-level UI test (Playwright against the built SPA). | 8 |
+| Align with `hangar-plan/1` once hangar-crew's review settles: a `.hangar/runs/<plan-id>.jsonl` reader, interventions and decisions, per-task assignees and worktrees, the approval digest, and an undo mechanism. | v0.3 |
 
 ## 15. Open questions and dependencies
 
 | Item | Owner | Status |
 |---|---|---|
-| Base branch: the repository has no `main` yet, so the first PR can't target it. | Founder | Requested in Notion |
 | crew-core and `docs/plan-format.md` (`hangar-plan/1`) are in hangar-crew PR #1, not yet merged. Delivery step 9 needs crew-core on `main` (or a published version) to pin. | Founder (merge) | Open |
 | npm name `agent-hangar` appears unclaimed (registry 404 on 2026-12-30). Reserving or publishing it is a Founder action; `package.json` is `private: true` until then. | Founder | Later, with the first release |
 | Auth on by default on loopback (L3) departs from the brief's default. | CTO | Decided here (security design); the Founder can overrule |

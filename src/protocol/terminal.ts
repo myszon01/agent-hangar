@@ -13,10 +13,7 @@ export const TERMINAL_LIMITS = {
   maxFrameChars: 8192 * 6 + 64,
 } as const;
 
-export type TerminalClientFrame =
-  | { type: 'input'; data: string }
-  | { type: 'resize'; cols: number; rows: number }
-  | { type: 'resume'; offset: number };
+export type TerminalClientFrame = { type: 'input'; data: string } | { type: 'resize'; cols: number; rows: number };
 
 export type FrameResult =
   | { ok: true; frame: TerminalClientFrame }
@@ -36,7 +33,6 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_KEYS: Record<TerminalClientFrame['type'], readonly string[]> = {
   input: ['type', 'data'],
   resize: ['type', 'cols', 'rows'],
-  resume: ['type', 'offset'],
 };
 
 /** UTF-8 length without TextEncoder allocation of the whole string. */
@@ -83,7 +79,7 @@ export function parseTerminalClientFrame(raw: string): FrameResult {
 
   const record = value as Record<string, unknown>;
   const type = record['type'];
-  if (type !== 'input' && type !== 'resize' && type !== 'resume') return { ok: false, reason: 'unknown_type' };
+  if (type !== 'input' && type !== 'resize') return { ok: false, reason: 'unknown_type' };
 
   const allowed = ALLOWED_KEYS[type];
   const keys = Object.keys(record);
@@ -109,10 +105,75 @@ export function parseTerminalClientFrame(raw: string): FrameResult {
       }
       return { ok: true, frame: { type, cols, rows } };
     }
-    case 'resume': {
-      const offset = record['offset'];
-      if (!isIntInRange(offset, 0, Number.MAX_SAFE_INTEGER)) return { ok: false, reason: 'bad_field' };
-      return { ok: true, frame: { type, offset } };
-    }
   }
+}
+
+/**
+ * Parses the `offset` query parameter of the terminal WebSocket upgrade URL (section 5.4): the last output
+ * offset the client rendered. Absent means "first attach". Returns undefined for anything that is not a
+ * canonical non-negative safe integer, so the caller rejects the upgrade with 400.
+ */
+export function parseResumeOffset(value: string | null): { offset: number | null } | undefined {
+  if (value === null) return { offset: null };
+  if (!/^(0|[1-9][0-9]{0,15})$/.test(value)) return undefined;
+  const offset = Number(value);
+  return Number.isSafeInteger(offset) ? { offset } : undefined;
+}
+
+/** Size of the binary output frame header: the stream offset of the first byte, as two big-endian uint32s. */
+export const OUTPUT_HEADER_BYTES = 8;
+
+/** Builds a server-to-client output frame: 8-byte offset header followed by the terminal bytes. */
+export function encodeOutputFrame(offset: number, data: Uint8Array): Uint8Array {
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError('offset must be a non-negative safe integer');
+  const frame = new Uint8Array(OUTPUT_HEADER_BYTES + data.length);
+  const view = new DataView(frame.buffer);
+  view.setUint32(0, Math.floor(offset / 2 ** 32));
+  view.setUint32(4, offset >>> 0);
+  frame.set(data, OUTPUT_HEADER_BYTES);
+  return frame;
+}
+
+/** Splits a server-to-client output frame. Returns undefined for a frame too short to hold the header. */
+export function decodeOutputFrame(frame: Uint8Array): { offset: number; data: Uint8Array } | undefined {
+  if (frame.length < OUTPUT_HEADER_BYTES) return undefined;
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  const offset = view.getUint32(0) * 2 ** 32 + view.getUint32(4);
+  if (!Number.isSafeInteger(offset)) return undefined;
+  return { offset, data: frame.subarray(OUTPUT_HEADER_BYTES) };
+}
+
+/**
+ * Splits input (e.g. a paste) into frames of at most maxInputBytes UTF-8 bytes (section 5.4). Cuts only on
+ * code-point boundaries and never inside a bracketed-paste marker (ESC[200~ / ESC[201~).
+ */
+export function chunkInput(text: string, maxBytes: number = TERMINAL_LIMITS.maxInputBytes): string[] {
+  const markers = ['\u001b[200~', '\u001b[201~'];
+  if (maxBytes < 8) throw new RangeError('maxBytes must be at least 8');
+  const chunks: string[] = [];
+  let current = '';
+  let currentBytes = 0;
+  let i = 0;
+  while (i < text.length) {
+    const marker = markers.find((m) => text.startsWith(m, i));
+    let unit: string;
+    if (marker !== undefined) unit = marker;
+    else {
+      const code = text.charCodeAt(i);
+      const isPair =
+        code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff;
+      unit = isPair ? text.slice(i, i + 2) : text[i]!;
+    }
+    const unitBytes = utf8ByteLength(unit);
+    if (currentBytes + unitBytes > maxBytes && current !== '') {
+      chunks.push(current);
+      current = '';
+      currentBytes = 0;
+    }
+    current += unit;
+    currentBytes += unitBytes;
+    i += unit.length;
+  }
+  if (current !== '') chunks.push(current);
+  return chunks;
 }
