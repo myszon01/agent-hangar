@@ -1,0 +1,182 @@
+/**
+ * Project groups (docs/architecture.md, section 2.2): automatic buckets plus durable custom groups.
+ * Pure model functions shared with the dashboard, so keyboard moves and drag-and-drop follow the same rules.
+ *
+ * Paths given here are already canonical (the coordinator resolves them with realpath and
+ * `git rev-parse --path-format=absolute --git-common-dir`).
+ */
+
+import { cleanLabel, isRecord } from './json.ts';
+import { isGroupId } from './ids.ts';
+import { isSessionColour, type SessionColour } from './session.ts';
+
+export const GROUP_LIMITS = { maxGroups: 100, maxNameChars: 60 } as const;
+
+export interface CustomGroup {
+  id: string;
+  name: string;
+  colour?: SessionColour;
+  collapsed?: boolean;
+}
+
+/** groups.json and the body of `PUT /api/groups`. */
+export interface GroupModel {
+  revision: number;
+  /** Custom groups in display order. */
+  groups: CustomGroup[];
+  /** Automatic bucket keys the user collapsed in the sidebar. */
+  collapsedBuckets: string[];
+}
+
+export const EMPTY_GROUP_MODEL: GroupModel = { revision: 0, groups: [], collapsedBuckets: [] };
+
+function trimSeparators(path: string): string {
+  const slashed = path.replace(/\\/g, '/');
+  if (/^[A-Za-z]:\/?$/.test(slashed) || slashed === '/') return slashed;
+  return slashed.replace(/\/+$/, '');
+}
+
+/**
+ * Automatic bucket key: the repository's git common dir when the cwd is in a repository (so a repo and its
+ * worktrees share one bucket), otherwise the canonical cwd. Windows paths compare case-insensitively.
+ */
+export function bucketKeyFor(input: { cwd: string; gitCommonDir?: string | null; platform?: string }): string {
+  const fold = (p: string) => (input.platform === 'win32' ? p.toLowerCase() : p);
+  if (typeof input.gitCommonDir === 'string' && input.gitCommonDir !== '') return `git:${fold(trimSeparators(input.gitCommonDir))}`;
+  return `dir:${fold(trimSeparators(input.cwd))}`;
+}
+
+/** Bucket IDs are stable strings derived from the key, so they can't collide with `g_…` custom group IDs. */
+export function bucketId(key: string): string {
+  return `auto:${key}`;
+}
+
+export function isBucketId(value: unknown): value is string {
+  return typeof value === 'string' && (value.startsWith('auto:git:') || value.startsWith('auto:dir:'));
+}
+
+/** Display label: the repository folder (`app` for `/src/app/.git` or `/src/app.git`) or the cwd's folder. */
+export function bucketLabel(key: string): string {
+  const path = key.replace(/^(git|dir):/, '');
+  const parts = path.split('/').filter((p) => p !== '');
+  let last = parts[parts.length - 1] ?? path;
+  if (key.startsWith('git:')) {
+    if (last === '.git' && parts.length >= 2) last = parts[parts.length - 2]!;
+    else if (last.endsWith('.git') && last.length > 4) last = last.slice(0, -4);
+  }
+  return last === '' ? path : last;
+}
+
+export interface GroupedSession {
+  id: string;
+  bucketKey: string;
+  groupId?: string;
+  createdAt: string;
+}
+
+export interface SidebarGroup {
+  id: string;
+  kind: 'custom' | 'auto';
+  name: string;
+  colour: SessionColour | null;
+  collapsed: boolean;
+  sessionIds: string[];
+}
+
+/** The group a session shows in: its custom group if that still exists, else its automatic bucket. */
+export function effectiveGroupId(session: GroupedSession, model: GroupModel): string {
+  if (session.groupId !== undefined && model.groups.some((g) => g.id === session.groupId)) return session.groupId;
+  return bucketId(session.bucketKey);
+}
+
+/**
+ * Sidebar order: custom groups in model order (empty ones included, so they can be drop targets), then
+ * automatic buckets that have sessions, by label. Sessions within a group keep creation order, so the list
+ * never reorders under the pointer when attention changes.
+ */
+export function layoutGroups(sessions: readonly GroupedSession[], model: GroupModel): SidebarGroup[] {
+  const byGroup = new Map<string, GroupedSession[]>();
+  for (const session of sessions) {
+    const id = effectiveGroupId(session, model);
+    const list = byGroup.get(id) ?? [];
+    list.push(session);
+    byGroup.set(id, list);
+  }
+  const order = (list: GroupedSession[] | undefined) =>
+    (list ?? []).slice().sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : 1)).map((s) => s.id);
+
+  const custom: SidebarGroup[] = model.groups.map((g) => ({
+    id: g.id,
+    kind: 'custom',
+    name: g.name,
+    colour: g.colour ?? null,
+    collapsed: g.collapsed === true,
+    sessionIds: order(byGroup.get(g.id)),
+  }));
+  const collapsed = new Set(model.collapsedBuckets);
+  const auto: SidebarGroup[] = [];
+  for (const [id, list] of byGroup) {
+    if (!isBucketId(id)) continue;
+    const key = id.slice('auto:'.length);
+    auto.push({ id, kind: 'auto', name: bucketLabel(key), colour: null, collapsed: collapsed.has(key), sessionIds: order(list) });
+  }
+  auto.sort((a, b) => a.name.localeCompare(b.name, 'en') || (a.id < b.id ? -1 : 1));
+  return [...custom, ...auto];
+}
+
+export type MoveTarget = { ok: true; groupId: string | undefined } | { ok: false; error: 'unknown_group' };
+
+/**
+ * Validates a group move (`PATCH /api/sessions/:id {groupId}`): a custom group that exists, or `null` / the
+ * session's own bucket ID to return it to its automatic bucket. Moving into another repository's bucket is refused.
+ */
+export function resolveMoveTarget(session: GroupedSession, target: unknown, model: GroupModel): MoveTarget {
+  if (target === null || target === bucketId(session.bucketKey)) return { ok: true, groupId: undefined };
+  if (isGroupId(target) && model.groups.some((g) => g.id === target)) return { ok: true, groupId: target };
+  return { ok: false, error: 'unknown_group' };
+}
+
+export type RevisionCheck = { ok: true } | { ok: false; error: 'missing_revision' | 'stale_revision'; current: number };
+
+/** `If-Match: <revision>` on `PUT /api/groups`: a stale revision gets 409 instead of overwriting another window. */
+export function checkRevision(current: GroupModel, ifMatch: string | undefined): RevisionCheck {
+  if (ifMatch === undefined) return { ok: false, error: 'missing_revision', current: current.revision };
+  const value = ifMatch.trim().replace(/^W\//, '').replace(/^"(.*)"$/, '$1');
+  if (!/^(0|[1-9][0-9]{0,15})$/.test(value) || Number(value) !== current.revision) {
+    return { ok: false, error: 'stale_revision', current: current.revision };
+  }
+  return { ok: true };
+}
+
+/**
+ * Sanitises a group model from groups.json or a PUT body: unknown keys dropped, invalid groups dropped,
+ * duplicate IDs keep the first, names bounded. The revision is taken from `revision` when valid.
+ */
+export function sanitizeGroupModel(raw: unknown): GroupModel {
+  if (!isRecord(raw)) return { ...EMPTY_GROUP_MODEL, groups: [], collapsedBuckets: [] };
+  const revision = typeof raw.revision === 'number' && Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 0;
+  const groups: CustomGroup[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(raw.groups)) {
+    for (const g of raw.groups) {
+      if (groups.length >= GROUP_LIMITS.maxGroups) break;
+      if (!isRecord(g) || !isGroupId(g.id) || seen.has(g.id)) continue;
+      const name = cleanLabel(g.name, GROUP_LIMITS.maxNameChars);
+      if (name === undefined) continue;
+      seen.add(g.id);
+      const group: CustomGroup = { id: g.id, name };
+      if (isSessionColour(g.colour)) group.colour = g.colour;
+      if (g.collapsed === true) group.collapsed = true;
+      groups.push(group);
+    }
+  }
+  const collapsedBuckets = Array.isArray(raw.collapsedBuckets)
+    ? [...new Set(raw.collapsedBuckets.filter((k): k is string => typeof k === 'string' && /^(git|dir):./.test(k) && k.length <= 4100))].slice(0, 500)
+    : [];
+  return { revision, groups, collapsedBuckets };
+}
+
+/** Applies a validated PUT: the new content with the next revision. */
+export function replaceGroupModel(current: GroupModel, next: GroupModel): GroupModel {
+  return { revision: current.revision + 1, groups: next.groups, collapsedBuckets: next.collapsedBuckets };
+}

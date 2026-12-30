@@ -1,0 +1,115 @@
+/**
+ * Session registry records and the browser projection (docs/architecture.md, sections 2.2, 3 and 4.3).
+ * Pure, shared with the dashboard.
+ */
+
+import type { SessionAttention } from './inbox.ts';
+
+export const AGENT_KINDS = ['claude', 'codex', 'opencode', 'pi'] as const;
+export type AgentKind = (typeof AGENT_KINDS)[number];
+
+export function isAgentKind(value: unknown): value is AgentKind {
+  return typeof value === 'string' && (AGENT_KINDS as readonly string[]).includes(value);
+}
+
+/** Lifecycle status, distinct from attention. `lost` means the host went away (section 7). */
+export const SESSION_STATUSES = ['starting', 'running', 'exited', 'crashed', 'lost'] as const;
+export type SessionStatus = (typeof SESSION_STATUSES)[number];
+
+export function isSessionStatus(value: unknown): value is SessionStatus {
+  return typeof value === 'string' && (SESSION_STATUSES as readonly string[]).includes(value);
+}
+
+/** Named colours, so the dashboard picks accessible values per theme; never the only status signal. */
+export const SESSION_COLOURS = ['slate', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'violet', 'pink'] as const;
+export type SessionColour = (typeof SESSION_COLOURS)[number];
+
+export function isSessionColour(value: unknown): value is SessionColour {
+  return typeof value === 'string' && (SESSION_COLOURS as readonly string[]).includes(value);
+}
+
+export const SESSION_LIMITS = { maxNameChars: 80, maxPathChars: 4096 } as const;
+
+export type HostTarget = { backend: 'pty'; hostId: string; ptyId: string };
+
+/** An agent's own conversation handle, used only by the coordinator to resume (section 6.11). */
+export interface ConversationRef {
+  kind: AgentKind;
+  value: string;
+}
+
+export interface SessionExit {
+  code?: number;
+  signal?: string;
+}
+
+/**
+ * The coordinator's record. Fields here that are not in SESSION_VIEW_FIELDS (host target, conversation
+ * reference, exit details beyond the code) never reach the browser.
+ */
+export interface SessionRecord {
+  id: string;
+  name: string;
+  kind: AgentKind;
+  cwd: string;
+  /** Automatic bucket key from groupKeyFor(); see groups.ts. */
+  bucketKey: string;
+  groupId?: string;
+  colour?: SessionColour;
+  status: SessionStatus;
+  createdAt: string;
+  recreatedFromId?: string;
+  hostTarget?: HostTarget;
+  conversationRef?: ConversationRef;
+  exit?: SessionExit;
+}
+
+/** What the browser receives. Built only by projectSessionView. */
+export interface SessionView {
+  id: string;
+  name: string;
+  kind: AgentKind;
+  cwd: string;
+  status: SessionStatus;
+  attention: SessionAttention;
+  /** The custom group, or the automatic bucket's ID when the session isn't in one. */
+  groupId: string;
+  colour: SessionColour | null;
+  resumable: boolean;
+  exitCode: number | null;
+  createdAt: string;
+  recreatedFromId: string | null;
+}
+
+export const SESSION_VIEW_FIELDS = [
+  'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'colour', 'resumable', 'exitCode', 'createdAt',
+  'recreatedFromId',
+] as const satisfies readonly (keyof SessionView)[];
+
+/**
+ * Allowlist projection: every field is copied by name, so a field added to SessionRecord stays server-side
+ * until someone adds it here on purpose (a test checks the key set).
+ */
+export function projectSessionView(record: SessionRecord, attention: SessionAttention, groupId: string): SessionView {
+  return {
+    id: record.id,
+    name: record.name,
+    kind: record.kind,
+    cwd: record.cwd,
+    status: record.status,
+    attention,
+    groupId,
+    colour: record.colour ?? null,
+    resumable: record.conversationRef !== undefined && record.status !== 'running' && record.status !== 'starting',
+    exitCode: typeof record.exit?.code === 'number' ? record.exit.code : null,
+    createdAt: record.createdAt,
+    recreatedFromId: record.recreatedFromId ?? null,
+  };
+}
+
+/** Default display name from the cwd's last segment and the agent kind, e.g. `agent-hangar · claude`. */
+export function defaultSessionName(cwd: string, kind: AgentKind): string {
+  const parts = cwd.replace(/\\/g, '/').split('/').filter((p) => p !== '');
+  const last = parts[parts.length - 1] ?? cwd;
+  return `${last.slice(0, SESSION_LIMITS.maxNameChars - kind.length - 3)} · ${kind}`;
+}

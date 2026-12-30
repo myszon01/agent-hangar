@@ -1,0 +1,159 @@
+/**
+ * Persisted file envelopes and sanitisers (docs/architecture.md, section 8.2). Pure: the coordinator reads
+ * the file, passes the text here, and on a refusal keeps a `<file>.corrupt-<time>` backup and starts from
+ * defaults. Unknown keys are dropped and wrong types replaced by defaults.
+ */
+
+import { cleanLabel, isIsoTime, isRecord, parseJsonStrict } from './json.ts';
+import { isGroupId, isHostId, isSessionId } from './ids.ts';
+import { sanitizeInboxItem, type InboxItem, type LifecycleState } from './inbox.ts';
+import { sanitizeGroupModel, type GroupModel } from './groups.ts';
+import { sanitizeSettingsLayer, type SettingsLayer } from './settings.ts';
+import {
+  SESSION_LIMITS,
+  isAgentKind,
+  isSessionColour,
+  isSessionStatus,
+  type SessionRecord,
+} from './session.ts';
+import { utf8ByteLength } from './terminal.ts';
+
+export const STORAGE_LIMITS = { maxFileBytes: 5 * 1024 * 1024, maxSessions: 1000, maxInboxItems: 10_000 } as const;
+
+/** Current schema version of each file. A file with a higher version is refused, never downgraded. */
+export const SCHEMA_VERSIONS = { sessions: 1, groups: 1, settings: 1, inbox: 1 } as const;
+export type StoredFile = keyof typeof SCHEMA_VERSIONS;
+
+export type LoadResult<T> =
+  | { ok: true; value: T; dropped: number }
+  | { ok: false; reason: 'too_large' | 'not_json' | 'forbidden_key' | 'not_object' | 'future_schema' };
+
+export interface SessionsFile {
+  schemaVersion: 1;
+  sessions: SessionRecord[];
+}
+export interface GroupsFile extends GroupModel {
+  schemaVersion: 1;
+}
+export interface SettingsFile extends SettingsLayer {
+  schemaVersion: 1;
+}
+export interface InboxFile {
+  schemaVersion: 1;
+  /** Lifecycle state per session, so attention survives a coordinator restart. */
+  lifecycle: Record<string, LifecycleState>;
+  items: InboxItem[];
+}
+
+function envelope(raw: string, file: StoredFile): { ok: true; body: Record<string, unknown> } | { ok: false; reason: 'too_large' | 'not_json' | 'forbidden_key' | 'not_object' | 'future_schema' } {
+  if (raw.length > STORAGE_LIMITS.maxFileBytes || utf8ByteLength(raw) > STORAGE_LIMITS.maxFileBytes) return { ok: false, reason: 'too_large' };
+  const parsed = parseJsonStrict(raw);
+  if (!parsed.ok) return parsed;
+  if (!isRecord(parsed.value)) return { ok: false, reason: 'not_object' };
+  const version = parsed.value.schemaVersion;
+  if (typeof version === 'number' && version > SCHEMA_VERSIONS[file]) return { ok: false, reason: 'future_schema' };
+  return { ok: true, body: parsed.value };
+}
+
+function isCanonicalAbsolute(path: unknown): path is string {
+  if (typeof path !== 'string' || path.length === 0 || path.length > SESSION_LIMITS.maxPathChars || path.includes('\0')) return false;
+  return path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path) || /^\\\\[^\\]+\\[^\\]+/.test(path);
+}
+
+export function sanitizeSessionRecord(raw: unknown): SessionRecord | undefined {
+  if (!isRecord(raw)) return undefined;
+  if (!isSessionId(raw.id) || !isAgentKind(raw.kind) || !isCanonicalAbsolute(raw.cwd) || !isIsoTime(raw.createdAt)) return undefined;
+  if (typeof raw.bucketKey !== 'string' || !/^(git|dir):./.test(raw.bucketKey) || raw.bucketKey.length > SESSION_LIMITS.maxPathChars + 4) return undefined;
+  const record: SessionRecord = {
+    id: raw.id,
+    kind: raw.kind,
+    cwd: raw.cwd,
+    bucketKey: raw.bucketKey,
+    name: cleanLabel(raw.name, SESSION_LIMITS.maxNameChars) ?? raw.kind,
+    // A session read back from disk is not known to be running until the host confirms it (re-adoption).
+    status: isSessionStatus(raw.status) && raw.status !== 'running' && raw.status !== 'starting' ? raw.status : 'lost',
+    createdAt: raw.createdAt,
+  };
+  if (isGroupId(raw.groupId)) record.groupId = raw.groupId;
+  if (isSessionColour(raw.colour)) record.colour = raw.colour;
+  if (isSessionId(raw.recreatedFromId)) record.recreatedFromId = raw.recreatedFromId;
+  if (isRecord(raw.hostTarget) && raw.hostTarget.backend === 'pty' && isHostId(raw.hostTarget.hostId) && typeof raw.hostTarget.ptyId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.hostTarget.ptyId)) {
+    record.hostTarget = { backend: 'pty', hostId: raw.hostTarget.hostId, ptyId: raw.hostTarget.ptyId };
+  }
+  // The conversation reference is only shape-checked here; adapters validate it again at resume time (6.11).
+  if (isRecord(raw.conversationRef) && isAgentKind(raw.conversationRef.kind) && typeof raw.conversationRef.value === 'string' && raw.conversationRef.value.length > 0 && raw.conversationRef.value.length <= SESSION_LIMITS.maxPathChars && !raw.conversationRef.value.startsWith('-')) {
+    record.conversationRef = { kind: raw.conversationRef.kind, value: raw.conversationRef.value };
+  }
+  if (isRecord(raw.exit)) {
+    const exit: NonNullable<SessionRecord['exit']> = {};
+    if (typeof raw.exit.code === 'number' && Number.isInteger(raw.exit.code)) exit.code = raw.exit.code;
+    if (typeof raw.exit.signal === 'string' && /^SIG[A-Z0-9]{1,10}$/.test(raw.exit.signal)) exit.signal = raw.exit.signal;
+    if (Object.keys(exit).length > 0) record.exit = exit;
+  }
+  return record;
+}
+
+export function loadSessionsFile(raw: string): LoadResult<SessionsFile> {
+  const env = envelope(raw, 'sessions');
+  if (!env.ok) return env;
+  const list = Array.isArray(env.body.sessions) ? env.body.sessions : [];
+  const sessions: SessionRecord[] = [];
+  const seen = new Set<string>();
+  let dropped = 0;
+  for (const entry of list.slice(0, STORAGE_LIMITS.maxSessions)) {
+    const record = sanitizeSessionRecord(entry);
+    if (record === undefined || seen.has(record.id)) dropped++;
+    else {
+      seen.add(record.id);
+      sessions.push(record);
+    }
+  }
+  dropped += Math.max(0, list.length - STORAGE_LIMITS.maxSessions);
+  return { ok: true, value: { schemaVersion: 1, sessions }, dropped };
+}
+
+export function loadGroupsFile(raw: string): LoadResult<GroupsFile> {
+  const env = envelope(raw, 'groups');
+  if (!env.ok) return env;
+  const before = Array.isArray(env.body.groups) ? env.body.groups.length : 0;
+  const model = sanitizeGroupModel(env.body);
+  return { ok: true, value: { schemaVersion: 1, ...model }, dropped: before - model.groups.length };
+}
+
+export function loadSettingsFile(raw: string): LoadResult<SettingsFile> {
+  const env = envelope(raw, 'settings');
+  if (!env.ok) return env;
+  return { ok: true, value: { schemaVersion: 1, ...sanitizeSettingsLayer(env.body) }, dropped: 0 };
+}
+
+const LIFECYCLE: readonly LifecycleState[] = ['unknown', 'idle', 'running', 'error'];
+
+export function loadInboxFile(raw: string): LoadResult<InboxFile> {
+  const env = envelope(raw, 'inbox');
+  if (!env.ok) return env;
+  const list = Array.isArray(env.body.items) ? env.body.items : [];
+  const items: InboxItem[] = [];
+  const seen = new Set<string>();
+  let dropped = Math.max(0, list.length - STORAGE_LIMITS.maxInboxItems);
+  for (const entry of list.slice(0, STORAGE_LIMITS.maxInboxItems)) {
+    const item = sanitizeInboxItem(entry);
+    if (item === undefined || seen.has(item.id)) dropped++;
+    else {
+      seen.add(item.id);
+      items.push(item);
+    }
+  }
+  const lifecycle: Record<string, LifecycleState> = {};
+  if (isRecord(env.body.lifecycle)) {
+    for (const [id, state] of Object.entries(env.body.lifecycle)) {
+      // `running` is not trusted across a restart; the next hook sets it again.
+      if (isSessionId(id) && (LIFECYCLE as readonly unknown[]).includes(state)) lifecycle[id] = state === 'running' ? 'unknown' : (state as LifecycleState);
+    }
+  }
+  return { ok: true, value: { schemaVersion: 1, lifecycle, items }, dropped };
+}
+
+/** Serialises a file for an atomic write. Stable key order keeps diffs of the state directory readable. */
+export function serializeStoredFile(value: SessionsFile | GroupsFile | SettingsFile | InboxFile): string {
+  return `${JSON.stringify(value, null, 2)}\n`;
+}

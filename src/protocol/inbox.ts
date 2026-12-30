@@ -1,0 +1,386 @@
+/**
+ * Inbox items and session attention (docs/architecture.md, section 6.1). Pure state transitions: the
+ * coordinator supplies the clock and ID factory, persists the result and publishes the changes on SSE.
+ */
+
+import { cleanLabel, cleanText, isIsoTime, isRecord } from './json.ts';
+import { isInboxItemId, isSessionId, type IdFactory } from './ids.ts';
+import { classifyRisk, isRiskTier, type RiskRequest, type RiskTier } from './risk.ts';
+
+export const INBOX_KINDS = ['permission', 'question', 'review', 'error', 'connector-write', 'decide'] as const;
+export type InboxKind = (typeof INBOX_KINDS)[number];
+/** Kinds that hooks can create in v0.1; the last two are reserved for the v0.2 gateway and v0.3 plan board. */
+export const V01_INBOX_KINDS: readonly InboxKind[] = ['permission', 'question', 'review', 'error'];
+
+export const RESOLUTION_OUTCOMES = ['allowed', 'denied', 'answered', 'accepted', 'changes-requested', 'dismissed', 'superseded'] as const;
+export type ResolutionOutcome = (typeof RESOLUTION_OUTCOMES)[number];
+export const RESOLVED_VIA = ['desktop', 'phone', 'terminal', 'agent'] as const;
+export type ResolvedVia = (typeof RESOLVED_VIA)[number];
+
+export interface InboxDetail {
+  command?: string;
+  cwd?: string;
+  tool?: string;
+  text?: string;
+}
+
+export interface InboxResolution {
+  outcome: ResolutionOutcome;
+  resolvedBy: { principal: string; via: ResolvedVia };
+  at: string;
+}
+
+export interface InboxItem {
+  id: string;
+  sessionId: string;
+  kind: InboxKind;
+  agentRequestId?: string;
+  title: string;
+  detail?: InboxDetail;
+  risk: RiskTier;
+  confidence: 'hook' | 'fallback';
+  createdAt: string;
+  expiresAt?: string;
+  stale: boolean;
+  resolution?: InboxResolution;
+}
+
+export const INBOX_LIMITS = {
+  maxTitleChars: 200,
+  maxDetailChars: 4096,
+  maxRequestIdChars: 128,
+  maxOpenPerSession: 50,
+  /** Resolved items are kept this long, then pruned. */
+  retainResolvedMs: 7 * 24 * 60 * 60 * 1000,
+  /** A hook item this soon after a fallback item for the same session supersedes it. */
+  fallbackSupersedeMs: 2000,
+} as const;
+
+export const LOCAL_OWNER = 'local-owner';
+
+// ---------------------------------------------------------------------------------------------------------
+// Session attention
+
+export const ATTENTION_STATES = ['needs-you', 'review', 'error', 'running', 'idle', 'unknown'] as const;
+export type SessionAttention = (typeof ATTENTION_STATES)[number];
+
+/** The latest lifecycle signal for a session, kept by the coordinator next to its items. */
+export type LifecycleState = 'unknown' | 'idle' | 'running' | 'error';
+
+export function isOpen(item: InboxItem): boolean {
+  return item.resolution === undefined;
+}
+
+/**
+ * Summary state for the sidebar, in priority order: open permission/question → needs-you, open review → review,
+ * then the lifecycle state (an open error item counts as `error`).
+ */
+export function deriveSessionAttention(items: readonly InboxItem[], lifecycle: LifecycleState): SessionAttention {
+  let review = false;
+  let error = false;
+  for (const item of items) {
+    if (!isOpen(item)) continue;
+    if (item.kind === 'permission' || item.kind === 'question' || item.kind === 'decide' || item.kind === 'connector-write') return 'needs-you';
+    if (item.kind === 'review') review = true;
+    if (item.kind === 'error') error = true;
+  }
+  if (review) return 'review';
+  if (error) return 'error';
+  return lifecycle;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Signals from adapters (parseHook output) and the fallback detector
+
+export interface ItemSignalFields {
+  title: string;
+  detail?: InboxDetail;
+  agentRequestId?: string;
+  /** Structured request for the risk classifier; absent for display-only events (Notification, OSC 9). */
+  request?: RiskRequest;
+}
+
+export type AttentionSignal =
+  | { type: 'session-started' }
+  | { type: 'prompt-submitted' }
+  | { type: 'tool-started'; agentRequestId?: string }
+  | { type: 'tool-finished'; agentRequestId?: string }
+  | ({ type: 'permission' } & ItemSignalFields)
+  | ({ type: 'question' } & ItemSignalFields)
+  | { type: 'turn-finished'; title?: string; text?: string }
+  | { type: 'error'; title: string; text?: string }
+  | { type: 'fallback'; title: string };
+
+export interface SessionInboxState {
+  lifecycle: LifecycleState;
+  /** All of this session's items, open and resolved, oldest first. */
+  items: InboxItem[];
+}
+
+export interface TransitionContext {
+  now: number;
+  newId: IdFactory;
+}
+
+export interface TransitionResult {
+  state: SessionInboxState;
+  created: InboxItem[];
+  updated: InboxItem[];
+}
+
+const iso = (ms: number) => new Date(ms).toISOString();
+
+function cleanDetail(detail: InboxDetail | undefined): InboxDetail | undefined {
+  if (detail === undefined) return undefined;
+  const out: InboxDetail = {};
+  for (const key of ['command', 'cwd', 'tool'] as const) {
+    const value = detail[key];
+    if (typeof value === 'string') {
+      const text = cleanText(value, INBOX_LIMITS.maxDetailChars);
+      if (text !== '') out[key] = text;
+    }
+  }
+  if (typeof detail.text === 'string') {
+    const text = cleanText(detail.text, INBOX_LIMITS.maxDetailChars, { multiline: true }).trim();
+    if (text !== '') out.text = text;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function cleanRequestId(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  return /^[A-Za-z0-9_.:-]{1,128}$/.test(value) ? value : undefined;
+}
+
+function resolve(item: InboxItem, outcome: ResolutionOutcome, via: ResolvedVia, principal: string, now: number): InboxItem {
+  return { ...item, stale: false, resolution: { outcome, resolvedBy: { principal, via }, at: iso(now) } };
+}
+
+/**
+ * Applies one signal to a session's inbox state. Rules (section 6.1):
+ * - a signal that shows the agent moved on supersedes open permission/question items (via `terminal`);
+ *   tool events match by agentRequestId, and when they can't tell, the items are marked stale instead;
+ * - prompt-submitted also accepts open review items (the user carried on in the terminal);
+ * - a hook item within 2 s of an open fallback item supersedes it;
+ * - items are bounded and the risk comes from classifyRisk (fallback items are always `unknown`).
+ */
+export function applySignal(
+  sessionId: string,
+  state: SessionInboxState,
+  signal: AttentionSignal,
+  ctx: TransitionContext,
+): TransitionResult {
+  const created: InboxItem[] = [];
+  const updated = new Map<string, InboxItem>();
+  const items = state.items.slice();
+  let lifecycle = state.lifecycle;
+
+  const update = (index: number, next: InboxItem) => {
+    items[index] = next;
+    updated.set(next.id, next);
+  };
+  const supersedeWaiting = (kinds: readonly InboxKind[], principal = LOCAL_OWNER) => {
+    items.forEach((item, i) => {
+      if (isOpen(item) && kinds.includes(item.kind)) update(i, resolve(item, 'superseded', 'terminal', principal, ctx.now));
+    });
+  };
+  const addItem = (kind: InboxKind, fields: ItemSignalFields, confidence: 'hook' | 'fallback') => {
+    if (confidence === 'hook') {
+      items.forEach((item, i) => {
+        if (isOpen(item) && item.confidence === 'fallback' && ctx.now - Date.parse(item.createdAt) <= INBOX_LIMITS.fallbackSupersedeMs) {
+          update(i, resolve(item, 'superseded', 'agent', LOCAL_OWNER, ctx.now));
+        }
+      });
+    }
+    const openCount = items.filter(isOpen).length;
+    if (openCount >= INBOX_LIMITS.maxOpenPerSession) return; // a flood of forged events can't grow memory
+    const detail = cleanDetail(fields.detail);
+    const agentRequestId = cleanRequestId(fields.agentRequestId);
+    const item: InboxItem = {
+      id: ctx.newId('inbox'),
+      sessionId,
+      kind,
+      title: cleanLabel(fields.title, INBOX_LIMITS.maxTitleChars) ?? defaultTitle(kind),
+      risk: confidence === 'fallback' || fields.request === undefined ? 'unknown' : classifyRisk(fields.request),
+      confidence,
+      createdAt: iso(ctx.now),
+      stale: false,
+      ...(detail !== undefined && { detail }),
+      ...(agentRequestId !== undefined && { agentRequestId }),
+    };
+    items.push(item);
+    created.push(item);
+  };
+
+  switch (signal.type) {
+    case 'session-started':
+      lifecycle = 'idle';
+      break;
+    case 'prompt-submitted':
+      lifecycle = 'running';
+      supersedeWaiting(['permission', 'question', 'review']);
+      break;
+    case 'tool-started':
+    case 'tool-finished': {
+      lifecycle = 'running';
+      const requestId = cleanRequestId(signal.agentRequestId);
+      items.forEach((item, i) => {
+        if (!isOpen(item) || (item.kind !== 'permission' && item.kind !== 'question')) return;
+        if (requestId !== undefined && item.agentRequestId === requestId) {
+          update(i, resolve(item, 'superseded', 'terminal', LOCAL_OWNER, ctx.now));
+        } else if ((requestId === undefined || item.agentRequestId === undefined) && !item.stale) {
+          update(i, { ...item, stale: true });
+        }
+      });
+      break;
+    }
+    case 'permission':
+    case 'question':
+      addItem(signal.type, signal, 'hook');
+      break;
+    case 'turn-finished':
+      lifecycle = 'idle';
+      supersedeWaiting(['permission', 'question']);
+      // One open review item per session: a newer finished turn replaces the older one.
+      supersedeWaiting(['review']);
+      addItem('review', { title: signal.title ?? 'Turn finished', ...(signal.text !== undefined && { detail: { text: signal.text } }) }, 'hook');
+      break;
+    case 'error':
+      lifecycle = 'error';
+      addItem('error', { title: signal.title, ...(signal.text !== undefined && { detail: { text: signal.text } }) }, 'hook');
+      break;
+    case 'fallback':
+      addItem('question', { title: signal.title }, 'fallback');
+      break;
+  }
+
+  // Updated items that were also created in this call are reported once, as created.
+  const createdIds = new Set(created.map((c) => c.id));
+  return {
+    state: { lifecycle, items },
+    created,
+    updated: [...updated.values()].filter((u) => !createdIds.has(u.id)),
+  };
+}
+
+function defaultTitle(kind: InboxKind): string {
+  switch (kind) {
+    case 'permission':
+      return 'Permission requested';
+    case 'question':
+      return 'Waiting for input';
+    case 'review':
+      return 'Turn finished';
+    case 'error':
+      return 'Agent error';
+    default:
+      return 'Needs attention';
+  }
+}
+
+/** Selecting the session or pressing Done accepts its open review items (desktop principal). */
+export function acknowledgeReview(state: SessionInboxState, principal: string, now: number): TransitionResult {
+  const updated: InboxItem[] = [];
+  const items = state.items.map((item) => {
+    if (!isOpen(item) || item.kind !== 'review') return item;
+    const next = resolve(item, 'accepted', 'desktop', principal, now);
+    updated.push(next);
+    return next;
+  });
+  return { state: { lifecycle: state.lifecycle, items }, created: [], updated };
+}
+
+/** The outcomes `POST /api/inbox/:id/resolve` accepts in v0.1 (deciding from Hangar is the 6.9 seam). */
+export const V01_RESOLVE_OUTCOMES = ['accepted', 'dismissed'] as const;
+export type ResolveRequest = { outcome: (typeof V01_RESOLVE_OUTCOMES)[number] };
+
+export function parseResolveRequest(body: unknown): ResolveRequest | undefined {
+  if (!isRecord(body)) return undefined;
+  const keys = Object.keys(body);
+  if (keys.length !== 1 || keys[0] !== 'outcome') return undefined;
+  const outcome = body.outcome;
+  return outcome === 'accepted' || outcome === 'dismissed' ? { outcome } : undefined;
+}
+
+export type ResolveError = 'not_found' | 'already_resolved' | 'outcome_not_allowed';
+
+/** Resolves one item by ID from the dashboard. `accepted` applies only to review items. */
+export function resolveItem(
+  state: SessionInboxState,
+  itemId: string,
+  request: ResolveRequest,
+  principal: string,
+  now: number,
+): { ok: true; result: TransitionResult } | { ok: false; error: ResolveError } {
+  const index = state.items.findIndex((i) => i.id === itemId);
+  if (index < 0) return { ok: false, error: 'not_found' };
+  const item = state.items[index]!;
+  if (!isOpen(item)) return { ok: false, error: 'already_resolved' };
+  if (request.outcome === 'accepted' && item.kind !== 'review') return { ok: false, error: 'outcome_not_allowed' };
+  const next = resolve(item, request.outcome, 'desktop', principal, now);
+  const items = state.items.slice();
+  items[index] = next;
+  return { ok: true, result: { state: { lifecycle: state.lifecycle, items }, created: [], updated: [next] } };
+}
+
+/** Drops items resolved more than seven days ago. Open items are always kept. */
+export function pruneResolved(items: readonly InboxItem[], now: number): InboxItem[] {
+  return items.filter((item) => item.resolution === undefined || now - Date.parse(item.resolution.at) <= INBOX_LIMITS.retainResolvedMs);
+}
+
+/** The inbox: open items blocked on a person, oldest first. Review items go to Ready for review instead. */
+export function openInbox(items: readonly InboxItem[]): InboxItem[] {
+  return sortOldestFirst(items.filter((i) => isOpen(i) && i.kind !== 'review'));
+}
+
+export function readyForReview(items: readonly InboxItem[]): InboxItem[] {
+  return sortOldestFirst(items.filter((i) => isOpen(i) && i.kind === 'review'));
+}
+
+function sortOldestFirst(items: InboxItem[]): InboxItem[] {
+  return items.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Persistence sanitiser (inbox.json; see storage.ts)
+
+function isOneOf<T extends string>(values: readonly T[], value: unknown): value is T {
+  return typeof value === 'string' && (values as readonly string[]).includes(value);
+}
+
+/** Rebuilds an item from untrusted JSON, or undefined when it can't be trusted. */
+export function sanitizeInboxItem(raw: unknown): InboxItem | undefined {
+  if (!isRecord(raw)) return undefined;
+  if (!isInboxItemId(raw.id) || !isSessionId(raw.sessionId) || !isOneOf(INBOX_KINDS, raw.kind)) return undefined;
+  if (!isIsoTime(raw.createdAt)) return undefined;
+  const item: InboxItem = {
+    id: raw.id,
+    sessionId: raw.sessionId,
+    kind: raw.kind,
+    title: cleanLabel(raw.title, INBOX_LIMITS.maxTitleChars) ?? defaultTitle(raw.kind),
+    risk: isRiskTier(raw.risk) ? raw.risk : 'unknown',
+    confidence: raw.confidence === 'hook' ? 'hook' : 'fallback',
+    createdAt: raw.createdAt,
+    stale: raw.stale === true,
+  };
+  const agentRequestId = typeof raw.agentRequestId === 'string' ? cleanRequestId(raw.agentRequestId) : undefined;
+  if (agentRequestId !== undefined) item.agentRequestId = agentRequestId;
+  if (isRecord(raw.detail)) {
+    const source: InboxDetail = {};
+    for (const key of ['command', 'cwd', 'tool', 'text'] as const) {
+      const value = raw.detail[key];
+      if (typeof value === 'string') source[key] = value;
+    }
+    const detail = cleanDetail(source);
+    if (detail !== undefined) item.detail = detail;
+  }
+  if (isIsoTime(raw.expiresAt)) item.expiresAt = raw.expiresAt;
+  if (raw.resolution !== undefined) {
+    const r = raw.resolution;
+    if (!isRecord(r) || !isOneOf(RESOLUTION_OUTCOMES, r.outcome) || !isIsoTime(r.at) || !isRecord(r.resolvedBy)) return undefined;
+    const principal = cleanLabel(r.resolvedBy.principal, 128);
+    if (principal === undefined || !isOneOf(RESOLVED_VIA, r.resolvedBy.via)) return undefined;
+    item.resolution = { outcome: r.outcome, resolvedBy: { principal, via: r.resolvedBy.via }, at: r.at };
+  }
+  return item;
+}

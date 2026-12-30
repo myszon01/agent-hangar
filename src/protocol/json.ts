@@ -1,0 +1,68 @@
+/**
+ * Shared helpers for untrusted JSON and text (docs/architecture.md, sections 5 and 8.2).
+ * Pure functions with no Node APIs.
+ */
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export type JsonParseResult = { ok: true; value: unknown } | { ok: false; reason: 'not_json' | 'forbidden_key' };
+
+/** JSON.parse that refuses prototype-polluting keys anywhere in the document. */
+export function parseJsonStrict(raw: string): JsonParseResult {
+  let forbidden = false;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw, (key, v: unknown) => {
+      if (FORBIDDEN_KEYS.has(key)) forbidden = true;
+      return v;
+    });
+  } catch {
+    return { ok: false, reason: 'not_json' };
+  }
+  return forbidden ? { ok: false, reason: 'forbidden_key' } : { ok: true, value };
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Untrusted text for display: removes C0/C1 control characters (except, when allowed, newline and tab),
+ * lone surrogates and bidi overrides, then caps the length in UTF-16 code units without splitting a pair.
+ */
+export function cleanText(value: string, maxChars: number, options: { multiline?: boolean } = {}): string {
+  let out = '';
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        if (out.length + 2 > maxChars) break;
+        out += value[i]! + value[i + 1]!;
+        i++;
+      }
+      continue; // lone high surrogate
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue; // lone low surrogate
+    const keepWhitespace = options.multiline === true && (code === 0x0a || code === 0x09);
+    if (!keepWhitespace && (code < 0x20 || (code >= 0x7f && code <= 0x9f))) continue;
+    if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) continue; // bidi controls
+    if (out.length + 1 > maxChars) break;
+    out += value[i]!;
+  }
+  return out;
+}
+
+/** A bounded, trimmed, single-line string, or undefined when nothing printable is left. */
+export function cleanLabel(value: unknown, maxChars: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = cleanText(value, maxChars * 2).trim().slice(0, maxChars).trim();
+  return text.length > 0 ? text : undefined;
+}
+
+/** RFC 3339 timestamp in UTC as produced by Date#toISOString. */
+export const ISO_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
+
+export function isIsoTime(value: unknown): value is string {
+  return typeof value === 'string' && ISO_TIME_PATTERN.test(value) && !Number.isNaN(Date.parse(value));
+}
