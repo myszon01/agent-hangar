@@ -88,4 +88,17 @@ export default tseslint.config(
     languageOptions: { globals: { URL: 'readonly', console: 'readonly', process: 'readonly' } },
     rules: { 'no-console': 'off' },
   },
+  // Throwaway spike scripts (docs/spikes/): plain Node, not shipped.
+  {
+    files: ['spikes/**/*.{mjs,cjs}'],
+    languageOptions: {
+      globals: { URL: 'readonly', console: 'readonly', process: 'readonly', setTimeout: 'readonly', clearTimeout: 'readonly', setInterval: 'readonly', performance: 'readonly' },
+    },
+    rules: { 'no-console': 'off', 'no-control-regex': 'off' },
+  },
+  {
+    files: ['spikes/**/*.cjs'],
+    languageOptions: { sourceType: 'commonjs', globals: { require: 'readonly' } },
+    rules: { '@typescript-eslint/no-require-imports': 'off' },
+  },
 );

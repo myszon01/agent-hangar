@@ -1,0 +1,79 @@
+# Throwaway spike for delivery step 1.5 (docs/spikes/pty.md). Reports results in the job log and summary;
+# it never fails on a finding, and it is not part of ci-ok.
+name: spike-pty
+
+on:
+  pull_request:
+    paths: ['spikes/pty/**', '.github/workflows/spike-pty.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spike-pty-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pty:
+    name: pty (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [24, 26]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install and probe each candidate
+        run: |
+          probe() { node spikes/pty/install-and-probe.mjs "$@" 2>&1 | tee -a spike.log; }
+          probe node-pty@1.1.0 node-pty
+          probe node-pty@1.1.0 node-pty --ignore-scripts
+          probe @lydell/node-pty@1.2.0-beta.19 @lydell/node-pty
+          probe @lydell/node-pty@1.2.0-beta.19 @lydell/node-pty --ignore-scripts
+          probe @homebridge/node-pty-prebuilt-multiarch@0.15.0 @homebridge/node-pty-prebuilt-multiarch
+          probe @homebridge/node-pty-prebuilt-multiarch@0.15.0 @homebridge/node-pty-prebuilt-multiarch --ignore-scripts
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            probe node-pty@1.1.0 node-pty --no-toolchain
+            probe @lydell/node-pty@1.2.0-beta.19 @lydell/node-pty --no-toolchain
+            probe @homebridge/node-pty-prebuilt-multiarch@0.15.0 @homebridge/node-pty-prebuilt-multiarch --no-toolchain
+          fi
+      - name: Summary
+        if: always()
+        run: node spikes/pty/summarize.mjs spike.log
+
+  agents:
+    name: agents (${{ matrix.os }}, Node 26)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+      # PowerShell, not Git Bash, so a Windows hook can't inherit MSYS markers from the step's own shell.
+      - name: Launch each agent through a PTY and try its hooks (no credentials)
+        shell: pwsh
+        run: node spikes/pty/agents.mjs @homebridge/node-pty-prebuilt-multiarch@0.15.0 @homebridge/node-pty-prebuilt-multiarch 2>&1 | Tee-Object -FilePath agents.log
+      - name: Summary
+        if: always()
+        run: node spikes/pty/summarize.mjs agents.log

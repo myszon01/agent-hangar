@@ -125,7 +125,8 @@ upgrades.
 
 - **Backend interface** (`HostBackend`): `spawn`, `list`, `write`, `resize`, `kill`, `onData`, `onExit`.
   Two implementations:
-  - `pty`: node-pty with prebuilt binaries; ConPTY on Windows 10 1809+ (no winpty).
+  - `pty`: node-pty's API through the `@homebridge/node-pty-prebuilt-multiarch` fork, which bundles prebuilt
+    binaries ([10](#10-platform-notes)); ConPTY on Windows 10 1809+ (no winpty).
   - `tmux` (optional, adopt-only in v0.1): lists sessions on a user-chosen tmux socket and attaches to one
     through a node-pty running `tmux attach` on a grouped session. Never required, never the default.
 - **Ring buffer**: the last N bytes of output per session (default 2 MiB, configurable), each chunk tagged with a
@@ -289,8 +290,19 @@ Exit states are distinct: **exited** (exit code 0 after Stop or a normal quit), 
 signal Hangar didn't send; shows the exit code or signal and offers Resume / Restart fresh), and **lost** (the host
 went away; [7](#7-reconnect-and-resync)).
 
-A termination failure leaves the session in place with the error shown. The host never signals PID 0 or a
-negative PID, and only signals processes it spawned.
+A termination failure leaves the session in place with the error shown. The host only signals processes it
+spawned. On Unix it signals the process group of a session leader it spawned (`kill(-pid)`), never PID 0, PID 1 or
+any other negative PID, and only under these checks:
+
+- only while the host still tracks the leader as running, that is before its PTY exit callback (once the leader
+  is reaped its PID, and so its group ID, can be reused);
+- `pid > 1`, and before the first signal *and each escalation* the host reads the leader's group and session IDs
+  (Node has no `getpgid`: `/proc/<pid>/stat` fields 5 and 6 on Linux, `ps -o pgid=,sess= -p <pid>` on macOS) and
+  signals only if both equal the PID it spawned;
+- if the check can't be made (the process is gone, `ps` fails), it doesn't signal the group.
+
+Processes that call `setsid` or `setpgid` themselves leave the group and escape the kill; the host doesn't hunt
+for them. Exit reports them only if they keep the PTY open.
 
 ## 5. Protocols
 
@@ -770,7 +782,7 @@ resume runs:
 - **Argument form that can't become a flag**: `--resume=<id>` where the agent's parser supports the `=` form,
   otherwise `--` before the positional ID. Adapter tests check the exact argv.
 - **Validated again at resume time**, not only on receipt, because the persisted file could have been edited.
-- **Windows `cmd.exe` fallback** ([10](#10-platform-notes)): `cmd.exe` re-parses `%…%`, `"`, `!` (delayed
+- **Windows `cmd.exe` fallback**, which includes any `.cmd`/`.bat` target spawned directly ([10](#10-platform-notes)): `cmd.exe` re-parses `%…%`, `"`, `!` (delayed
   expansion) and `^`, and batch files re-read `%*` (BatBadBut). Instead of escaping, the fallback **refuses** any
   argument that contains `%`, `"`, `!`, `^`, `&`, `|`, `<`, `>`, a newline or a NUL, and reports the session as
   not launchable that way (the user can install a native `.exe` or a standard npm shim).
@@ -924,22 +936,35 @@ tests.
 
 ## 10. Platform notes
 
-**All platforms**: node-pty with its prebuilt binaries (no compiler needed for supported Node versions; if a
-prebuild is missing, `doctor` explains the fallback build requirements). Argument arrays only. Paths are
-canonicalised with `fs.realpath.native` before comparison.
+**All platforms**: the PTY module is `@homebridge/node-pty-prebuilt-multiarch`, a node-pty fork with node-pty's
+API and bundled prebuilds, pinned to an exact version. Upstream `node-pty@1.1.0` can't be installed by `npx` on
+Linux without build tools, and on macOS its prebuilt `spawn-helper` isn't executable, so every spawn fails. See
+the [PTY spike](spikes/pty.md). This is a Founder decision (2026-12-30): the module and `node-addon-api` are
+pinned exactly, it stays behind the host's backend interface so that going back to upstream `node-pty` is a
+one-line dependency change, and we switch back once upstream ships working prebuilds. `@lydell/node-pty` is a
+documented fallback only, never a dependency. Only the session host loads the
+native module, behind its own interface. Argument arrays only. Paths are canonicalised with `fs.realpath.native`
+before comparison (on macOS an agent reports `/private/var/…` for a `/var/…` directory).
 
-**Linux and macOS**: process groups — the host spawns each agent as a session leader (node-pty does this) and
-signals the group. macOS: node-pty's `spawn-helper` must keep its executable bit after `npm install`; `doctor`
-checks it.
+**Linux and macOS**: process groups. The host spawns each agent as a session leader (node-pty does this) and
+signals the group (`kill(-pid)`, SIGHUP, then SIGTERM, then SIGKILL). On macOS, `pty.kill()` alone (SIGHUP to the
+leader) left grandchildren running in every spike run. Liveness checks treat a zombie as dead: in a container
+without a reaping init, a killed process can stay a zombie, and `kill(pid, 0)` still succeeds for it. macOS: the
+PTY module's `spawn-helper` must be executable; `doctor` checks it.
 
 **Windows**:
 
 - ConPTY via node-pty (Windows 10 1809+ / Windows Server 2019+). winpty is not supported.
-- Agents installed through npm are `.cmd` shims (`claude.cmd`, `codex.cmd`). ConPTY's `CreateProcess` can't
-  run a `.cmd` directly. The adapter resolves the shim to the underlying Node script where the shim follows npm's
-  standard layout and runs `node <script>`; otherwise it falls back to `cmd.exe /d /s /c`, and that fallback
-  **refuses** arguments containing cmd metacharacters rather than trying to escape them
-  ([6.11](#611-conversation-references-are-untrusted)). Native `.exe` agents are spawned directly.
+- Agents installed through npm are `.cmd` shims (`codex.cmd`, `pi.cmd`); Claude Code and OpenCode ship native
+  `.exe` binaries behind theirs. A `.cmd` can be spawned directly in ConPTY, but `CreateProcess` then runs it
+  through `cmd.exe` implicitly, so it is subject to cmd.exe's parsing either way. The adapter therefore resolves the
+  shim to its target where the shim follows npm's standard layout (`node <script>` or the `.exe`). Otherwise the
+  `.cmd`, spawned directly or through `cmd.exe /d /s /c`, gets the **refusal** of arguments containing cmd
+  metacharacters rather than an attempt to escape them ([6.11](#611-conversation-references-are-untrusted)). An
+  explicit `cmd.exe` command line is passed to node-pty as one string, because node-pty re-quotes array arguments.
+- ConPTY passes OSC 9, OSC 777 and BEL through. It also injects an OSC 0 title at start, may emit a BEL ahead of
+  the text it was written with, and answers a resize with `CSI 8;rows;cols t` and a full repaint. The fallback
+  detector must not rely on BEL's position relative to text.
 - `PATHEXT` and case-insensitive path comparison; drive-letter normalisation.
 - Process-tree termination: node-pty `kill()` then `taskkill /T /F /PID <pid>` as a last resort.
 - Named pipes instead of Unix sockets, authenticated by the host handshake secret (Node cannot set a pipe DACL); no file modes, so the token files are created in
@@ -950,9 +975,9 @@ checks it.
     in TOML each element is written with `JSON.stringify`;
   - a command string run by a POSIX shell (Claude Code hooks on macOS/Linux): each element single-quoted, with
     `'` written as `'\''`, so `$`, backticks, `"` and spaces are inert;
-  - Claude Code on Windows may run hook commands through Git Bash rather than `cmd.exe`, in which case `$` and
-    backticks are live. The step 1.5 spike confirms which shell runs them, and the Windows encoder refuses `$` and
-    backticks in paths until it is known;
+  - Claude Code on Windows runs hook commands through **Git Bash** (confirmed for 2.1.358 by the
+    [spike](spikes/pty.md#hook-shell-on-windows)), so its Windows encoder is the POSIX single-quote one above,
+    applied to Windows paths. `doctor` checks that Git for Windows is present;
   - a command string on Windows: elements double-quoted per the MSVCRT rules; paths containing `%`, `"`, `!` or
     `^` are refused (they can't be passed safely through `cmd.exe`), and the user is told to move the install.
   - Tests cover paths with spaces, `$`, `%`, `&`, `'`, `"` and non-ASCII characters on each OS.
@@ -1004,7 +1029,7 @@ ingress) · terminal output ⇄ dashboard rendering · pack content ⇄ agents �
 | L9 | Resource exhaustion (huge output, many sessions, big payloads) | Ring buffer cap, frame and body limits (`ws` `maxPayload` 64 KiB so oversized messages are refused before buffering), max sessions, PTY pause/backpressure, slow-consumer drop, log rotation. |
 | L10 | Secrets leaking into logs or Notion | Tokens never logged (a redaction helper wraps every logger call that could include headers or env); hook payload text is not logged unless debug is on; env passed to agents is the user's own environment plus the variables we add, listed exhaustively in each adapter (`AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL`, `AGENT_HANGAR_HOOK_TOKEN`, and per agent e.g. `OPENCODE_CONFIG`), never anything we read from config files. |
 | L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only first-party crew-core, pinned by version and an integrity hash shipped in our source, installed with `--ignore-scripts`; hooks and MCP servers refused; skill scripts allowed only for such pinned first-party packs. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
-| L12 | Supply chain (node-pty prebuilds, ws, xterm) | Few runtime dependencies (target: `node-pty`, `ws` only; the SPA is bundled at build time); committed lockfile; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (Founder action). |
+| L12 | Supply chain (PTY prebuilds, ws, xterm) | Few runtime dependencies (target: the PTY module (a node-pty fork, exact version, each bump's diff reviewed) and `ws` only; the SPA is bundled at build time); committed lockfile; an `npm-shrinkwrap.json` in the published package, since npm ignores a dependency's lockfile under `npx`; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (Founder action). |
 | L13 | A second coordinator or an old host squats the endpoint | Discovery file and host handshake carry instance IDs and protocol versions; the coordinator refuses a host it didn't verify; the endpoint path is per-user and per-state-directory. |
 
 Out of scope locally: malware running as the same user (it can already read the token file and type into the
@@ -1074,8 +1099,9 @@ Small PRs, each green on all three OSes, each merged by the Founder:
 
 - **1. This PR**: architecture, scaffold (TypeScript, lint, tests, CI), protocol seed (terminal frames, output frame
   header, paste chunking, resume offset) and platform paths.
-- **1.5. Windows-first spike** (on `windows-latest`, Node 26, before steps 3 and 7; throwaway code, findings
-  written up in `docs/spikes/`):
+- **1.5. Windows-first spike** (done: [docs/spikes/pty.md](spikes/pty.md); on all three OSes with Node 24 and 26,
+  throwaway code in `spikes/pty/`). It chose the PTY package and confirmed Claude's hook shell on Windows. Agent
+  turns that need a login, and the replay question, are carried into steps 5–7 and 6. The original scope:
   - node-pty prebuilds load when installed through `npx` (go/no-go for the easy install);
   - ConPTY with `.cmd` shims, OSC 9 passthrough and resize;
   - each of the four agents honours its injected hook, with real payloads recorded as contract-test fixtures;
@@ -1112,7 +1138,12 @@ Tracked here until each lands in the step named:
 | A push outbox (queued notifications with retry) for the v0.2 phone app. | v0.2 |
 | A fake agent that emits hooks like a real one, for end-to-end tests. | 4 / 5 |
 | A browser-level UI test (Playwright against the built SPA); also checks the CSP against xterm.js style injection. | 5 / 8 |
-| Spike: check whether Claude Code subagents share the parent's `session_id` in hook payloads (affects the child-attribution rules in [2.7](#27-where-the-later-services-live)). | 1.5 |
+| Spike: check whether Claude Code subagents share the parent's `session_id` in hook payloads (affects the child-attribution rules in [2.7](#27-where-the-later-services-live)). Needs a logged-in agent; not answerable in 1.5's credential-free CI. | 5 |
+| Record the payloads that need a model turn (Claude `Stop`/`Notification`, Codex `notify`, OpenCode, pi) as fixtures. By hand only with a throwaway account, an empty temporary project and synthetic prompts; a scrubber that also redacts the real username and home, hostnames and model output (`message`, `last_assistant_message`); and a check that fails if any absolute path or email remains. (Or a Founder-approved CI key.) | 5 / 7 |
+| Check Claude's hooks in the interactive TUI, not only `claude -p` (the spike saw only print mode). | 5 |
+| Test the Windows Claude hook encoder (Git Bash single quotes, inferred in 1.5) with real hooks and paths containing spaces (`C:\Program Files\nodejs`), `'`, `$`, `%` and non-ASCII, before dropping the `$`/backtick refusal. Also Windows without Git, the replay boundary (7), Codex `notify`, OpenCode and pi, still open from 1.5. | 5 / 7 |
+| On each upstream `node-pty` release, check whether it ships working Linux prebuilds (installs with no build tools) and a macOS `spawn-helper` with mode 755. When it does, switch back to it: a one-line dependency change behind the host's backend interface (Founder condition, 2026-12-30). Rerun `spike-pty` with the new version to check. | ongoing, from 3 |
+| Ship `npm-shrinkwrap.json` and pin `node-addon-api` exactly (a lockfile doesn't reach `npx` users); a clear load-failure error and `doctor` check for platforms without a prebuild. See the [PTY spike](spikes/pty.md#supply-chain). | 3 |
 | Code and tests for the conversation-ID validators and the per-target hook command encoders ([6.11](#611-conversation-references-are-untrusted), [10](#10-platform-notes)). | 5 / 7 |
 | Pin GitHub Actions to commit SHAs instead of `@v5` tags. Not done in PR #1: this session's GitHub access is limited to our own repositories, so it can't look up the upstream SHAs; do it with Dependabot (or a session that can read `actions/*`). | 2 |
 | Align with `hangar-plan/1` once hangar-crew's review settles: a `.hangar/runs/<plan-id>.jsonl` reader, interventions and decisions, per-task assignees and worktrees, the approval digest, and an undo mechanism. | v0.3 |

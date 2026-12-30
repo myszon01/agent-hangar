@@ -1,0 +1,7 @@
+{
+  "session_id": "7d085423-3fd0-4a87-bef0-8c2587e65bc0",
+  "transcript_path": "<home>/.claude/projects/<project-slug>/7d085423-3fd0-4a87-bef0-8c2587e65bc0.jsonl",
+  "cwd": "<cwd>",
+  "hook_event_name": "SessionStart",
+  "source": "startup"
+}
