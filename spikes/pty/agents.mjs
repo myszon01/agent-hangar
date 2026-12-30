@@ -40,6 +40,7 @@ for (const [name, spec] of Object.entries({ pty: ptySpec, ...AGENTS })) {
 const require = createRequire(join(dir, 'noop.js'));
 const pty = require(ptyModule);
 
+
 function run(file, args, env, timeoutMs) {
   return new Promise((resolve) => {
     let out = '';
@@ -64,7 +65,10 @@ function run(file, args, env, timeoutMs) {
 
 // Never let an agent use ambient credentials: drop anything credential-like and give each run an empty home.
 const CREDENTIAL_ENV = /(TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH|ANTHROPIC|OPENAI|CLAUDE|CODEX|OPENCODE)/i;
-const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !CREDENTIAL_ENV.test(k)));
+// Also drop shell markers, so the hook's own env shows which shell the agent used (see hook.cjs).
+const SHELL_MARKERS = new Set(['MSYSTEM', 'SHELL', '_', 'PROMPT', 'BASH_ENV', 'MSYS', 'CHERE_INVOKING']);
+const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !CREDENTIAL_ENV.test(k) && !SHELL_MARKERS.has(k.toUpperCase())));
+emit('shell-markers-dropped', { present: Object.keys(process.env).filter((k) => SHELL_MARKERS.has(k.toUpperCase())) });
 const fakeHome = join(dir, 'home');
 mkdirSync(fakeHome, { recursive: true });
 Object.assign(baseEnv, {

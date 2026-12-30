@@ -1,0 +1,9 @@
+{
+  "session_id": "0761a7e0-9e52-42e6-a6f0-6e1d752ad099",
+  "transcript_path": "<home>\\.claude\\projects\\<project-slug>\\0761a7e0-9e52-42e6-a6f0-6e1d752ad099.jsonl",
+  "cwd": "<cwd>",
+  "prompt_id": "ab1b8bac-3eb2-4dfe-87a0-ca91e5d0c9c2",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "say hi"
+}

@@ -70,8 +70,10 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 26
+      # PowerShell, not Git Bash, so a Windows hook can't inherit MSYS markers from the step's own shell.
       - name: Launch each agent through a PTY and try its hooks (no credentials)
-        run: node spikes/pty/agents.mjs @lydell/node-pty@1.2.0-beta.19 @lydell/node-pty 2>&1 | tee agents.log
+        shell: pwsh
+        run: node spikes/pty/agents.mjs @lydell/node-pty@1.2.0-beta.19 @lydell/node-pty 2>&1 | Tee-Object -FilePath agents.log
       - name: Summary
         if: always()
         run: node spikes/pty/summarize.mjs agents.log

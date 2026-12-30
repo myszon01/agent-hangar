@@ -14,6 +14,7 @@ const env = {
   MSYSTEM: process.env.MSYSTEM ?? null,
   SHELL: process.env.SHELL ?? null,
   PROMPT: process.env.PROMPT === undefined ? null : 'set',
+  underscore: process.env._ ?? null, // bash exports `_`; cmd.exe doesn't
 };
 const record = { event, argv: process.argv.slice(3), stdin, env };
 fs.writeFileSync(path.join(process.env.SPIKE_HOOK_DIR, `${event}-${Date.now()}-${process.pid}.json`), JSON.stringify(record, null, 2));
