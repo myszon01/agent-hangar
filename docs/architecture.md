@@ -738,6 +738,14 @@ failure yields `unknown`. In particular `unknown` covers:
   a path (`-t <dir>`, `-t<dir>`, `--target-directory=<dir>`, any `--opt=value`);
 - `git -C`, `--git-dir` or `--work-tree` pointing outside the cwd (another repository's config can run
   programs), and `git worktree add` outside it;
+- `rsync` to a local destination outside the cwd (a remote destination is `touches-remote`, `--delete`
+  `destructive`).
+
+The classifier is pure and sees only words, so a relative path that is a symlink out of the cwd (`git -C sub`,
+`cp a sub/x`) looks local. Before classifying, the coordinator (step 4) resolves `-C`/`--git-dir`/`--work-tree`
+values and the write targets with `fs.realpath.native` against the session's cwd. Any path that resolves outside
+the cwd is passed to the classifier as that absolute path, which makes it `unknown`; so is any path that can't be
+resolved (except a not-yet-existing file whose parent resolves inside).
 - anything that runs scripts or a configured program: `npm install`/`run`/`test` and the like, `make`, linters
   and formatters with JS configs, `git -c`, `git --config-env`, `git rebase -x`, `git bisect run`, `git grep -O`,
   `--output`, `--ext-diff`, `fd -x` and `rg --pre`.

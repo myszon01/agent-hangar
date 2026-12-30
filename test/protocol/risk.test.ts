@@ -182,6 +182,12 @@ const cases: [string, RiskTier][] = [
   ['curl -XDELETE https://api.example.com/x', 'destructive'],
   ['curl --request=DELETE https://api.example.com/x', 'destructive'],
   ['curl -X delete https://api.example.com/x', 'destructive'],
+  ['rsync -a src/ /etc/', 'unknown'],
+  ['rsync -a src/ ~/backup', 'unknown'],
+  ['rsync -a src/ build/', 'writes-local'],
+  ['rsync -a src/ host:/srv/app', 'touches-remote'],
+  ['rsync -a src/ rsync://host/mod', 'touches-remote'],
+  ['rsync -a --delete src/ build/', 'destructive'],
   ['ls\u0000', 'unknown'],
 ];
 

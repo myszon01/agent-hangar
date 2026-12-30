@@ -192,10 +192,22 @@ export interface FitInboxResult {
  * The per-session caps in inbox.ts make step 3 need about 30 full sessions, so it is rare.
  */
 export function fitInboxFile(file: InboxFile, maxBytes: number = STORAGE_LIMITS.maxInboxWriteBytes): FitInboxResult {
-  const size = (f: InboxFile) => utf8ByteLength(serializeStoredFile(f));
+  // Sizes are computed from each item's serialised size, measured once, so fitting a large file costs one pass
+  // over it rather than a full serialisation per step (inboxFileBytes matches serializeStoredFile exactly).
+  const cache = new Map<string, number>();
+  const sizeOf = (i: InboxItem) => {
+    let bytes = cache.get(i.id);
+    if (bytes === undefined) {
+      bytes = itemBytesInFile(i);
+      cache.set(i.id, bytes);
+    }
+    return bytes;
+  };
+  const base = utf8ByteLength(serializeStoredFile({ ...file, items: [] }));
   let items = file.items.slice();
+  const size = () => inboxBytesFrom(base, items, sizeOf);
   const result = { droppedResolved: 0, shortened: 0, droppedOpen: 0 };
-  const fits = () => size({ ...file, items }) <= maxBytes;
+  const fits = () => size() <= maxBytes;
   const done = (): FitInboxResult => ({ file: { ...file, items }, ...result, fits: fits() });
   if (fits()) return done();
 
@@ -217,27 +229,67 @@ export function fitInboxFile(file: InboxFile, maxBytes: number = STORAGE_LIMITS.
     const detail = shortenInboxDetail(i.detail, 512);
     if (detail === undefined) return i;
     if (detail.truncated === true && i.detail?.truncated !== true) result.shortened++;
+    cache.delete(i.id);
     return { ...i, detail };
   });
 
-  // 3. Open items from the fullest session, never a session's only open permission.
-  while (!fits()) {
-    const open = items.filter((i) => i.resolution === undefined);
+  // 3. Open items from the fullest session, never a session's only open permission. Each item is measured once
+  // and victims are picked in batches until their estimated size covers the excess, then the file is measured
+  // again: a few serialisations in all, not one per dropped item.
+  for (;;) {
+    let excess = size() - maxBytes;
+    if (excess <= 0) break;
     const bySession = new Map<string, InboxItem[]>();
-    for (const item of open) bySession.set(item.sessionId, [...(bySession.get(item.sessionId) ?? []), item]);
-    const droppable = (list: InboxItem[]) => {
-      const permissions = list.filter((i) => i.kind === 'permission');
-      return list.filter((i) => !(i.kind === 'permission' && permissions.length === 1));
-    };
-    const fullest = [...bySession.values()]
-      .filter((list) => droppable(list).length > 0)
-      .sort((a, b) => b.length - a.length || (a[0]!.sessionId < b[0]!.sessionId ? -1 : 1))[0];
-    if (fullest === undefined) break;
-    const victim = droppable(fullest).sort(byAge)[0]!;
-    items = items.filter((i) => i.id !== victim.id);
-    result.droppedOpen++;
+    for (const item of items) {
+      if (item.resolution === undefined) bySession.set(item.sessionId, [...(bySession.get(item.sessionId) ?? []), item]);
+    }
+    // Per session: the droppable items, oldest first, and how many open items it still has.
+    const queues = [...bySession.entries()].map(([sessionId, list]) => {
+      const onlyPermission = list.filter((i) => i.kind === 'permission').length === 1;
+      return { sessionId, open: list.length, droppable: list.filter((i) => !(onlyPermission && i.kind === 'permission')).sort(byAge) };
+    });
+    const victims = new Set<string>();
+    while (excess > 0) {
+      let fullest: (typeof queues)[number] | undefined;
+      for (const q of queues) {
+        if (q.droppable.length === 0) continue;
+        if (fullest === undefined || q.open > fullest.open || (q.open === fullest.open && q.sessionId < fullest.sessionId)) fullest = q;
+      }
+      if (fullest === undefined) break;
+      const victim = fullest.droppable.shift()!;
+      fullest.open--;
+      victims.add(victim.id);
+      excess -= sizeOf(victim) + 2;
+    }
+    if (victims.size === 0) break;
+    items = items.filter((i) => !victims.has(i.id));
+    result.droppedOpen += victims.size;
   }
   return done();
+}
+
+/** Bytes an item takes inside inbox.json's `items` array: its own lines, indented by four more spaces. */
+function itemBytesInFile(item: InboxItem): number {
+  const text = JSON.stringify(item, null, 2);
+  let newlines = 0;
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) newlines++;
+  return utf8ByteLength(text) + 4 * (newlines + 1);
+}
+
+/**
+ * The size serializeStoredFile gives an inbox file with these items, from the size with `items: []` and each
+ * item's size: `[]` becomes `[\n`, the items joined by `,\n`, and `\n  ]`.
+ */
+function inboxBytesFrom(base: number, items: readonly InboxItem[], sizeOf: (i: InboxItem) => number): number {
+  if (items.length === 0) return base;
+  let total = base + 4; // "[]" (2 bytes) becomes "[\n" + "\n  ]" (6 bytes)
+  for (const item of items) total += sizeOf(item);
+  return total + 2 * (items.length - 1);
+}
+
+/** Exact size of an inbox file as serializeStoredFile writes it, in UTF-8 bytes (exported for tests). */
+export function inboxFileBytes(file: InboxFile): number {
+  return inboxBytesFrom(utf8ByteLength(serializeStoredFile({ ...file, items: [] })), file.items, itemBytesInFile);
 }
 
 /** Serialises a file for an atomic write. Stable key order keeps diffs of the state directory readable. */

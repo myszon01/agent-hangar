@@ -244,7 +244,7 @@ const READ_ONLY_PROGRAMS = new Set([
 const OPERAND_WRITERS = new Set(['mkdir', 'touch', 'cp', 'mv', 'ln', 'tee']);
 const DESTRUCTIVE_PROGRAMS = new Set(['rm', 'rmdir', 'unlink', 'shred', 'dd', 'mkfs', 'truncate', 'wipefs', 'del', 'rd']);
 const REMOTE_PROGRAMS = new Set([
-  'curl', 'wget', 'ssh', 'scp', 'rsync', 'sftp', 'ftp', 'nc', 'gh', 'aws', 'gcloud', 'az', 'helm', 'kubectl',
+  'curl', 'wget', 'ssh', 'scp', 'sftp', 'ftp', 'nc', 'gh', 'aws', 'gcloud', 'az', 'helm', 'kubectl',
   'heroku', 'vercel', 'netlify', 'fly', 'flyctl',
 ]);
 /** A word that, anywhere in a remote CLI's arguments, makes it destructive (`gh repo delete`, `aws s3 rb`, …). */
@@ -333,6 +333,16 @@ function classifyProgram(program: string, args: string[]): RiskTier {
       // `uniq input output` writes its second operand.
       const files = operands(args);
       return files.length >= 2 ? writesTo(files.slice(1)) : 'read-only';
+    }
+    case 'rsync': {
+      // `host:path`, `user@host:path` and `rsync://` are remote. Otherwise the destination (last operand) is a
+      // local write like cp's. --delete* removes files at the destination.
+      const files = operands(args);
+      const remote = files.some((f) => /^rsync:\/\//.test(f) || /^[^/]*:/.test(f));
+      const deletes = args.some((a) => a.startsWith('--delete') || a === '--remove-source-files');
+      if (deletes) return 'destructive';
+      if (remote) return 'touches-remote';
+      return writesTo(writeTargets(args).slice(-1));
     }
     case 'date':
       // `date -s …`, `date --set=…` and BSD `date 0101…` set the clock; only `+FORMAT` and display flags read.

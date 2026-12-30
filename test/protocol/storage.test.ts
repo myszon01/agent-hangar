@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   STORAGE_LIMITS,
   fitInboxFile,
+  inboxFileBytes,
   loadGroupsFile,
   loadInboxFile,
   loadSessionsFile,
@@ -111,6 +112,13 @@ describe('fitInboxFile', () => {
     ...(resolved && { resolution: { outcome: 'dismissed' as const, resolvedBy: { principal: 'local-owner', via: 'desktop' as const }, at: new Date(Date.UTC(2026, 11, 30) + n * 1000).toISOString() } }),
   });
 
+  it('computes the serialised size exactly', () => {
+    for (const items of [[], [item(1, false)], [item(1, false), item(2, true), { ...item(3, false), title: 'zażółć 🙂' }]]) {
+      const file = { schemaVersion: 1 as const, lifecycle: { [S1]: 'idle' as const }, items };
+      assert.equal(inboxFileBytes(file), Buffer.byteLength(serializeStoredFile(file)));
+    }
+  });
+
   it('keeps a file that fits as it is', () => {
     const file = { schemaVersion: 1 as const, lifecycle: {}, items: [item(1, false)] };
     assert.deepEqual(fitInboxFile(file), { file, droppedResolved: 0, shortened: 0, droppedOpen: 0, fits: true });
@@ -153,6 +161,26 @@ describe('fitInboxFile', () => {
     assert.equal(count(S2), 20, 'the smaller session keeps everything');
     assert.equal(count(S3), 1, 'the only permission stays');
     assert.ok(count(S1) < 300);
+  });
+
+  it('fits 200 sessions × 50 open items in well under a second', () => {
+    const items = [];
+    for (let s = 0; s < 200; s++) {
+      for (let n = 0; n < 50; n++) {
+        items.push({ ...item(s * 50 + n, false), sessionId: `s_01JH${String(s).padStart(22, '0')}`, kind: n === 0 ? ('permission' as const) : ('question' as const) });
+      }
+    }
+    const started = performance.now();
+    const { file, fits, droppedOpen } = fitInboxFile({ schemaVersion: 1, lifecycle: {}, items });
+    const elapsed = performance.now() - started;
+    assert.ok(fits);
+    assert.ok(droppedOpen > 0);
+    assert.ok(serializeStoredFile(file).length <= STORAGE_LIMITS.maxInboxWriteBytes);
+    const perSession = new Map<string, number>();
+    for (const i of file.items) perSession.set(i.sessionId, (perSession.get(i.sessionId) ?? 0) + 1);
+    assert.equal(perSession.size, 200, 'every session keeps its permission');
+    assert.ok(file.items.filter((i) => i.kind === 'permission').length === 200);
+    assert.ok(elapsed < 1000, `took ${Math.round(elapsed)} ms`);
   });
 
   it('reports fits: false when only protected items are left', () => {
