@@ -24,7 +24,20 @@ export const HOST_LIMITS = {
   maxEnvEntries: 512,
   maxEnvValueBytes: 32 * 1024,
   maxPathChars: 4096,
+  /**
+   * argv, cwd and env of one spawn together, in UTF-8 bytes (keys and values). Room for a large Windows
+   * environment; a bound on what one request can make the host hold.
+   */
+  maxSpawnBytes: 128 * 1024,
   maxWriteChars: 64 * 1024,
+  /** Until the handshake completes, a frame larger than this closes the connection. */
+  maxHandshakeFrameBytes: 4 * 1024,
+  /** Connections still in the handshake; more are closed at once. */
+  maxPendingHandshakes: 8,
+  /** A connection whose unsent output exceeds this is closed (it re-attaches from an offset). */
+  maxConnectionBufferBytes: 8 * 1024 * 1024,
+  /** Exited sessions kept until `forget`; beyond this the oldest exited one is evicted. */
+  maxExitedSessions: 32,
   minCols: 2,
   maxCols: 500,
   minRows: 1,
@@ -57,29 +70,88 @@ export type FrameDecodeError = 'too_large' | 'unknown_type';
 
 /**
  * Incremental decoder. `push` returns the complete frames so far, or an error after which the connection must
- * be closed (the stream can't be resynchronised).
+ * be closed (the stream can't be resynchronised). Received chunks are kept as a list and each byte is copied
+ * once, into the frame it belongs to, so a frame arriving in many small pieces costs linear time.
+ * `maxFrameBytes` can be lowered (the host allows only small frames before the handshake completes).
  */
 export class FrameDecoder {
-  #buffer = new Uint8Array(0);
+  maxFrameBytes: number;
+  #chunks: Uint8Array[] = [];
+  /** Index of the first chunk not fully consumed, and bytes of it already consumed. */
+  #index = 0;
+  #offset = 0;
+  #length = 0;
+
+  constructor(maxFrameBytes: number = HOST_LIMITS.maxFrameBytes) {
+    this.maxFrameBytes = Math.min(maxFrameBytes, HOST_LIMITS.maxFrameBytes);
+  }
+
+  /** Bytes received but not yet returned as frames. */
+  get bufferedBytes(): number {
+    return this.#length;
+  }
 
   push(chunk: Uint8Array): { ok: true; frames: HostFrame[] } | { ok: false; error: FrameDecodeError } {
-    const joined = new Uint8Array(this.#buffer.length + chunk.length);
-    joined.set(this.#buffer);
-    joined.set(chunk, this.#buffer.length);
-    const frames: HostFrame[] = [];
-    let at = 0;
-    while (joined.length - at >= 5) {
-      const view = new DataView(joined.buffer, joined.byteOffset + at);
-      const length = view.getUint32(0);
-      const type = joined[at + 4]!;
-      if (length > HOST_LIMITS.maxFrameBytes) return { ok: false, error: 'too_large' };
-      if (type !== HOST_FRAME.json && type !== HOST_FRAME.output) return { ok: false, error: 'unknown_type' };
-      if (joined.length - at - 5 < length) break;
-      frames.push({ type, payload: joined.slice(at + 5, at + 5 + length) });
-      at += 5 + length;
+    if (chunk.length > 0) {
+      this.#chunks.push(chunk);
+      this.#length += chunk.length;
     }
-    this.#buffer = joined.slice(at);
+    const frames: HostFrame[] = [];
+    while (this.#length >= 5) {
+      const header = this.#peek(5);
+      const length = new DataView(header.buffer, header.byteOffset, 5).getUint32(0);
+      const type = header[4]!;
+      if (length > this.maxFrameBytes) return { ok: false, error: 'too_large' };
+      if (type !== HOST_FRAME.json && type !== HOST_FRAME.output) return { ok: false, error: 'unknown_type' };
+      if (this.#length - 5 < length) break;
+      this.#take(5);
+      frames.push({ type, payload: this.#take(length) });
+    }
     return { ok: true, frames };
+  }
+
+  /** The next `n` buffered bytes without consuming them (n ≤ 5 here, so the copy is tiny). */
+  #peek(n: number): Uint8Array {
+    const first = this.#chunks[this.#index]!;
+    if (first.length - this.#offset >= n) return first.subarray(this.#offset, this.#offset + n);
+    const out = new Uint8Array(n);
+    let filled = 0;
+    let offset = this.#offset;
+    for (let i = this.#index; i < this.#chunks.length; i++) {
+      const piece = this.#chunks[i]!.subarray(offset, offset + n - filled);
+      out.set(piece, filled);
+      filled += piece.length;
+      offset = 0;
+      if (filled === n) break;
+    }
+    return out;
+  }
+
+  /** Consumes and returns the next `n` bytes as a fresh array. */
+  #take(n: number): Uint8Array {
+    const out = new Uint8Array(n);
+    let filled = 0;
+    while (filled < n) {
+      const first = this.#chunks[this.#index]!;
+      const piece = first.subarray(this.#offset, this.#offset + n - filled);
+      out.set(piece, filled);
+      filled += piece.length;
+      this.#offset += piece.length;
+      if (this.#offset === first.length) {
+        this.#index++;
+        this.#offset = 0;
+      }
+    }
+    this.#length -= n;
+    // Drop consumed chunks in batches, so this stays linear.
+    if (this.#index === this.#chunks.length) {
+      this.#chunks = [];
+      this.#index = 0;
+    } else if (this.#index > 64 && this.#index * 2 > this.#chunks.length) {
+      this.#chunks = this.#chunks.slice(this.#index);
+      this.#index = 0;
+    }
+    return out;
   }
 }
 
@@ -170,11 +242,13 @@ export type HostRequest =
 
 export type HostOp = HostRequest['op'];
 
+/**
+ * A session as `spawn` and `list` report it. No argv, cwd or env: the coordinator has them, and leaving them out
+ * keeps a full `list` far below the frame limit (at most maxSessions + maxExitedSessions small entries).
+ */
 export interface HostSessionInfo {
   hostId: string;
   pid: number;
-  argv: string[];
-  cwd: string;
   cols: number;
   rows: number;
   startedAt: string;
@@ -197,6 +271,7 @@ export type HostErrorCode =
   | 'unknown_session'
   | 'not_running'
   | 'spawn_failed'
+  | 'already_attached'
   | 'draining'
   | 'too_many_sessions'
   | 'backend_unavailable'
@@ -262,6 +337,10 @@ function parseSpawn(r: Record<string, unknown>): ParseResult<SpawnRequest> {
     cleanEnv[key] = value;
   }
   if (!isInt(cols, HOST_LIMITS.minCols, HOST_LIMITS.maxCols) || !isInt(rows, HOST_LIMITS.minRows, HOST_LIMITS.maxRows)) return { ok: false, reason: 'bad_size' };
+  let total = utf8Bytes(cwd);
+  for (const arg of argv as string[]) total += utf8Bytes(arg);
+  for (const [key, value] of entries) total += utf8Bytes(key) + utf8Bytes(value as string);
+  if (total > HOST_LIMITS.maxSpawnBytes) return { ok: false, reason: 'spawn_too_large' };
   return { ok: true, value: { argv: argv as string[], cwd, env: cleanEnv, cols, rows } };
 }
 
@@ -340,7 +419,7 @@ export function parseWelcome(payload: Uint8Array): ParseResult<{ hostInstanceId:
   return { ok: true, value: { hostInstanceId: r['hostInstanceId'], proof: r['proof'] } };
 }
 
-const HOST_ERROR_CODES: readonly HostErrorCode[] = ['bad_request', 'unknown_session', 'not_running', 'spawn_failed', 'draining', 'too_many_sessions', 'backend_unavailable', 'internal'];
+const HOST_ERROR_CODES: readonly HostErrorCode[] = ['bad_request', 'unknown_session', 'not_running', 'spawn_failed', 'already_attached', 'draining', 'too_many_sessions', 'backend_unavailable', 'internal'];
 
 /** Messages from the host after the handshake: responses and events. */
 export type HostServerMessage =
@@ -381,11 +460,11 @@ export function parseSessionInfoList(value: unknown): HostSessionInfo[] | undefi
   if (!Array.isArray(value) || value.length > 10_000) return undefined;
   const out: HostSessionInfo[] = [];
   for (const raw of value) {
-    if (!isRecord(raw) || !isHostId(raw['hostId']) || !isInt(raw['pid'], 0, 2 ** 32) || !Array.isArray(raw['argv']) || !raw['argv'].every((a) => typeof a === 'string')) return undefined;
-    if (typeof raw['cwd'] !== 'string' || !isInt(raw['cols'], 0, 10_000) || !isInt(raw['rows'], 0, 10_000) || typeof raw['startedAt'] !== 'string') return undefined;
+    if (!isRecord(raw) || !isHostId(raw['hostId']) || !isInt(raw['pid'], 0, 2 ** 32)) return undefined;
+    if (!isInt(raw['cols'], 0, 10_000) || !isInt(raw['rows'], 0, 10_000) || typeof raw['startedAt'] !== 'string') return undefined;
     if (!isInt(raw['endOffset'], 0, Number.MAX_SAFE_INTEGER) || typeof raw['running'] !== 'boolean') return undefined;
     const info: HostSessionInfo = {
-      hostId: raw['hostId'], pid: raw['pid'], argv: raw['argv'] as string[], cwd: raw['cwd'], cols: raw['cols'], rows: raw['rows'],
+      hostId: raw['hostId'], pid: raw['pid'], cols: raw['cols'], rows: raw['rows'],
       startedAt: raw['startedAt'], endOffset: raw['endOffset'], running: raw['running'],
     };
     if (isInt(raw['exitCode'], -(2 ** 31), 2 ** 32)) info.exitCode = raw['exitCode'];

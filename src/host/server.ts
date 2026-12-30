@@ -6,7 +6,7 @@
 import { execFile } from 'node:child_process';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type Server, type Socket } from 'node:net';
-import { unlinkSync } from 'node:fs';
+import { chmodSync, unlinkSync } from 'node:fs';
 import { connect } from 'node:net';
 import {
   FrameDecoder,
@@ -40,6 +40,8 @@ export interface HostServerOptions {
   platform?: NodeJS.Platform;
   now?: () => number;
   log?: (line: string) => void;
+  /** How long a subscriber may stay behind before it is dropped (HOST_LIMITS.slowSubscriberMs; tests shorten it). */
+  slowSubscriberMs?: number;
 }
 
 interface Session {
@@ -95,6 +97,7 @@ export class HostServer {
       platform: process.platform,
       now: Date.now,
       log: () => {},
+      slowSubscriberMs: HOST_LIMITS.slowSubscriberMs,
       ...options,
     };
   }
@@ -129,6 +132,9 @@ export class HostServer {
       });
     });
     this.#server = server;
+    // The socket is created with the umask; make it owner-only. The 0700 directory is the real guard (a peer
+    // could connect between listen and chmod only from inside it).
+    if (this.#options.platform !== 'win32') chmodSync(endpoint, 0o600);
   }
 
   /** Closes the endpoint and all connections. Sessions are left to the caller (see `shutdown`). */
@@ -149,9 +155,15 @@ export class HostServer {
   // Connections and the handshake
 
   #accept(socket: Socket): void {
+    // Few handshakes at a time: an unauthenticated peer can only cost a small, bounded amount.
+    const pending = [...this.#connections].filter((c) => !c.authed).length;
+    if (pending >= HOST_LIMITS.maxPendingHandshakes) {
+      socket.destroy();
+      return;
+    }
     const conn: Connection = { socket, authed: false, subscriptions: new Set() };
     this.#connections.add(conn);
-    const decoder = new FrameDecoder();
+    const decoder = new FrameDecoder(HOST_LIMITS.maxHandshakeFrameBytes);
     const hostNonce = randomBytes(HOST_LIMITS.nonceBytes).toString('hex');
     const timer = setTimeout(() => socket.destroy(), HOST_LIMITS.handshakeTimeoutMs);
     socket.on('close', () => {
@@ -184,6 +196,7 @@ export class HostServer {
           }
           clearTimeout(timer);
           conn.authed = true;
+          decoder.maxFrameBytes = HOST_LIMITS.maxFrameBytes;
           const proof = hmac(this.#options.secret, handshakeProofInput('host', hostNonce, hello.value.clientNonce)).toString('hex');
           this.#send(conn, { t: 'welcome', hostInstanceId: this.instanceId, proof });
           continue;
@@ -203,8 +216,21 @@ export class HostServer {
     conn.subscriptions.clear();
   }
 
+  /**
+   * Never throws: a message that can't be encoded (over the frame limit) is logged, and a response becomes an
+   * `internal` error response, so one oversized answer can't take the host and its sessions down.
+   */
   #send(conn: Connection, message: HostMessage): void {
-    if (!conn.socket.destroyed) conn.socket.write(encodeJsonFrame(message));
+    if (conn.socket.destroyed) return;
+    let frame: Uint8Array;
+    try {
+      frame = encodeJsonFrame(message);
+    } catch (error) {
+      this.#options.log(`could not encode a ${message.t} message: ${error instanceof Error ? error.message : String(error)}`);
+      if (message.t !== 'res' || !message.ok) return;
+      frame = encodeJsonFrame({ t: 'res', id: message.id, ok: false, error: { code: 'internal', message: 'the response was too large to send' } });
+    }
+    this.#write(conn, frame);
   }
 
   #broadcast(message: HostMessage): void {
@@ -270,6 +296,7 @@ export class HostServer {
       }
       case 'attach': {
         const session = this.#session(request.hostId);
+        if (conn.subscriptions.has(session.hostId)) throw new RequestError('already_attached', 'already attached; detach first');
         const read = session.ring.readFrom(request.fromOffset);
         session.subscribers.add(conn);
         conn.subscriptions.add(session.hostId);
@@ -284,8 +311,7 @@ export class HostServer {
       case 'forget': {
         const session = this.#session(request.hostId);
         if (session.info.running) throw new RequestError('not_running', 'a running session cannot be forgotten; kill it first');
-        for (const sub of session.subscribers) sub.subscriptions.delete(session.hostId);
-        this.#sessions.delete(session.hostId);
+        this.#remove(session);
         return null;
       }
     }
@@ -319,8 +345,6 @@ export class HostServer {
       info: {
         hostId,
         pid: proc.pid,
-        argv: request.argv,
-        cwd: request.cwd,
         cols: request.cols,
         rows: request.rows,
         startedAt: new Date(now).toISOString(),
@@ -340,6 +364,7 @@ export class HostServer {
       session.pausedBy.clear();
       session.markExited();
       this.#broadcast({ t: 'exit', hostId, exitCode, ...(signal !== undefined && { signal }) });
+      this.#evictExited();
     });
     return { ...session.info };
   }
@@ -369,8 +394,36 @@ export class HostServer {
     this.#checkBackpressure(session, conn);
   }
 
+  /** Drops a session's record and buffer, and its subscriptions. */
+  #remove(session: Session): void {
+    for (const sub of session.subscribers) sub.subscriptions.delete(session.hostId);
+    session.subscribers.clear();
+    this.#sessions.delete(session.hostId);
+  }
+
+  /** Keeps at most maxExitedSessions exited records (and their buffers); the oldest go first. */
+  #evictExited(): void {
+    const exited = [...this.#sessions.values()].filter((s) => !s.info.running);
+    for (const session of exited.slice(0, Math.max(0, exited.length - HOST_LIMITS.maxExitedSessions))) {
+      this.#options.log(`evicting exited session ${session.hostId} (more than ${HOST_LIMITS.maxExitedSessions} kept)`);
+      this.#remove(session);
+    }
+  }
+
+  /**
+   * Every write goes through here. A connection whose unsent bytes pass the hard cap is closed (a reader that
+   * stopped reading can't make the host buffer without bound); each write's callback lets a paused PTY resume
+   * as soon as the connection is back under the low-water mark.
+   */
   #write(conn: Connection, frame: Uint8Array): void {
-    if (!conn.socket.destroyed) conn.socket.write(frame);
+    const socket = conn.socket;
+    if (socket.destroyed) return;
+    if (socket.writableLength + frame.length > HOST_LIMITS.maxConnectionBufferBytes) {
+      this.#options.log(`connection over ${HOST_LIMITS.maxConnectionBufferBytes} unsent bytes; closed`);
+      socket.destroy();
+      return;
+    }
+    socket.write(frame, () => this.#maybeResume(conn));
   }
 
   // -------------------------------------------------------------------------------------------------------
@@ -391,7 +444,11 @@ export class HostServer {
         conn.subscriptions.delete(hostId);
         this.#send(conn, { t: 'dropped', hostId, reason: 'slow' });
       }
-    }, HOST_LIMITS.slowSubscriberMs);
+    }, this.#options.slowSubscriberMs);
+  }
+
+  #maybeResume(conn: Connection): void {
+    if (conn.socket.writableLength <= HOST_LIMITS.lowWaterBytes) this.#drained(conn);
   }
 
   #drained(conn: Connection): void {

@@ -27,6 +27,9 @@ after(async () => {
   const left = [...process.getActiveResourcesInfo()];
   for (const r of baseline) left.splice(left.indexOf(r), left.includes(r) ? 1 : 0);
   if (left.length > 0) console.error(`native.test.ts: still active after the tests: ${left.join(', ')}`);
+  // On Windows a leftover handle (a ConPTY pipe or worker) would keep a host alive after its sessions exit.
+  const handles = left.filter((r) => r !== 'Timeout' && r !== 'Immediate');
+  if (process.platform === 'win32') assert.deepEqual(handles, [], 'ConPTY handles left open after the sessions exited');
 });
 const win = process.platform === 'win32';
 

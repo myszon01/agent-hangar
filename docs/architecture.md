@@ -299,12 +299,15 @@ spawned. On Unix it signals the process group of a session leader it spawned (`k
 any other negative PID, and only under these checks:
 
 - only while the host still tracks the leader as running, that is before its PTY exit callback (once the leader
-  is reaped its PID, and so its group ID, can be reused);
+  is reaped its PID, and so its group ID, can be reused). node-pty reaps the leader in its own `waitpid` thread
+  *before* the exit callback runs in JavaScript, so there is a short window in which the host still thinks the
+  leader runs but its PID is free. The group and session check below narrows it further: a reused PID would
+  also have to lead a group and session with the same number;
 - `pid > 1`, and before the first signal *and each escalation* the host reads the leader's group and session IDs
   (Node has no `getpgid`: `/proc/<pid>/stat` fields 5 and 6 on Linux) and signals the group only if both equal
   the PID it spawned. macOS `ps` has no portable session-ID column, so there the host checks the group ID
-  (`ps -o pgid=,stat= -p <pid>`) only; the PID can't have been reused, because the host hasn't seen the leader
-  exit. A zombie counts as gone. Otherwise it signals the leader alone (`src/platform/process.ts`,
+  (`ps -o pgid=,stat= -p <pid>`) only, which leaves the reaping window above slightly wider there. A zombie
+  counts as gone. Otherwise it signals the leader alone (`src/platform/process.ts`,
   `src/host/server.ts`);
 - if the check can't be made (the process is gone, `ps` fails), it doesn't signal the group.
 
@@ -319,11 +322,16 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
 
 ### 5.1 Host protocol v1 (coordinator ⇄ session host)
 
-- **Transport**: Unix domain socket at `<runtime-dir>/host.sock` (mode `0600`, directory `0700`) on macOS and
-  Linux; named pipe `\\.\pipe\agent-hangar-<random>-host` on Windows, with the random part kept in the
-  state directory.
+- **Transport**: Unix domain socket at `<runtime-dir>/host-v1.sock` on macOS and Linux, in a `0700` directory
+  (the real guard), and `chmod 0600` right after `listen`, because it is created with the umask; named pipe
+  `\\.\pipe\agent-hangar-<random>-host-v1` on Windows, with the random part kept in the state directory. Pipe
+  names can be listed by any local user, so the random part doesn't stop another user from creating the pipe
+  first. That is a denial of service only: the client verifies the host's proof in `welcome`, so a squatter
+  never gets a request.
 - **Framing**: length-prefixed frames: 4-byte big-endian length, 1-byte type (`0x01` JSON, `0x02` binary
-  output), payload. Max frame 1 MiB.
+  output), payload. Max frame 1 MiB; until the handshake completes, 4 KiB. At most 8 connections can be in the
+  handshake at once; more are closed at once. The decoder copies each byte once, so a frame sent in tiny pieces
+  costs linear time.
 - **Handshake (challenge-response)**: on connect the host sends `{"t":"challenge","protocol":…,"hostNonce":Nh}`.
   The client answers `{"t":"hello","role":"coordinator","clientNonce":Nc,"proof":P("coordinator")}`. The host
   verifies it, then replies `{"t":"welcome","hostInstanceId":…,"proof":P("host")}`, which the client verifies.
@@ -357,8 +365,20 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
   `dropped` (a slow subscriber was unsubscribed, below), and later `bell` / `osc-notify` (fallback attention,
   step 7).
 - **Backpressure**: the host pauses the PTY (`pty.pause()`) when a subscriber's socket buffer exceeds a high-water
-  mark and resumes below the low-water mark; a subscriber that stays above the limit for 10 s is dropped and
-  must re-attach from an offset.
+  mark (1 MiB) and resumes as soon as it is back under the low-water mark (256 KiB, checked on each write's
+  completion); a subscriber that stays above the limit for 10 s is dropped and must re-attach from an offset.
+  A connection with more than 8 MiB unsent (whatever the cause, replay included) is closed. A replay is at most
+  one ring (2 MiB), so a client re-attaching many sessions waits for each replay to reach its `endOffset` before
+  the next `attach`. A second `attach` of the same session on one connection is refused (`already_attached`).
+- **Sizes that keep the host alive** (security review of the step 3a PR):
+  - A spawn's argv, cwd and env together are at most 128 KiB.
+  - `spawn` and `list` report no argv, cwd or env: the coordinator already has them, and this keeps a full `list`
+    far under the frame limit.
+  - At most 32 exited sessions are kept until `forget`; the oldest is evicted first.
+  - A message that can't be encoded becomes an `internal` error response, and the host logs uncaught errors
+    rather than exiting: its sessions are the point.
+  - The ring buffer is one circular byte array per session, growing up to its capacity, so an append costs the
+    same however small the chunks are.
 
 ### 5.2 HTTP JSON (dashboard ⇄ coordinator)
 
@@ -1038,12 +1058,12 @@ ingress) · terminal output ⇄ dashboard rendering · pack content ⇄ agents �
 | L1 | A malicious website sends requests to the coordinator (CSRF) or opens the terminal WebSocket (cross-site WebSocket hijacking) | No ambient credentials: the browser never sends anything automatically (no cookies, no HTTP auth), so a cross-site request carries no credential. Dashboard routes need the `Authorization` header (only our own origin's script has the credential, in `sessionStorage`); state-changing routes also require `Content-Type: application/json` (forces a CORS preflight, which we never approve) and our own `Origin`. WS upgrades need our `Origin`, the subprotocol and the credential as the first message. The hook route refuses any request with an `Origin`. No CORS headers are ever sent. |
 | L2 | DNS rebinding: `evil.example` resolves to `127.0.0.1` and becomes same-origin | `Host` header must be `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`; anything else gets `421`. A rebound origin also has no credential, since nothing is ambient and `sessionStorage` is per origin. |
 | L3 | **Another local user** (or another server on `127.0.0.1:*`) connects to the loopback port and types into a terminal | Auth is **on by default**, also on loopback. This departs from the brief's original default (auth off): loopback TCP is reachable by every user on the machine. Credentials are never ambient (cookies would leak to every localhost port, [5.6](#56-dashboard-authentication)). No credential or launch code ever appears on a command line (`ps` and `/proc/*/cmdline` are readable by other users): the browser is opened on a `0600` launcher file that holds a one-time, 60-second code, consumed atomically on exchange. Launch codes are minted only with the `0600` control secret. Persistent credentials stay in coordinator memory, `0600` files and the tab's `sessionStorage`. |
-| L4 | Another local user connects to the host IPC endpoint | Unix socket in a `0700` directory (the `mkdtemp` fallback is checked for owner, mode and symlinks before each use, [8.1](#81-directories)), socket `0600`, and the first exchange must be the challenge-response handshake ([5.1](#51-host-protocol-v1-coordinator--session-host)) from a client that can read the `0600` host secret file in the state directory (Node has no portable peer-credential API, so we rely on file permissions); on Windows, Node can't set a named pipe's DACL, so the same handshake secret is the control there, and the pipe name carries a random suffix stored in the user's state directory. The coordinator refuses a host that can't prove it holds the secret (prevents squatting). |
+| L4 | Another local user connects to the host IPC endpoint | Unix socket in a `0700` directory (the `mkdtemp` fallback is checked for owner, mode and symlinks before each use, [8.1](#81-directories)), socket `0600`, and the first exchange must be the challenge-response handshake ([5.1](#51-host-protocol-v1-coordinator--session-host)) from a client that can read the `0600` host secret file in the state directory (Node has no portable peer-credential API, so we rely on file permissions); on Windows, Node can't set a named pipe's DACL, so the same handshake secret is the control there, and the pipe name carries a random suffix stored in the user's state directory. Pipe names can be listed by any user, so the suffix doesn't stop another user from creating the pipe first; that is a denial of service only, because the coordinator refuses a host that can't prove it holds the secret. |
 | L5 | Forged hook events (from another session or user) mark a session "done" or "needs permission" | Per-session hook token, compared in constant time; the session ID in the URL must match the token's session. Tokens live in the agent's environment only, never on disk or in the hook config files. Hook payloads never trigger actions, only attention state. The agent itself can forge events for *its own* session; that is an accepted risk with stated limits ([6.11](#611-conversation-references-are-untrusted)), and conversation references from payloads are strictly validated before any resume. |
 | L6 | Terminal output attacks the dashboard: escape sequences that write the clipboard (OSC 52), set misleading titles, or produce links to dangerous schemes; HTML in titles or hook text | xterm.js renders into canvas/DOM text, never HTML. OSC 52 clipboard read disabled; clipboard write needs a user gesture setting (off by default). Links open only for `http(s):` with `noopener`, after showing the target. Titles and hook text are plain text, bounded and stripped of control characters. Because the credential sits in `sessionStorage`, script injection would expose it, so the SPA is served with a strict CSP (`default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`, no inline script; Vite `assetsInlineLimit: 0`). Whether xterm.js injects `<style>` elements (which `style-src 'self'` would block) is checked by the browser test in step 5; if it does, we use a nonce for those styles only, never `'unsafe-inline'` for scripts and never renders HTML from any source. |
 | L7 | Path tricks in the launcher (`..`, symlinks, UNC paths, device names) | cwd canonicalised with `realpath.native`; must be an existing directory; Windows device paths (`\\.\`, `\\?\`) and UNC paths refused in v0.1; directory listing returns names only. |
 | L8 | Command injection through names, cwd, args or hook-supplied IDs | Argument arrays only; IDs from hook payloads validated strictly and passed as `--resume=<id>` or after `--`; the one Windows `cmd.exe` fallback refuses metacharacters instead of escaping them; hook command strings use per-shell encoders ([10](#10-platform-notes)); session names are never put in argv. |
-| L9 | Resource exhaustion (huge output, many sessions, big payloads) | Ring buffer cap, frame and body limits (`ws` `maxPayload` 64 KiB so oversized messages are refused before buffering), max sessions, PTY pause/backpressure, slow-consumer drop, log rotation. |
+| L9 | Resource exhaustion (huge output, many sessions, big payloads) | Ring buffer cap (one circular array per session, O(1) appends), frame and body limits (`ws` `maxPayload` 64 KiB so oversized messages are refused before buffering), max sessions and at most 32 kept exited sessions, a 128 KiB spawn cap, small pre-handshake frames and at most 8 handshakes at once, PTY pause/backpressure, slow-consumer drop, an 8 MiB per-connection send cap, log rotation ([5.1](#51-host-protocol-v1-coordinator--session-host)). |
 | L10 | Secrets leaking into logs or Notion | Tokens never logged (a redaction helper wraps every logger call that could include headers or env); hook payload text is not logged unless debug is on; env passed to agents is the user's own environment plus the variables we add, listed exhaustively in each adapter (`AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL`, `AGENT_HANGAR_HOOK_TOKEN`, and per agent e.g. `OPENCODE_CONFIG`), never anything we read from config files. |
 | L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only first-party crew-core, pinned by version and an integrity hash shipped in our source, installed with `--ignore-scripts`; hooks and MCP servers refused; skill scripts allowed only for such pinned first-party packs. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
 | L12 | Supply chain (PTY prebuilds, ws, xterm) | Few runtime dependencies (target: the PTY module (a node-pty fork, exact version, each bump's diff reviewed) and `ws` only; the SPA is bundled at build time); committed lockfile; an `npm-shrinkwrap.json` in the published package, since npm ignores a dependency's lockfile under `npx`; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (Founder action). |
@@ -1162,6 +1182,7 @@ Tracked here until each lands in the step named:
 | Spike: check whether Claude Code subagents share the parent's `session_id` in hook payloads (affects the child-attribution rules in [2.7](#27-where-the-later-services-live)). Needs a logged-in agent; not answerable in 1.5's credential-free CI. | 5 |
 | Record the payloads that need a model turn (Claude `Stop`/`Notification` and the subagent `session_id`; Codex `notify`, OpenCode and pi once they are in scope) as fixtures. **Founder decision (2026-12-30): approved, by hand, under all of these conditions.** (1) A throwaway account used only for this, never the Founder's own login or any company account; the Founder creates it and logs in, and Hangar's agents never handle its credentials, which go nowhere in the repo, logs, Notion or commits. (2) An empty temporary project and synthetic prompts only ("say hi", "create hello.txt"). (3) A scrubber that redacts the real username, home directory, hostnames, absolute paths, emails and model output (`message`, `last_assistant_message`, any transcript text), on top of the temp-dir scrub. (4) A CI check over `test/fixtures` that fails on any remaining absolute path, email, hostname-like string or unscrubbed model text. (5) Fixtures are written only by the extract script, never edited by hand; each fixture's README entry records the agent version, the OS and that it was recorded by hand. The scrubber and the CI check come first, in the step that records (5 or 7). The Founder, or someone they choose, runs the capture on their machine with a short, exact script from that PR and hands back the raw logs for the extract script. | 5 / 7 |
 | **Founder request (2026-12-30): a "Try it" checklist**, `docs/try-it.md`, in the step 5 PR, linked from the README and that PR's body, so the Founder can run Hangar on their own machine. Plain language, numbered steps, under one screen per section, each saying what you should see and what to do if you don't. Covers: before you start (supported OS, Node version, Claude Code installed and logged in, rough time); install **without npm publishing** (clone, `npm ci`, `npm run build`, `npm link`, or the `npm pack` tarball from the PR's CI artifact; one command per line, Windows variants); a throwaway empty folder only; the test path (start, open the launch link, launch Claude Code, a harmless prompt that asks permission such as "create hello.txt", see it in the inbox, approve, see it continue, deny one, close and reopen the tab and find the session still there, stop it); what Hangar writes and where, how to stop it, and how to uninstall and remove every file; how to report a problem (version, OS, `agent-hangar doctor` once step 10 exists, the log path, and a reminder to check for personal paths first). Optional and separate: the hand-recording capture script, under all five conditions of the row above. It describes only what that step ships, and says so where something doesn't work yet. No secrets or personal details in examples. | 5 |
+| Host-side defence in depth on Windows (security review of the step 3a PR): the host refuses a `.cmd`/`.bat` argv containing cmd metacharacters, even though [10](#10-platform-notes) makes the adapter responsible for this. | 5 |
 | Check Claude's hooks in the interactive TUI, not only `claude -p` (the spike saw only print mode). | 5 |
 | Test the Windows Claude hook encoder (Git Bash single quotes, inferred in 1.5) with real hooks and paths containing spaces (`C:\Program Files\nodejs`), `'`, `$`, `%` and non-ASCII, before dropping the `$`/backtick refusal. Also Windows without Git, the replay boundary (7), Codex `notify`, OpenCode and pi, still open from 1.5. | 5 / 7 |
 | On each upstream `node-pty` release, check whether it ships working Linux prebuilds (installs with no build tools) and a macOS `spawn-helper` with mode 755. When it does, switch back to it: a one-line dependency change behind the host's backend interface (Founder condition, 2026-12-30). Rerun `spike-pty` with the new version to check. | ongoing, from 3 |

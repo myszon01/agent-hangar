@@ -158,7 +158,11 @@ A lockfile doesn't protect `npx` users: npm ignores a dependency's `package-lock
 resolves our dependencies' ranges afresh. The measures are:
 
 - **Exact pins** in `package.json` for the PTY module *and* its one dependency, `node-addon-api` (homebridge asks
-  for `^8.9.0`; we add it as a direct dependency at the exact version so the range resolves to it).
+  for `^8.9.0`; we add it as a direct dependency at the exact version so the range resolves to it). The shrinkwrap
+  already pins it for npm, so the direct pin is redundant there, but it stays (security review of the step 3a
+  PR). yarn and pnpm ignore `npm-shrinkwrap.json`. With npm and yarn's flat installs, a direct `8.9.2` makes the
+  PTY module's `^8.9.0` dedupe to it. It is also the form of the Founder's condition. (pnpm still resolves
+  the range for the PTY module on its own, so pnpm users get the newest 8.x.)
 - **`npm-shrinkwrap.json`** in the published package (npm honours a shrinkwrap under `npx`), with integrity hashes,
   generated in the release job. Decided in step 3, when the dependency lands; this is a Founder-visible release
   change, so it goes in that PR's approval request.

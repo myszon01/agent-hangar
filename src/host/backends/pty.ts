@@ -68,6 +68,33 @@ function loadPty(): PtyModule {
   }
 }
 
+/** The PTY module version whose Windows internals releaseWindowsHandles was checked against. */
+export const PTY_WORKAROUND_VERSION = '0.15.0';
+
+let workaround: boolean | undefined;
+
+/**
+ * Whether the Windows handle workaround applies: only to the exact version it was checked against. Any other
+ * version skips it, loudly, because reaching into changed internals would silently do nothing (or worse).
+ */
+export function windowsWorkaroundApplies(log: (line: string) => void = (line) => process.stderr.write(`${line}\n`)): boolean {
+  if (workaround !== undefined) return workaround;
+  let version: unknown;
+  try {
+    version = (createRequire(import.meta.url)(`${PTY_MODULE}/package.json`) as { version?: unknown }).version;
+  } catch {
+    version = undefined;
+  }
+  workaround = version === PTY_WORKAROUND_VERSION;
+  if (!workaround) {
+    log(
+      `agent-hangar: WARNING: ${PTY_MODULE} is ${String(version)}, not ${PTY_WORKAROUND_VERSION}; the Windows handle cleanup ` +
+        'after a program exits is disabled, and the host may not shut down on its own. Re-check src/host/backends/pty.ts.',
+    );
+  }
+  return workaround;
+}
+
 /** Internals of the Windows terminal used by releaseWindowsHandles (pinned version 0.15.0). */
 interface WindowsPtyInternals {
   _agent?: {
@@ -111,7 +138,7 @@ class PtyBackendProcess implements BackendProcess {
 
   constructor(pty: PtyProcess) {
     this.#pty = pty;
-    if (process.platform === 'win32') {
+    if (process.platform === 'win32' && windowsWorkaroundApplies()) {
       pty.onExit(() => {
         setTimeout(() => releaseWindowsHandles(pty), 1500).unref();
       });

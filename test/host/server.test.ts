@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,7 +10,7 @@ import { HostClient, HostHandshakeError } from '../../src/host/client.ts';
 import { HostServer } from '../../src/host/server.ts';
 import { BackendUnavailableError } from '../../src/host/backend.ts';
 import { hostEndpoint } from '../../src/platform/ipc.ts';
-import { FrameDecoder, encodeFrame, encodeJsonFrame, handshakeProofInput, HOST_FRAME, type OutputChunk } from '../../src/protocol/index.ts';
+import { FrameDecoder, encodeFrame, encodeJsonFrame, handshakeProofInput, HOST_FRAME, HOST_LIMITS, type OutputChunk } from '../../src/protocol/index.ts';
 import { FakeBackend } from './fake-backend.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'ah-host-test-'));
@@ -220,5 +220,164 @@ describe('sessions', () => {
   it('the endpoint is a lock: a second host cannot listen while the first is up', async () => {
     const second = new HostServer({ backend, secret });
     await assert.rejects(second.listen(endpoint));
+  });
+});
+
+describe('limits from the security review of PR #4', () => {
+  it('the socket is owner-only', { skip: process.platform === 'win32' }, () => {
+    assert.equal(statSync(endpoint).mode & 0o777, 0o600);
+  });
+
+  it('a response that cannot be encoded becomes an error response, and the host keeps serving', async () => {
+    const c = await client();
+    // A pid JSON can't encode (a BigInt) makes the spawn response, and then list, fail to encode.
+    const bad = new FakeBackend();
+    const own = new HostServer({ backend: bad, secret });
+    const at = freshEndpoint();
+    await own.listen(at);
+    try {
+      const d = await HostClient.connect(at, secret);
+      clients.push(d);
+      const original = bad.spawn.bind(bad);
+      bad.spawn = (options) => {
+        const proc = original(options);
+        Object.defineProperty(proc, 'pid', { value: 10n });
+        return proc;
+      };
+      await assert.rejects(d.spawn(spawnReq), (e: HostRequestError) => e.code === 'internal');
+      await assert.rejects(d.list(), (e: HostRequestError) => e.code === 'internal');
+    } finally {
+      await own.close();
+    }
+    assert.deepEqual(await c.list(), []);
+  });
+
+  it('a full list fits in a frame: exited sessions are capped, the oldest evicted (a crash loop)', async () => {
+    const c = await client();
+    const ids: string[] = [];
+    for (let i = 0; i < HOST_LIMITS.maxExitedSessions + 20; i++) {
+      const { hostId } = await c.spawn(spawnReq);
+      ids.push(hostId);
+      backend.processes.at(-1)!.exit({ exitCode: 1 });
+    }
+    await tick();
+    const listed = await c.list();
+    assert.equal(listed.length, HOST_LIMITS.maxExitedSessions);
+    assert.deepEqual(listed.map((s) => s.hostId), ids.slice(-HOST_LIMITS.maxExitedSessions), 'the newest are kept');
+    await assert.rejects(c.attach(ids[0]!, 0), (e: HostRequestError) => e.code === 'unknown_session');
+  });
+
+  it('refuses a second attach of the same session on one connection', async () => {
+    const c = await client();
+    const { hostId } = await c.spawn(spawnReq);
+    await c.attach(hostId, 0);
+    await assert.rejects(c.attach(hostId, 0), (e: HostRequestError) => e.code === 'already_attached');
+    await c.detach(hostId);
+    await c.attach(hostId, 0);
+  });
+
+  it('caps connections still in the handshake', async () => {
+    const idle = Array.from({ length: HOST_LIMITS.maxPendingHandshakes }, () => connect(endpoint).on('error', () => {}));
+    await new Promise((r) => setTimeout(r, 100));
+    const started = Date.now();
+    const refused = await new Promise<boolean>((resolve) => {
+      const s = connect(endpoint);
+      s.on('error', () => {});
+      s.on('close', () => resolve(Date.now() - started < 1000));
+    });
+    assert.ok(refused, 'the extra connection is closed at once');
+    for (const s of idle) s.destroy();
+    await new Promise((r) => setTimeout(r, 100));
+    await client(); // and a real client gets in again
+  });
+
+  it('closes a connection with a pre-handshake frame over the small limit', async () => {
+    const closed = await new Promise<boolean>((resolve) => {
+      const s = connect(endpoint);
+      s.on('data', () => s.write(encodeFrame(HOST_FRAME.json, new Uint8Array(HOST_LIMITS.maxHandshakeFrameBytes + 1)).subarray(0, 5)));
+      s.on('close', () => resolve(true));
+      setTimeout(() => resolve(false), 1500);
+    });
+    assert.ok(closed);
+  });
+
+  it('pauses the PTY for a reader that is behind, resumes it once under the low-water mark', async () => {
+    const c = await client();
+    const { hostId } = await c.spawn(spawnReq);
+    const proc = backend.processes[0]!;
+    const raw = await rawHandshake(endpoint, secret);
+    raw.pause(); // stop reading
+    raw.write(encodeJsonFrame({ t: 'req', id: 1, op: 'attach', hostId, fromOffset: 0 }));
+    await tick();
+    const chunk = new Uint8Array(64 * 1024).fill(0x61);
+    for (let i = 0; i < 64 && !proc.paused; i++) {
+      proc.emit(chunk);
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.equal(proc.paused, true, 'paused while the reader is behind');
+    raw.resume();
+    raw.on('data', () => {});
+    for (let i = 0; i < 100 && proc.paused; i++) await tick();
+    assert.equal(proc.paused, false, 'resumed once it caught up');
+    raw.destroy();
+  });
+
+  it('drops a subscriber that stays behind, and resumes the PTY', async () => {
+    const own = new HostServer({ backend, secret, slowSubscriberMs: 300 });
+    const at = freshEndpoint();
+    await own.listen(at);
+    try {
+      const c = await HostClient.connect(at, secret);
+      clients.push(c);
+      const { hostId } = await c.spawn(spawnReq);
+      const proc = backend.processes.at(-1)!;
+      const raw = await rawHandshake(at, secret);
+      raw.pause();
+      raw.write(encodeJsonFrame({ t: 'req', id: 1, op: 'attach', hostId, fromOffset: 0 }));
+      await tick();
+      const chunk = new Uint8Array(64 * 1024).fill(0x63);
+      for (let i = 0; i < 48; i++) proc.emit(chunk); // ~3 MiB: over the high-water mark, under the hard cap
+      assert.equal(proc.paused, true);
+      await new Promise((r) => setTimeout(r, 600));
+      assert.equal(proc.paused, false, 'resumed once the slow subscriber was dropped');
+      // The connection stays open and, once read, says it was dropped.
+      const decoder = new FrameDecoder();
+      const dropped = new Promise<unknown>((resolve) => {
+        raw.on('data', (d: Buffer) => {
+          const r = decoder.push(d);
+          if (!r.ok) return;
+          for (const f of r.frames) {
+            if (f.type !== HOST_FRAME.json) continue;
+            const m = JSON.parse(new TextDecoder().decode(f.payload)) as { t: string };
+            if (m.t === 'dropped') resolve(m);
+          }
+        });
+      });
+      raw.resume();
+      assert.deepEqual(await dropped, { t: 'dropped', hostId, reason: 'slow' });
+      raw.destroy();
+    } finally {
+      await own.close();
+    }
+  });
+
+  it('closes a connection whose unsent output passes the hard cap', async () => {
+    const c = await client();
+    const { hostId } = await c.spawn(spawnReq);
+    const proc = backend.processes[0]!;
+    const raw = await rawHandshake(endpoint, secret);
+    raw.pause();
+    const closed = new Promise<void>((resolve) => raw.once('close', () => resolve()));
+    raw.write(encodeJsonFrame({ t: 'req', id: 1, op: 'attach', hostId, fromOffset: 0 }));
+    await tick();
+    // The fake ignores pause(), like a program writing faster than the PTY can be stopped.
+    const chunk = new Uint8Array(64 * 1024).fill(0x62);
+    for (let i = 0; i < 400; i++) proc.emit(chunk);
+    // Now read: a paused socket wouldn't see the close. What arrives is cut off well before all 25 MiB.
+    let received = 0;
+    raw.on('data', (d: Buffer) => (received += d.length));
+    raw.resume();
+    await closed;
+    assert.ok(received < HOST_LIMITS.maxConnectionBufferBytes + 2 * 1024 * 1024, `${received} bytes arrived`);
   });
 });

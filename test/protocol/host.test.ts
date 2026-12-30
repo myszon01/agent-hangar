@@ -146,11 +146,59 @@ describe('host server messages', () => {
   });
 
   it('validates list and attach results', () => {
-    const info = { hostId: HID, pid: 5, argv: ['a'], cwd: '/x', cols: 80, rows: 24, startedAt: '2026-12-30T00:00:00.000Z', endOffset: 3, running: false, exitCode: 2 };
+    const info = { hostId: HID, pid: 5, cols: 80, rows: 24, startedAt: '2026-12-30T00:00:00.000Z', endOffset: 3, running: false, exitCode: 2 };
     assert.deepEqual(parseSessionInfoList([info]), [info]);
+    // argv and cwd are not part of a session's info (security review of PR #4: a full list must fit a frame).
+    assert.deepEqual(parseSessionInfoList([{ ...info, argv: ['a'], cwd: '/x' }]), [info]);
     assert.equal(parseSessionInfoList([{ ...info, pid: -1 }]), undefined);
     assert.equal(parseSessionInfoList({}), undefined);
     assert.deepEqual(parseAttachResult({ startOffset: 1, endOffset: 4, gap: true }), { startOffset: 1, endOffset: 4, gap: true });
     assert.equal(parseAttachResult({ startOffset: 1 }), undefined);
+  });
+});
+
+describe('limits from the security review of PR #4', () => {
+  const spawn = { t: 'req', id: 1, op: 'spawn', argv: ['/bin/agent'], cwd: '/tmp', env: {}, cols: 80, rows: 24 };
+  const parse = (v: unknown) => parseHostRequest(new TextEncoder().encode(JSON.stringify(v)));
+
+  it('refuses a spawn whose argv, cwd and env together pass maxSpawnBytes', () => {
+    const arg = 'a'.repeat(30 * 1024);
+    assert.equal(parse({ ...spawn, argv: ['/bin/agent', arg, arg, arg] }).ok, true);
+    const r = parse({ ...spawn, argv: ['/bin/agent', arg, arg, arg, arg, arg] });
+    assert.deepEqual(r, { ok: false, reason: 'spawn_too_large' });
+    const env = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`V${i}`, arg]));
+    assert.deepEqual(parse({ ...spawn, env }), { ok: false, reason: 'spawn_too_large' });
+  });
+
+  it('the decoder honours a lowered limit and is linear for a frame sent a byte at a time', () => {
+    const d = new FrameDecoder(HOST_LIMITS.maxHandshakeFrameBytes);
+    assert.deepEqual(d.push(encodeFrame(HOST_FRAME.json, new Uint8Array(HOST_LIMITS.maxHandshakeFrameBytes + 1)).subarray(0, 5)), { ok: false, error: 'too_large' });
+
+    const big = new FrameDecoder();
+    const frame = encodeFrame(HOST_FRAME.output, new Uint8Array(512 * 1024).fill(7));
+    const started = performance.now();
+    let frames = 0;
+    for (let i = 0; i < frame.length; i++) {
+      const r = big.push(frame.subarray(i, i + 1));
+      assert.ok(r.ok);
+      frames += r.frames.length;
+    }
+    assert.equal(frames, 1);
+    assert.equal(big.bufferedBytes, 0);
+    assert.ok(performance.now() - started < 2000, `${performance.now() - started} ms`);
+  });
+
+  it('decodes frames split across and packed into chunks', () => {
+    const a = encodeFrame(HOST_FRAME.json, new TextEncoder().encode('{"a":1}'));
+    const b = encodeFrame(HOST_FRAME.json, new TextEncoder().encode('{"b":22}'));
+    const all = new Uint8Array([...a, ...b]);
+    for (let cut = 1; cut < all.length; cut++) {
+      const d = new FrameDecoder();
+      const r1 = d.push(all.subarray(0, cut));
+      const r2 = d.push(all.subarray(cut));
+      assert.ok(r1.ok && r2.ok);
+      const got = [...r1.frames, ...r2.frames].map((f) => new TextDecoder().decode(f.payload));
+      assert.deepEqual(got, ['{"a":1}', '{"b":22}']);
+    }
   });
 });

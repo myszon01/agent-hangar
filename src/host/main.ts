@@ -22,6 +22,9 @@ export async function runHost(paths: HangarPaths, io: HostCommandIo): Promise<nu
     io.log('agent-hangar: a session host is already running for this state directory');
     return 1;
   }
+  // Last resort: the sessions are the point of the host, so a bug in one request must not take them all down.
+  process.on('uncaughtException', (error) => log(`uncaught exception (host kept running): ${error.stack ?? error.message}`));
+  process.on('unhandledRejection', (reason) => log(`unhandled rejection (host kept running): ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}`));
   const secret = loadOrCreateHostSecret(paths);
   const server = new HostServer({ backend: ptyBackend, secret, log });
   await server.listen(endpoint);
