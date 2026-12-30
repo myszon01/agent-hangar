@@ -1,0 +1,208 @@
+/**
+ * Client for host protocol v1 (docs/architecture.md, section 5.1). The coordinator uses it to talk to the
+ * session host; tests use it to drive a real host. It verifies the host's proof, so a process squatting on the
+ * endpoint without the secret can't impersonate the host.
+ */
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { connect, type Socket } from 'node:net';
+import {
+  FrameDecoder,
+  HOST_FRAME,
+  HOST_LIMITS,
+  HOST_PROTOCOL,
+  decodeHostOutputFrame,
+  encodeJsonFrame,
+  handshakeProofInput,
+  parseAttachResult,
+  parseChallenge,
+  parseHostServerMessage,
+  parseSessionInfoList,
+  parseWelcome,
+  type AttachResult,
+  type HostErrorCode,
+  type HostRequest,
+  type HostSessionInfo,
+  type OutputChunk,
+  type SpawnRequest,
+} from '../protocol/index.ts';
+
+export class HostRequestError extends Error {
+  override name = 'HostRequestError';
+  readonly code: HostErrorCode;
+  constructor(code: HostErrorCode, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export class HostHandshakeError extends Error {
+  override name = 'HostHandshakeError';
+}
+
+export interface HostClientEvents {
+  data: [OutputChunk];
+  exit: [{ hostId: string; exitCode: number; signal?: number }];
+  dropped: [{ hostId: string }];
+  close: [];
+}
+
+const hmac = (secret: Buffer, input: string) => createHmac('sha256', secret).update(input).digest();
+
+export class HostClient extends EventEmitter<HostClientEvents> {
+  readonly hostInstanceId: string;
+  readonly #socket: Socket;
+  readonly #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  #nextId = 1;
+
+  private constructor(socket: Socket, hostInstanceId: string) {
+    super();
+    this.#socket = socket;
+    this.hostInstanceId = hostInstanceId;
+  }
+
+  /** Connects and runs the handshake. Rejects if the host doesn't prove it holds the secret within 2 s. */
+  static connect(endpoint: string, secret: Buffer): Promise<HostClient> {
+    return new Promise((resolve, reject) => {
+      const socket = connect(endpoint);
+      const decoder = new FrameDecoder();
+      const clientNonce = randomBytes(HOST_LIMITS.nonceBytes).toString('hex');
+      let hostNonce: string | undefined;
+      let client: HostClient | undefined;
+      const fail = (error: Error) => {
+        clearTimeout(timer);
+        socket.destroy();
+        reject(error);
+      };
+      const timer = setTimeout(() => fail(new HostHandshakeError('the host did not complete the handshake in time')), HOST_LIMITS.handshakeTimeoutMs);
+      socket.once('error', (error) => {
+        if (client === undefined) fail(error);
+      });
+      socket.on('data', (chunk: Buffer) => {
+        const decoded = decoder.push(chunk);
+        if (!decoded.ok) {
+          if (client === undefined) fail(new HostHandshakeError(`bad frame from host (${decoded.error})`));
+          else client.#protocolError();
+          return;
+        }
+        for (const frame of decoded.frames) {
+          if (client !== undefined) {
+            client.#onFrame(frame.type, frame.payload);
+            continue;
+          }
+          if (frame.type !== HOST_FRAME.json) return fail(new HostHandshakeError('unexpected output before the handshake'));
+          if (hostNonce === undefined) {
+            const challenge = parseChallenge(frame.payload);
+            if (!challenge.ok) return fail(new HostHandshakeError(`bad challenge (${challenge.reason})`));
+            if (challenge.value.protocol !== HOST_PROTOCOL) return fail(new HostHandshakeError(`host speaks ${challenge.value.protocol}, not ${HOST_PROTOCOL}`));
+            hostNonce = challenge.value.hostNonce;
+            const proof = hmac(secret, handshakeProofInput('coordinator', hostNonce, clientNonce)).toString('hex');
+            socket.write(encodeJsonFrame({ t: 'hello', role: 'coordinator', clientNonce, proof }));
+            continue;
+          }
+          const welcome = parseWelcome(frame.payload);
+          if (!welcome.ok) return fail(new HostHandshakeError(`bad welcome (${welcome.reason})`));
+          const expected = hmac(secret, handshakeProofInput('host', hostNonce, clientNonce));
+          const given = Buffer.from(welcome.value.proof, 'hex');
+          if (given.length !== expected.length || !timingSafeEqual(given, expected)) return fail(new HostHandshakeError('the host failed to prove it holds the secret'));
+          clearTimeout(timer);
+          client = new HostClient(socket, welcome.value.hostInstanceId);
+          socket.on('close', () => client!.#closed());
+          socket.on('error', () => socket.destroy());
+          resolve(client);
+        }
+      });
+      socket.once('close', () => {
+        if (client === undefined) fail(new HostHandshakeError('the host closed the connection during the handshake'));
+      });
+    });
+  }
+
+  #onFrame(type: number, payload: Uint8Array): void {
+    if (type === HOST_FRAME.output) {
+      const chunk = decodeHostOutputFrame(payload);
+      if (chunk === undefined) return this.#protocolError();
+      this.emit('data', chunk);
+      return;
+    }
+    const parsed = parseHostServerMessage(payload);
+    if (!parsed.ok) return this.#protocolError();
+    const message = parsed.value;
+    if (message.t === 'res') {
+      const pending = this.#pending.get(message.id);
+      if (pending === undefined) return;
+      this.#pending.delete(message.id);
+      if (message.ok) pending.resolve(message.result);
+      else pending.reject(new HostRequestError(message.error.code, message.error.message));
+    } else if (message.t === 'exit') {
+      this.emit('exit', { hostId: message.hostId, exitCode: message.exitCode, ...(message.signal !== undefined && { signal: message.signal }) });
+    } else {
+      this.emit('dropped', { hostId: message.hostId });
+    }
+  }
+
+  #protocolError(): void {
+    this.#socket.destroy();
+  }
+
+  #closed(): void {
+    for (const pending of this.#pending.values()) pending.reject(new Error('connection to the session host closed'));
+    this.#pending.clear();
+    this.emit('close');
+  }
+
+  #request(request: HostRequest): Promise<unknown> {
+    if (this.#socket.destroyed) return Promise.reject(new Error('connection to the session host closed'));
+    const id = this.#nextId++;
+    return new Promise((resolve, reject) => {
+      this.#pending.set(id, { resolve, reject });
+      this.#socket.write(encodeJsonFrame({ t: 'req', id, ...request }));
+    });
+  }
+
+  async spawn(request: SpawnRequest): Promise<HostSessionInfo> {
+    const result = parseSessionInfoList([await this.#request({ op: 'spawn', ...request })]);
+    if (result === undefined) throw new Error('bad spawn result from the session host');
+    return result[0]!;
+  }
+
+  async list(): Promise<HostSessionInfo[]> {
+    const result = parseSessionInfoList(await this.#request({ op: 'list' }));
+    if (result === undefined) throw new Error('bad list result from the session host');
+    return result;
+  }
+
+  async write(hostId: string, data: string): Promise<void> {
+    await this.#request({ op: 'write', hostId, data });
+  }
+
+  async resize(hostId: string, cols: number, rows: number): Promise<void> {
+    await this.#request({ op: 'resize', hostId, cols, rows });
+  }
+
+  /** Starts termination; the `exit` event reports the outcome. */
+  async kill(hostId: string): Promise<void> {
+    await this.#request({ op: 'kill', hostId });
+  }
+
+  /** Subscribes to output from `fromOffset`; replayed chunks follow as `data` events, then live output. */
+  async attach(hostId: string, fromOffset: number): Promise<AttachResult> {
+    const result = parseAttachResult(await this.#request({ op: 'attach', hostId, fromOffset }));
+    if (result === undefined) throw new Error('bad attach result from the session host');
+    return result;
+  }
+
+  async detach(hostId: string): Promise<void> {
+    await this.#request({ op: 'detach', hostId });
+  }
+
+  /** Drops an exited session's record and buffer from the host. */
+  async forget(hostId: string): Promise<void> {
+    await this.#request({ op: 'forget', hostId });
+  }
+
+  close(): void {
+    this.#socket.end();
+    this.#socket.destroy();
+  }
+}
