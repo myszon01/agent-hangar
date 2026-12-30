@@ -11,7 +11,7 @@ const isWindows = process.platform === 'win32';
 // npm and npx are .cmd files on Windows, which Node only runs through a shell. Arguments here are fixed
 // strings and a path we created, never user input.
 const run = (cmd, args, cwd) =>
-  execFileSync(cmd, args, { cwd, encoding: 'utf8', shell: isWindows, stdio: ['ignore', 'pipe', 'inherit'] });
+  execFileSync(cmd, args, { cwd, encoding: 'utf8', shell: isWindows, stdio: ['ignore', 'pipe', 'inherit'], timeout: 300_000 });
 const quote = (p) => (isWindows ? `"${p}"` : p);
 
 const root = new URL('..', import.meta.url);
@@ -44,9 +44,10 @@ try {
     "const { createRequire } = require('node:module');",
     "const pty = createRequire(require('node:path').join(process.cwd(), 'node_modules', 'agent-hangar', 'package.json'))('@homebridge/node-pty-prebuilt-multiarch');",
     "const p = pty.spawn(process.execPath, ['-e', 'process.stdout.write(\"pty-ok\")'], { cols: 80, rows: 24, encoding: null });",
-    "let out = ''; p.onData((d) => (out += d)); p.onExit((e) => { console.log(out.includes('pty-ok') && e.exitCode === 0 ? 'pty-ok' : 'pty-bad ' + JSON.stringify(out)); });",
+    "let out = ''; p.onData((d) => (out += d)); p.onExit((e) => { console.log(out.includes('pty-ok') && e.exitCode === 0 ? 'pty-ok' : 'pty-bad ' + JSON.stringify(out)); process.exit(0); });",
+    // On Windows the raw module keeps ConPTY handles open after an exit (the host releases them; see pty.ts).
   ].join(' ');
-  const ptyOut = execFileSync(process.execPath, ['-e', probe], { cwd: app, encoding: 'utf8' }).trim();
+  const ptyOut = execFileSync(process.execPath, ['-e', probe], { cwd: app, encoding: 'utf8', timeout: 60_000 }).trim();
   if (!ptyOut.endsWith('pty-ok')) throw new Error(`PTY module check failed: ${ptyOut}`);
 
   const out = run('npx', ['--no-install', 'agent-hangar', '--version'], app).trim();
