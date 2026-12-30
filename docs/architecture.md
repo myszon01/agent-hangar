@@ -935,9 +935,10 @@ session depends on is therefore copied out of it on start:
   (node-pty's prebuilt binary for this platform included), written once per version, read-only afterwards,
   verified by a content hash recorded next to it. `<id>` is `<package version>-<16 hex of the hash>`, so two
   builds of one version (a development checkout) never share a directory. The hash is SHA-256 over every file's
-  path, size and bytes; `<id>.json` next to the directory records it. A copy is written to a temporary directory,
-  checked against its source, made read-only and renamed into place, so nobody sees a half-written copy; one that
-  no longer verifies is replaced, never used (`src/platform/versions.ts`).
+  path, size, executable bit and bytes (a spawn-helper that lost `+x` doesn't verify); `<id>.json` next to the
+  directory records it. A copy is written to a temporary directory, checked against its source, renamed into
+  place and made read-only, directories included (0555), so nobody sees a half-written copy; one that no longer
+  verifies is replaced, never used (`src/platform/versions.ts`).
 - A copy holds `host/`, `platform/` and `protocol/` from `dist` and the PTY module (its `lib/` and the binary
   for this platform and architecture only), never the CLI or the coordinator.
 - Hook config files and the host are started from that copy. The Node binary path is recorded too; if it
@@ -945,10 +946,20 @@ session depends on is therefore copied out of it on start:
 - The host is started as `node <copy>/host/entry.js --state … --runtime … --config … --version-id <id>`, with
   the coordinator's resolved directories (never re-derived in the detached process), a minimal environment
   (`PATH`, home, temp and locale; no tokens), no stdin, and its output appended to `<state>/logs/host-v1.log`
-  (`src/host/launch.ts`). It is ready when a handshake with the host secret succeeds; an early exit or a timeout
-  is an error naming the log. An endpoint already served by a host that proves the secret is used as is.
-- A version directory is deleted only when no session, host or hook config refers to it (reference list in
-  `<state>/versions/refs.json`), so an upgrade never pulls code out from under a live session.
+  (`src/host/launch.ts`; the log is 0600 and rotates to `.1` past 10 MiB). It is ready when a handshake with the
+  host secret succeeds; an early exit or a timeout is an error naming the log, unless another host won the race
+  for the endpoint, which is then used. An endpoint already served by a host that proves the secret is used,
+  unless it is draining (it takes no new sessions, so the start is refused until it exits); its `info.versionId`
+  tells the caller which copy it runs.
+- A version directory is deleted only when all of these hold, so an upgrade never pulls code out from under a
+  live session: no session, host or hook config refers to it in `<state>/versions/refs.json`; no live host
+  reports it in `info` (`collectUnusedCopies`); and it was neither installed nor last referenced in the past
+  24 h. Any doubt deletes nothing: a refs.json entry that doesn't validate, or a missing refs.json while copies
+  exist, is damage. Every deletion is logged. Writes to refs.json, installs and collection run under
+  `refs.lock` (created exclusively, holding the PID; a lock whose process is gone, or older than 5 minutes, is
+  taken over), so concurrent coordinators don't lose references. Removal never follows a symlink.
+- On Windows, the host is a process of the user's logon session: logging off ends it and its sessions. (Sleep
+  and locking the screen don't.)
 - The coordinator itself may run from the npx cache: restarting it is safe ([7](#7-reconnect-and-resync)).
 
 ## 9. Packs (Hangar Crew)

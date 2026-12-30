@@ -8,7 +8,9 @@
  * - A copy is written to a temporary directory, verified against the hash of its source, made read-only and
  *   renamed into place: a reader never sees a half-written copy. `<id>.json` next to it records the hash.
  * - `refs.json` lists who uses each copy (a host, a session's hook config). `collectVersions` deletes only copies
- *   nobody refers to, so an upgrade never pulls code out from under a live session.
+ *   nobody refers to, that no live host reports running, and that weren't installed or used in the last 24 h, so an
+ *   upgrade never pulls code out from under a live session. Any doubt (a damaged or missing refs.json) deletes
+ *   nothing. Every change to refs.json, and collection, runs under `refs.lock`.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import {
@@ -19,8 +21,9 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
-  rmSync,
+  rmdirSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -38,6 +41,11 @@ export const VERSIONS_LIMITS = {
   maxFiles: 2000,
   maxRefsPerVersion: 1000,
   maxRefLength: 200,
+  /** A copy installed or last used more recently than this is never collected. */
+  minAgeMs: 24 * 60 * 60 * 1000,
+  /** How long to wait for refs.lock, and the age after which a lock is taken to be left by a crash. */
+  lockWaitMs: 10_000,
+  staleLockMs: 5 * 60 * 1000,
 } as const;
 
 export class VersionInstallError extends Error {
@@ -118,36 +126,53 @@ export function packageCopyFiles(options: { distRoot?: string; platform?: NodeJS
   return files;
 }
 
+/** One file as hashed: the executable bit is part of the content (a spawn-helper that lost +x must not verify). */
+export interface HashedFile {
+  relative: string;
+  bytes: Uint8Array;
+  executable?: boolean;
+}
+
 /**
- * The content hash of a copy: SHA-256 over every file's relative path, size and bytes, in path order. The marker
- * `package.json` the copy gets is part of the list like any other file.
+ * The content hash of a copy: SHA-256 over every file's relative path, size, executable bit and bytes, in path
+ * order. The marker `package.json` the copy gets is part of the list like any other file.
  */
-export function hashCopy(files: readonly { relative: string; bytes: Uint8Array }[]): string {
+export function hashCopy(files: readonly HashedFile[]): string {
   const hash = createHash('sha256');
-  hash.update('agent-hangar.copy.v1\0');
+  hash.update('agent-hangar.copy.v2\0');
   for (const file of [...files].sort((a, b) => (a.relative < b.relative ? -1 : a.relative > b.relative ? 1 : 0))) {
-    hash.update(`${file.relative}\0${file.bytes.byteLength}\0`);
+    hash.update(`${file.relative}\0${file.bytes.byteLength}\0${file.executable === true ? 'x' : '-'}\0`);
     hash.update(file.bytes);
   }
   return hash.digest('hex');
 }
 
-/** Makes the copy's `.js` files load as ES modules without the package's own package.json. */
-const MARKER = { relative: 'package.json', bytes: new TextEncoder().encode('{"type":"module","private":true}\n') };
+/** Windows has no executable bit; elsewhere any x bit counts. */
+const isExecutable = (mode: number) => process.platform !== 'win32' && (mode & 0o111) !== 0;
 
-function readCopy(dir: string): { relative: string; bytes: Uint8Array }[] {
+/** Makes the copy's `.js` files load as ES modules without the package's own package.json. */
+const MARKER: HashedFile = { relative: 'package.json', bytes: new TextEncoder().encode('{"type":"module","private":true}\n') };
+
+function readCopy(dir: string): HashedFile[] {
   const files: CopyFile[] = [];
   walk(dir, '', () => true, files);
   if (files.length > VERSIONS_LIMITS.maxFiles) throw new VersionInstallError(`${dir} has too many files`);
-  return files.map((f) => ({ relative: f.relative, bytes: readFileSync(f.source) }));
+  return files.map((f) => ({ relative: f.relative, bytes: readFileSync(f.source), executable: isExecutable(lstatSync(f.source).mode) }));
 }
 
-function setReadOnly(dir: string, readOnly: boolean): void {
-  for (const name of readdirSync(dir)) {
-    const target = path.join(dir, name);
-    const stat = lstatSync(target);
-    if (stat.isDirectory()) setReadOnly(target, readOnly);
-    else if (stat.isFile()) chmodSync(target, readOnly ? stat.mode & 0o555 : (stat.mode | 0o200) & 0o777);
+/**
+ * Read-only (files 0444 or 0555, directories 0555) or writable again (for removal). Never follows a symlink:
+ * every entry is lstat'ed, and only real files and directories are touched.
+ */
+function setReadOnly(target: string, readOnly: boolean): void {
+  const stat = lstatSync(target);
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    if (!readOnly) chmodSync(target, 0o700);
+    for (const name of readdirSync(target)) setReadOnly(path.join(target, name), readOnly);
+    if (readOnly) chmodSync(target, 0o555);
+  } else if (stat.isFile()) {
+    chmodSync(target, readOnly ? stat.mode & 0o555 : (stat.mode | 0o200) & 0o777);
   }
 }
 
@@ -161,7 +186,7 @@ function readManifest(paths: HangarPaths, id: string): VersionManifest | undefin
     if (!parsed.ok || !isRecord(parsed.value)) return undefined;
     const m = parsed.value;
     if (m['id'] !== id || typeof m['version'] !== 'string' || typeof m['hash'] !== 'string' || !/^[0-9a-f]{64}$/.test(m['hash'])) return undefined;
-    if (typeof m['files'] !== 'number' || typeof m['installedAt'] !== 'string') return undefined;
+    if (typeof m['files'] !== 'number' || typeof m['installedAt'] !== 'string' || Number.isNaN(Date.parse(m['installedAt']))) return undefined;
     return { id, version: m['version'], hash: m['hash'], files: m['files'], installedAt: m['installedAt'] };
   } catch {
     return undefined;
@@ -182,8 +207,9 @@ export function verifyVersion(paths: HangarPaths, id: string): InstalledVersion 
   if (!isId(id)) return undefined;
   const manifest = readManifest(paths, id);
   const dir = path.join(versionsDirectory(paths), id);
-  if (manifest === undefined || !existsSync(dir)) return undefined;
+  if (manifest === undefined) return undefined;
   try {
+    if (!lstatSync(dir).isDirectory()) return undefined;
     return hashCopy(readCopy(dir)) === manifest.hash ? installed(paths, id, manifest.hash) : undefined;
   } catch {
     return undefined;
@@ -192,64 +218,90 @@ export function verifyVersion(paths: HangarPaths, id: string): InstalledVersion 
 
 /**
  * Installs (or finds) the copy of these files for `version`. Idempotent: an existing copy with the same id that
- * verifies is used as is; one that doesn't verify is moved aside and replaced.
+ * verifies is used as is; one that doesn't verify is moved aside and replaced. Runs under refs.lock, so a
+ * concurrent collection can't remove the copy while it is being installed.
  */
 export function installVersion(paths: HangarPaths, version: string, files: readonly CopyFile[], now: () => Date = () => new Date()): InstalledVersion {
   if (!/^[0-9A-Za-z.+_-]{1,64}$/.test(version)) throw new VersionInstallError(`unusable version "${version}"`);
   if (files.length + 1 > VERSIONS_LIMITS.maxFiles) throw new VersionInstallError('too many files to copy');
-  const sources = files.map((f) => ({ relative: f.relative, bytes: readFileSync(f.source) }));
+  const sources: HashedFile[] = files.map((f) => ({ relative: f.relative, bytes: readFileSync(f.source), executable: isExecutable(statSync(f.source).mode) }));
   const hash = hashCopy([...sources, MARKER]);
   const id = `${version}-${hash.slice(0, 16)}`;
   const root = versionsDirectory(paths);
   ensurePrivateDir(paths.state);
   ensurePrivateDir(root);
 
-  const existing = verifyVersion(paths, id);
-  if (existing !== undefined) return existing;
+  return withVersionsLock(paths, () => {
+    const existing = verifyVersion(paths, id);
+    if (existing !== undefined) return existing;
 
-  const temp = path.join(root, `.tmp-${randomBytes(6).toString('hex')}`);
-  try {
-    for (const file of [...sources, MARKER]) {
-      if (file.relative.split('/').some((part) => part === '' || part === '.' || part === '..')) {
-        throw new VersionInstallError(`bad path in copy: ${file.relative}`);
+    const temp = path.join(root, `.tmp-${randomBytes(6).toString('hex')}`);
+    try {
+      for (const file of [...sources, MARKER]) {
+        if (file.relative.split('/').some((part) => part === '' || part === '.' || part === '..')) {
+          throw new VersionInstallError(`bad path in copy: ${file.relative}`);
+        }
+        const target = path.join(temp, ...file.relative.split('/'));
+        mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+        writeFileSync(target, file.bytes, { flag: 'wx', mode: file.executable === true ? 0o755 : 0o644 });
       }
-      const target = path.join(temp, ...file.relative.split('/'));
-      mkdirSync(path.dirname(target), { recursive: true });
-      writeFileSync(target, file.bytes, { flag: 'wx' });
-    }
-    // Executables keep their mode (the PTY module's spawn-helper on macOS).
-    for (const file of files) {
-      const mode = statSync(file.source).mode;
-      if ((mode & 0o111) !== 0) chmodSync(path.join(temp, ...file.relative.split('/')), mode & 0o777);
-    }
-    if (hashCopy(readCopy(temp)) !== hash) throw new VersionInstallError('the copy does not match its source (it changed while copying?)');
-    setReadOnly(temp, true);
+      if (hashCopy(readCopy(temp)) !== hash) throw new VersionInstallError('the copy does not match its source (it changed while copying?)');
 
-    const dir = path.join(root, id);
-    if (existsSync(dir)) {
-      // A copy with this id that doesn't verify (damaged, or a crash between rename and manifest): set it aside.
-      const aside = path.join(root, `.broken-${id}-${randomBytes(4).toString('hex')}`);
-      renameSync(dir, aside);
-      removeTree(aside);
+      const dir = path.join(root, id);
+      if (existsSync(dir) || isSymlink(dir)) {
+        // A copy with this id that doesn't verify (damaged, or a crash between rename and manifest): set it aside.
+        const aside = path.join(root, `.broken-${id}-${randomBytes(4).toString('hex')}`);
+        renameSync(dir, aside);
+        removeTree(aside);
+      }
+      renameSync(temp, dir);
+      // Read-only after the rename (renaming a read-only directory needs write permission on it on some systems).
+      setReadOnly(dir, true);
+      const manifest: VersionManifest = { id, version, hash, files: sources.length + 1, installedAt: now().toISOString() };
+      writeAtomic(manifestPath(paths, id), `${JSON.stringify(manifest, null, 2)}\n`);
+      return installed(paths, id, hash);
+    } catch (error) {
+      removeTree(temp);
+      throw error;
     }
-    renameSync(temp, dir);
-    const manifest: VersionManifest = { id, version, hash, files: sources.length + 1, installedAt: now().toISOString() };
-    writeAtomic(manifestPath(paths, id), `${JSON.stringify(manifest, null, 2)}\n`);
-    return installed(paths, id, hash);
-  } catch (error) {
-    removeTree(temp);
-    throw error;
+  });
+}
+
+function isSymlink(target: string): boolean {
+  try {
+    return lstatSync(target).isSymbolicLink();
+  } catch {
+    return false;
   }
 }
 
-function removeTree(dir: string): void {
-  if (!existsSync(dir)) return;
+/**
+ * Removes a file or directory tree without ever following a symlink: a symlink (to a file or a directory) is
+ * unlinked itself, only real directories are entered, and a mode is changed only after lstat says what it is.
+ */
+function removeTree(target: string): void {
+  let stat;
   try {
-    setReadOnly(dir, false);
+    stat = lstatSync(target);
   } catch {
-    // Best effort; rmSync reports what it can't remove.
+    return;
   }
-  rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  if (stat.isSymbolicLink()) {
+    try {
+      unlinkSync(target);
+    } catch {
+      rmdirSync(target); // a Windows directory symlink or junction
+    }
+    return;
+  }
+  if (!stat.isDirectory()) {
+    if (process.platform === 'win32') chmodSync(target, 0o666); // Windows can't delete a read-only file
+    unlinkSync(target);
+    return;
+  }
+  chmodSync(target, 0o700);
+  for (const name of readdirSync(target)) removeTree(path.join(target, name));
+  rmdirSync(target);
 }
 
 function writeAtomic(file: string, text: string): void {
@@ -258,40 +310,134 @@ function writeAtomic(file: string, text: string): void {
   renameSync(temp, file);
 }
 
+// --- The lock -------------------------------------------------------------------------------------------------
+
+const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Runs `fn` holding `<versions>/refs.lock`, created with O_EXCL and holding this process's PID and start time.
+ * A lock is taken to be left by a crash when its process is gone, or it is older than staleLockMs (a reused PID;
+ * the work done under the lock takes milliseconds). Waits up to lockWaitMs, then throws.
+ */
+export function withVersionsLock<T>(paths: HangarPaths, fn: () => T, waitMs: number = VERSIONS_LIMITS.lockWaitMs): T {
+  const root = versionsDirectory(paths);
+  ensurePrivateDir(paths.state);
+  ensurePrivateDir(root);
+  const lock = path.join(root, 'refs.lock');
+  const token = JSON.stringify({ pid: process.pid, startedAt: Math.round(Date.now() - process.uptime() * 1000), nonce: randomBytes(8).toString('hex') });
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      writeFileSync(lock, token, { flag: 'wx', mode: 0o600 });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    if (lockIsStale(lock)) {
+      try {
+        unlinkSync(lock);
+      } catch {
+        // Someone else cleared it first.
+      }
+      continue;
+    }
+    if (Date.now() > deadline) throw new VersionInstallError(`timed out waiting for ${lock}`);
+    sleepSync(5 + Math.floor(Math.random() * 20));
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (readFileSync(lock, 'utf8') === token) unlinkSync(lock);
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
+function lockIsStale(lock: string): boolean {
+  let text: string;
+  let age: number;
+  try {
+    text = readFileSync(lock, 'utf8');
+    age = Date.now() - lstatSync(lock).mtimeMs;
+  } catch {
+    return false; // gone already: the next attempt creates it
+  }
+  if (age > VERSIONS_LIMITS.staleLockMs) return true;
+  const parsed = parseJsonStrict(text);
+  if (!parsed.ok || !isRecord(parsed.value) || typeof parsed.value['pid'] !== 'number') return age > 2000; // half-written, or garbage
+  return !processAlive(parsed.value['pid']);
+}
+
 // --- References -------------------------------------------------------------------------------------------------
 
 export type VersionRefs = Record<string, string[]>;
+
+interface RefsFile {
+  refs: VersionRefs;
+  /** When each copy was last referenced or released (ISO), for the minimum age before collection. */
+  used: Record<string, string>;
+}
 
 function refsPath(paths: HangarPaths): string {
   return path.join(versionsDirectory(paths), 'refs.json');
 }
 
-/** Reads refs.json. A missing file is empty; a damaged one is an error, so nothing gets collected by mistake. */
-export function readRefs(paths: HangarPaths): VersionRefs {
+const damaged = (paths: HangarPaths, why: string) => new VersionInstallError(`${refsPath(paths)} is damaged (${why}); not collecting any version`);
+
+/**
+ * Reads refs.json strictly: anything that doesn't validate is damage, and an error, so nothing gets collected on
+ * a guess. A missing file is `undefined`.
+ */
+function readRefsFile(paths: HangarPaths): RefsFile | undefined {
   let text: string;
   try {
     text = readFileSync(refsPath(paths), 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
   const parsed = parseJsonStrict(text);
-  if (!parsed.ok || !isRecord(parsed.value) || parsed.value['schema'] !== 1 || !isRecord(parsed.value['refs'])) {
-    throw new VersionInstallError(`${refsPath(paths)} is damaged; not collecting any version`);
+  if (!parsed.ok || !isRecord(parsed.value)) throw damaged(paths, 'not a JSON object');
+  const { schema, refs, used } = parsed.value;
+  if (schema !== 1 || !isRecord(refs) || (used !== undefined && !isRecord(used))) throw damaged(paths, 'bad shape');
+  const out: RefsFile = { refs: {}, used: {} };
+  for (const [id, list] of Object.entries(refs)) {
+    if (!isId(id) || !Array.isArray(list) || list.length > VERSIONS_LIMITS.maxRefsPerVersion) throw damaged(paths, `bad entry ${JSON.stringify(id).slice(0, 80)}`);
+    for (const ref of list) {
+      if (typeof ref !== 'string' || ref.length === 0 || ref.length > VERSIONS_LIMITS.maxRefLength) throw damaged(paths, `bad reference in ${id}`);
+    }
+    out.refs[id] = [...(list as string[])];
   }
-  const refs: VersionRefs = {};
-  for (const [id, list] of Object.entries(parsed.value['refs'])) {
-    if (!isId(id) || !Array.isArray(list)) throw new VersionInstallError(`${refsPath(paths)} is damaged; not collecting any version`);
-    refs[id] = list.filter((r): r is string => typeof r === 'string' && r.length > 0 && r.length <= VERSIONS_LIMITS.maxRefLength);
+  for (const [id, when] of Object.entries(used ?? {})) {
+    if (!isId(id) || typeof when !== 'string' || Number.isNaN(Date.parse(when))) throw damaged(paths, `bad use time for ${JSON.stringify(id).slice(0, 80)}`);
+    out.used[id] = when;
   }
-  return refs;
+  return out;
 }
 
-function writeRefs(paths: HangarPaths, refs: VersionRefs): void {
+/** The references in refs.json (empty when there is none). Throws when it is damaged. */
+export function readRefs(paths: HangarPaths): VersionRefs {
+  return readRefsFile(paths)?.refs ?? {};
+}
+
+function writeRefs(paths: HangarPaths, file: RefsFile): void {
   ensurePrivateDir(versionsDirectory(paths));
-  const clean: VersionRefs = {};
-  for (const id of Object.keys(refs).sort()) if (refs[id]!.length > 0) clean[id] = [...new Set(refs[id])].sort();
-  writeAtomic(refsPath(paths), `${JSON.stringify({ schema: 1, refs: clean }, null, 2)}\n`);
+  const refs: VersionRefs = {};
+  for (const id of Object.keys(file.refs).sort()) if (file.refs[id]!.length > 0) refs[id] = [...new Set(file.refs[id])].sort();
+  const used: Record<string, string> = {};
+  for (const id of Object.keys(file.used).sort()) used[id] = file.used[id]!;
+  writeAtomic(refsPath(paths), `${JSON.stringify({ schema: 1, refs, used }, null, 2)}\n`);
 }
 
 const checkRef = (ref: string) => {
@@ -299,54 +445,94 @@ const checkRef = (ref: string) => {
 };
 
 /** Records that `ref` (e.g. `host:v1`, `session:<id>`) uses copy `id`. */
-export function addVersionRef(paths: HangarPaths, id: string, ref: string): void {
+export function addVersionRef(paths: HangarPaths, id: string, ref: string, now: () => Date = () => new Date()): void {
   checkRef(ref);
   if (!isId(id)) throw new VersionInstallError(`bad version id "${id}"`);
-  const refs = readRefs(paths);
-  const list = refs[id] ?? [];
-  if (!list.includes(ref)) {
-    if (list.length >= VERSIONS_LIMITS.maxRefsPerVersion) throw new VersionInstallError(`too many references to ${id}`);
-    refs[id] = [...list, ref];
-    writeRefs(paths, refs);
-  }
+  withVersionsLock(paths, () => {
+    const file = readRefsFile(paths) ?? { refs: {}, used: {} };
+    const list = file.refs[id] ?? [];
+    if (!list.includes(ref) && list.length >= VERSIONS_LIMITS.maxRefsPerVersion) throw new VersionInstallError(`too many references to ${id}`);
+    file.refs[id] = list.includes(ref) ? list : [...list, ref];
+    file.used[id] = now().toISOString();
+    writeRefs(paths, file);
+  });
 }
 
 /** Drops `ref` from every copy (a ref names one user, which uses one copy at a time). */
-export function removeVersionRef(paths: HangarPaths, ref: string): void {
+export function removeVersionRef(paths: HangarPaths, ref: string, now: () => Date = () => new Date()): void {
   checkRef(ref);
-  const refs = readRefs(paths);
-  let changed = false;
-  for (const id of Object.keys(refs)) {
-    const kept = refs[id]!.filter((r) => r !== ref);
-    if (kept.length !== refs[id]!.length) {
-      refs[id] = kept;
-      changed = true;
+  withVersionsLock(paths, () => {
+    const file = readRefsFile(paths);
+    if (file === undefined) return;
+    let changed = false;
+    for (const id of Object.keys(file.refs)) {
+      const kept = file.refs[id]!.filter((r) => r !== ref);
+      if (kept.length !== file.refs[id]!.length) {
+        file.refs[id] = kept;
+        file.used[id] = now().toISOString();
+        changed = true;
+      }
     }
-  }
-  if (changed) writeRefs(paths, refs);
+    if (changed) writeRefs(paths, file);
+  });
+}
+
+export interface CollectOptions {
+  /** Copies never to delete: the one about to be used, and every copy a live host reports in `info`. */
+  keep?: readonly string[];
+  minAgeMs?: number;
+  now?: () => number;
+  log?: (line: string) => void;
 }
 
 /**
- * Deletes copies that nothing refers to, except `keep` (the copy this coordinator is about to use), and leftover
- * temporary directories. Returns the ids it deleted. A damaged refs.json deletes nothing.
+ * Deletes copies that nothing refers to, that aren't in `keep`, and that were neither installed nor used within
+ * minAgeMs, plus leftover temporary directories older than an hour. Returns the ids it deleted.
+ *
+ * Deletes nothing when in doubt: refs.json damaged (throws), or missing while copies exist (a lost file, not an
+ * empty list). A copy whose manifest can't be read is left alone (its age is unknown). Use `collectUnusedCopies`
+ * in src/host/launch.ts, which adds the live hosts' copies to `keep`.
  */
-export function collectVersions(paths: HangarPaths, keep: readonly string[] = []): string[] {
+export function collectVersions(paths: HangarPaths, options: CollectOptions = {}): string[] {
   const root = versionsDirectory(paths);
   if (!existsSync(root)) return [];
-  const refs = readRefs(paths);
-  const removed: string[] = [];
-  for (const name of readdirSync(root)) {
-    const target = path.join(root, name);
-    if (name.startsWith('.tmp-') || name.startsWith('.broken-')) {
-      // Only ones old enough that no install is still writing them.
-      if (Date.now() - lstatSync(target).mtimeMs > 60 * 60 * 1000) removeTree(target);
-      continue;
+  const log = options.log ?? (() => {});
+  const now = options.now ?? Date.now;
+  const minAge = options.minAgeMs ?? VERSIONS_LIMITS.minAgeMs;
+  const keep = new Set(options.keep ?? []);
+  return withVersionsLock(paths, () => {
+    // Leftovers of interrupted installs, old enough that no install is still writing them (installs hold the lock
+    // too, so this is belt and braces).
+    for (const name of readdirSync(root)) {
+      const target = path.join(root, name);
+      if ((name.startsWith('.tmp-') || name.startsWith('.broken-')) && now() - lstatSync(target).mtimeMs > 60 * 60 * 1000) {
+        log(`removing leftover ${target}`);
+        removeTree(target);
+      }
     }
-    if (!isId(name) || !lstatSync(target).isDirectory()) continue;
-    if (keep.includes(name) || (refs[name]?.length ?? 0) > 0) continue;
-    removeTree(target);
-    rmSync(manifestPath(paths, name), { force: true });
-    removed.push(name);
-  }
-  return removed;
+    const file = readRefsFile(paths);
+    const copies = readdirSync(root).filter((name) => isId(name) && !isSymlink(path.join(root, name)));
+    if (file === undefined && copies.length > 0) {
+      log(`${refsPath(paths)} is missing but ${copies.length} cop${copies.length === 1 ? 'y exists' : 'ies exist'}; not collecting any version`);
+      return [];
+    }
+    const removed: string[] = [];
+    for (const name of copies) {
+      const target = path.join(root, name);
+      if (keep.has(name) || (file!.refs[name]?.length ?? 0) > 0) continue;
+      const manifest = readManifest(paths, name);
+      if (manifest === undefined) continue;
+      const lastUse = Math.max(Date.parse(manifest.installedAt), Date.parse(file!.used[name] ?? '1970-01-01T00:00:00Z'));
+      if (now() - lastUse < minAge) continue;
+      log(`removing unused copy ${name} (last used ${new Date(lastUse).toISOString()})`);
+      removeTree(target);
+      try {
+        unlinkSync(manifestPath(paths, name));
+      } catch {
+        // Already gone.
+      }
+      removed.push(name);
+    }
+    return removed;
+  });
 }

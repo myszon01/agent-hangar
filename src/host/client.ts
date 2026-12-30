@@ -38,6 +38,15 @@ export class HostRequestError extends Error {
   }
 }
 
+const TRANSIENT_SOCKET_ERRORS = new Set(['EAGAIN', 'EWOULDBLOCK', 'EPIPE', 'ECONNRESET', 'EBUSY']);
+
+/** Whether `connect` retries after this error. Exported for tests. */
+export function isTransient(error: unknown): boolean {
+  if (error instanceof HostHandshakeError) return error.retryable;
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === 'string' && TRANSIENT_SOCKET_ERRORS.has(code);
+}
+
 export class HostHandshakeError extends Error {
   override name = 'HostHandshakeError';
   /** True when trying again may work (the host closed or didn't answer in time), false for a wrong proof. */
@@ -83,8 +92,9 @@ export class HostClient extends EventEmitter<HostClientEvents> {
 
   /**
    * Connects and runs the handshake, retrying with backoff while the host closes the handshake or doesn't finish
-   * it (it closes its oldest pending handshake when too many are open). A host that fails to prove it holds the
-   * secret, or speaks another protocol, is refused at once.
+   * it (it closes its oldest pending handshake when too many are open), and on transient socket errors (EAGAIN,
+   * EPIPE, ECONNRESET under a flood of connections). A host that fails to prove it holds the secret, or speaks
+   * another protocol, is refused at once, and so is an endpoint nobody serves (ENOENT, ECONNREFUSED).
    */
   static async connect(endpoint: string, secret: Buffer, options: HostConnectOptions = {}): Promise<HostClient> {
     const deadline = Date.now() + (options.retryMs ?? DEFAULT_RETRY_MS);
@@ -93,7 +103,7 @@ export class HostClient extends EventEmitter<HostClientEvents> {
       try {
         return await HostClient.#connectOnce(endpoint, secret, options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
       } catch (error) {
-        if (!(error instanceof HostHandshakeError) || !error.retryable || Date.now() + delay > deadline) throw error;
+        if (!isTransient(error) || Date.now() + delay > deadline) throw error;
         await new Promise((r) => setTimeout(r, delay));
         delay = Math.min(delay * 2, 1000);
       }

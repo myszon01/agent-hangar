@@ -3,15 +3,15 @@
  * start it detached, use it, find it again, drain it, and watch it shut itself down.
  */
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { PTY_WORKAROUND_VERSION } from '../../src/host/backends/pty.ts';
 import { parseEntryArgs } from '../../src/host/entry.ts';
-import { HostStartError, startHost } from '../../src/host/launch.ts';
-import { installVersion, packageCopyFiles } from '../../src/platform/versions.ts';
+import { HostStartError, collectUnusedCopies, startHost } from '../../src/host/launch.ts';
+import { addVersionRef, installVersion, packageCopyFiles } from '../../src/platform/versions.ts';
 
 const SRC = fileURLToPath(new URL('../../src', import.meta.url));
 const root = mkdtempSync(path.join(tmpdir(), 'ah-launch-'));
@@ -25,10 +25,11 @@ after(() => {
     }
   }
   const unlock = (dir: string) => {
+    chmodSync(dir, 0o755);
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) unlock(p);
-      else chmodSync(p, 0o644);
+      else if (e.isFile()) chmodSync(p, 0o644);
     }
   };
   unlock(root);
@@ -89,8 +90,14 @@ describe('the session host from an installed copy', () => {
     assert.equal((await again.client.info()).instanceId, info.instanceId);
     const exit = new Promise<{ exitCode: number }>((resolve) => again.client.on('exit', resolve));
 
+    // Collection never deletes the copy the live host runs, even with no reference to it and no minimum age.
+    addVersionRef(paths, 'other-0000000000000000', 'session:s_x'); // so refs.json exists
+    assert.deepEqual(await collectUnusedCopies(paths, { minAgeMs: 0 }), []);
+    assert.ok(existsSync(copy.dir));
+
     // Draining refuses new sessions but keeps the running one.
     await again.client.drain();
+    await assert.rejects(startHost(paths, { hostEntry: copy.hostEntry, versionId: copy.id }), (e: Error) => e instanceof HostStartError && /shutting down/.test(e.message), 'a draining host is not reused');
     await assert.rejects(again.client.spawn({ argv: [process.execPath, '-e', ''], cwd: root, env: {}, cols: 80, rows: 24 }), /draining|replaced/);
     assert.equal((await exit).exitCode, 4);
     assert.ok(alive(first.pid!), 'an exited but unforgotten session keeps the host');
@@ -108,8 +115,15 @@ describe('the session host from an installed copy', () => {
     const broken = path.join(root, 'broken-entry.mjs');
     writeFileSync(broken, 'process.stderr.write("boom\\n"); process.exit(3);\n');
     const other = { state: path.join(root, 'b', 'state'), runtime: path.join(root, 'b', 'run'), config: path.join(root, 'b', 'config') };
-    await assert.rejects(startHost(other, { hostEntry: broken, versionId: 'x-0123456789abcdef', timeoutMs: 5000 }), (e: Error) => e instanceof HostStartError && /exited with 3/.test(e.message));
-    assert.ok(existsSync(path.join(other.state, 'logs', 'host-v1.log')));
-    assert.match(readFileSync(path.join(other.state, 'logs', 'host-v1.log'), 'utf8'), /boom/);
+    const log = path.join(other.state, 'logs', 'host-v1.log');
+    mkdirSync(path.dirname(log), { recursive: true });
+    writeFileSync(log, 'x'.repeat(2048), { mode: 0o644 });
+    await assert.rejects(
+      startHost(other, { hostEntry: broken, versionId: 'x-0123456789abcdef', timeoutMs: 5000, logMaxBytes: 1024 }),
+      (e: Error) => e instanceof HostStartError && /exited with 3/.test(e.message),
+    );
+    assert.match(readFileSync(log, 'utf8'), /boom/);
+    assert.equal(readFileSync(`${log}.1`, 'utf8').length, 2048, 'the big log was rotated');
+    if (process.platform !== 'win32') assert.equal(statSync(log).mode & 0o777, 0o600);
   });
 });

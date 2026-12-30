@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, afterEach, beforeEach, describe, it } from 'node:test';
 import type { HostRequestError } from '../../src/host/client.ts';
-import { HostClient, HostHandshakeError } from '../../src/host/client.ts';
+import { HostClient, HostHandshakeError, isTransient } from '../../src/host/client.ts';
 import { HostServer } from '../../src/host/server.ts';
 import { BackendUnavailableError } from '../../src/host/backend.ts';
 import { hostEndpoint } from '../../src/platform/ipc.ts';
@@ -395,6 +395,17 @@ describe('limits from the security review of PR #4', () => {
     await tick();
     assert.ok(closedAt.some((t) => t !== undefined), 'a silent connection was closed to make room');
     for (const s of idle) s.destroy();
+  });
+
+  it('connect retries a transient socket error but not an endpoint nobody serves', async () => {
+    const started = Date.now();
+    await assert.rejects(HostClient.connect(freshEndpoint(), secret), (e: NodeJS.ErrnoException) => e.code === 'ENOENT' || e.code === 'ECONNREFUSED');
+    assert.ok(Date.now() - started < 1000, 'no retry for a missing host');
+    // A reset can't be forced on a Unix socket or pipe, so the classification is checked directly.
+    for (const code of ['EAGAIN', 'EPIPE', 'ECONNRESET']) assert.equal(isTransient(Object.assign(new Error(code), { code })), true, code);
+    for (const code of ['ENOENT', 'ECONNREFUSED', 'EACCES']) assert.equal(isTransient(Object.assign(new Error(code), { code })), false, code);
+    assert.equal(isTransient(new HostHandshakeError('closed', true)), true);
+    assert.equal(isTransient(new HostHandshakeError('the host failed to prove it holds the secret')), false);
   });
 
   it('the client times out a request the host never answers', async () => {
