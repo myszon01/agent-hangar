@@ -16,7 +16,8 @@
     "dist",
     "docs",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "npm-shrinkwrap.json"
   ],
   "engines": {
     "node": ">=24"
@@ -47,5 +48,9 @@
     "eslint": "^10.17.0",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.79.0"
+  },
+  "dependencies": {
+    "@homebridge/node-pty-prebuilt-multiarch": "0.15.0",
+    "node-addon-api": "8.9.2"
   }
 }

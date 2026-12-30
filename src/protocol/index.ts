@@ -9,3 +9,4 @@ export * from './groups.ts';
 export * from './settings.ts';
 export * from './storage.ts';
 export * from './events.ts';
+export * from './host.ts';

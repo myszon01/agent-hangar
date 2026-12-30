@@ -133,6 +133,10 @@ upgrades.
   monotonically increasing byte offset. Used for reconnect ([7](#7-reconnect-and-resync)).
 - **Fallback attention detector**: scans the output stream for BEL outside escape sequences and for
   OSC 9 / OSC 777 notifications, and reports them as low-confidence signals ([6.7](#67-fallback-bell-and-osc)).
+  It lands with step 7; the host protocol reserves its events.
+- **Exited sessions** stay in `list` with their exit code and signal, and their ring buffer stays readable,
+  until the coordinator sends `forget`. A coordinator that was down when a session ended still learns how it
+  ended.
 - **One writer at a time** is not enforced by the host (several viewers may type, as in tmux); the coordinator
   applies the read-only switch before input reaches the host.
 
@@ -297,8 +301,11 @@ any other negative PID, and only under these checks:
 - only while the host still tracks the leader as running, that is before its PTY exit callback (once the leader
   is reaped its PID, and so its group ID, can be reused);
 - `pid > 1`, and before the first signal *and each escalation* the host reads the leader's group and session IDs
-  (Node has no `getpgid`: `/proc/<pid>/stat` fields 5 and 6 on Linux, `ps -o pgid=,sess= -p <pid>` on macOS) and
-  signals only if both equal the PID it spawned;
+  (Node has no `getpgid`: `/proc/<pid>/stat` fields 5 and 6 on Linux) and signals the group only if both equal
+  the PID it spawned. macOS `ps` has no portable session-ID column, so there the host checks the group ID
+  (`ps -o pgid=,stat= -p <pid>`) only; the PID can't have been reused, because the host hasn't seen the leader
+  exit. A zombie counts as gone. Otherwise it signals the leader alone (`src/platform/process.ts`,
+  `src/host/server.ts`);
 - if the check can't be made (the process is gone, `ps` fails), it doesn't signal the group.
 
 Processes that call `setsid` or `setpgid` themselves leave the group and escape the kill; the host doesn't hunt
@@ -318,9 +325,11 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
 - **Framing**: length-prefixed frames: 4-byte big-endian length, 1-byte type (`0x01` JSON, `0x02` binary
   output), payload. Max frame 1 MiB.
 - **Handshake (challenge-response)**: on connect the host sends `{"t":"challenge","protocol":…,"hostNonce":Nh}`.
-  The client answers `{"t":"hello","role":"coordinator","clientNonce":Nc,"proof":HMAC(k,"coordinator"‖Nh‖Nc)}`. The
-  host verifies it, then replies `{"t":"welcome","hostInstanceId":…,"proof":HMAC(k,"host"‖Nh‖Nc)}`, which the
-  client verifies. `k` is the host secret (32 random bytes in `<state>/tokens/host`, `0600`); nonces are 32 random
+  The client answers `{"t":"hello","role":"coordinator","clientNonce":Nc,"proof":P("coordinator")}`. The host
+  verifies it, then replies `{"t":"welcome","hostInstanceId":…,"proof":P("host")}`, which the client verifies.
+  `P(role)` is `HMAC(k, "agent-hangar.host.v1" ‖ 0x00 ‖ role ‖ 0x00 ‖ Nh ‖ 0x00 ‖ Nc)` in lower-case hex, with the
+  nonces as lower-case hex (`handshakeProofInput` in `src/protocol/host.ts`); the protocol name keeps a v1 proof
+  from being valid for any later version. `k` is the host secret (32 random bytes in `<state>/tokens/host`, `0600`); nonces are 32 random
   bytes; HMAC-SHA-256, compared in constant time. Both proofs bind both nonces and the role, so a recorded
   handshake can't be replayed or reflected, and neither side sends the secret. A client that fails, or doesn't
   answer within 2 s, is disconnected.
@@ -335,10 +344,18 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
     sessions keep running and are never killed by the newer coordinator.
   - The host binary a session runs in is the versioned copy described in [8.4](#84-installed-copies-and-upgrades),
     so an upgraded npm package doesn't change code under a running host.
-- **Requests** (JSON, correlated by `id`): `spawn`, `list`, `write`, `resize`, `kill`, `attach`
-  (`{hostId, fromOffset}`), `detach`.
-- **Events**: `data` (binary frame: `hostId`, `offset`, bytes), `exit` (`hostId`, `exitCode`, `signal`),
-  `bell` / `osc-notify` (fallback attention).
+- **Requests** (JSON `{"t":"req","id":n,"op":…}`, answered by `{"t":"res","id":n,"ok":…}`): `spawn`
+  (`{argv, cwd, env, cols, rows}`: an absolute cwd, the full environment, no shell), `list`, `write`, `resize`,
+  `kill`, `attach` (`{hostId, fromOffset}`), `detach`, and `forget` (drop an exited session's record and buffer).
+  `kill` returns at once and runs the escalation of [4.3](#43-close-stop-resume); its outcome is the `exit`
+  event. `attach` answers `{startOffset, endOffset, gap}` and then replays the buffer from `startOffset` as
+  `data` frames, followed by live output. Errors carry a code: `unknown_session`, `not_running`,
+  `spawn_failed`, `draining`, `too_many_sessions`, `backend_unavailable`, `internal`. A request that doesn't
+  validate has no trustworthy ID to answer, so the host closes the connection.
+- **Events**: `data` (binary frame: 1-byte host ID length, host ID, 8-byte big-endian offset, bytes, in chunks of
+  at most 64 KiB), `exit` (`hostId`, `exitCode`, `signal`; sent to every connection, not only subscribers),
+  `dropped` (a slow subscriber was unsubscribed, below), and later `bell` / `osc-notify` (fallback attention,
+  step 7).
 - **Backpressure**: the host pauses the PTY (`pty.pause()`) when a subscriber's socket buffer exceeds a high-water
   mark and resumes below the low-water mark; a subscriber that stays above the limit for 10 s is dropped and
   must re-attach from an offset.
@@ -1109,8 +1126,12 @@ Small PRs, each green on all three OSes, each merged by the Founder:
 - **2. Protocol and models**: identities, `SessionView` projection, inbox items and session attention, risk
   classifier (fail-closed), group model functions (git common dir buckets), storage sanitisers, settings
   defaults.
-- **3. Session host**: host protocol v1 with version negotiation and draining, pty backend, ring buffer, IPC
-  endpoints per OS, installed copies ([8.4](#84-installed-copies-and-upgrades)), native tests.
+- **3. Session host**, in two PRs:
+  - **3a**: host protocol v1 (framing, handshake, requests), the `HostBackend` interface and the pty backend
+    (exact pins and `npm-shrinkwrap.json`), ring buffer, IPC endpoints and runtime-directory checks per OS, the
+    host secret, the checked group kill, `agent-hangar host`, and native tests on all three OSes.
+  - **3b**: installed copies ([8.4](#84-installed-copies-and-upgrades)), starting the host detached from them,
+    and the upgrade path: a coordinator speaking the previous major version, draining an older host.
 - **4. Coordinator core**: HTTP server, auth (launch code, credential exchange, Host/Origin checks), discovery, launch/stop/close with
   a fake agent, persistence, adoption.
 - **5. Claude Code end to end** (pulled forward): adapter, `notify`, hook ingress and inbox for one agent, with a
@@ -1143,7 +1164,7 @@ Tracked here until each lands in the step named:
 | Check Claude's hooks in the interactive TUI, not only `claude -p` (the spike saw only print mode). | 5 |
 | Test the Windows Claude hook encoder (Git Bash single quotes, inferred in 1.5) with real hooks and paths containing spaces (`C:\Program Files\nodejs`), `'`, `$`, `%` and non-ASCII, before dropping the `$`/backtick refusal. Also Windows without Git, the replay boundary (7), Codex `notify`, OpenCode and pi, still open from 1.5. | 5 / 7 |
 | On each upstream `node-pty` release, check whether it ships working Linux prebuilds (installs with no build tools) and a macOS `spawn-helper` with mode 755. When it does, switch back to it: a one-line dependency change behind the host's backend interface (Founder condition, 2026-12-30). Rerun `spike-pty` with the new version to check. | ongoing, from 3 |
-| Ship `npm-shrinkwrap.json` and pin `node-addon-api` exactly (a lockfile doesn't reach `npx` users); a clear load-failure error and `doctor` check for platforms without a prebuild. See the [PTY spike](spikes/pty.md#supply-chain). | 3 |
+| Ship `npm-shrinkwrap.json` and pin `node-addon-api` exactly (a lockfile doesn't reach `npx` users); a clear load-failure error and `doctor` check for platforms without a prebuild. See the [PTY spike](spikes/pty.md#supply-chain). Done in 3a, except the `doctor` check (step 10), which reuses `ptyLoadFailureMessage`. | 3 / 10 |
 | Code and tests for the conversation-ID validators and the per-target hook command encoders ([6.11](#611-conversation-references-are-untrusted), [10](#10-platform-notes)). | 5 / 7 |
 | Pin GitHub Actions to commit SHAs instead of `@v5` tags. Not done in PR #1: this session's GitHub access is limited to our own repositories, so it can't look up the upstream SHAs; do it with Dependabot (or a session that can read `actions/*`). | 2 |
 | Align with `hangar-plan/1` once hangar-crew's review settles: a `.hangar/runs/<plan-id>.jsonl` reader, interventions and decisions, per-task assignees and worktrees, the approval digest, and an undo mechanism. | v0.3 |

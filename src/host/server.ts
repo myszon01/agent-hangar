@@ -1,0 +1,467 @@
+/**
+ * The session host daemon's server (docs/architecture.md, sections 2.3, 4.3 and 5.1): accepts coordinator
+ * connections on the IPC endpoint, runs the challenge-response handshake, and serves spawn, list, write,
+ * resize, kill, attach, detach and forget. It knows nothing about agents, groups or the dashboard.
+ */
+import { execFile } from 'node:child_process';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer, type Server, type Socket } from 'node:net';
+import { unlinkSync } from 'node:fs';
+import { connect } from 'node:net';
+import {
+  FrameDecoder,
+  HOST_FRAME,
+  HOST_LIMITS,
+  HOST_PROTOCOL,
+  encodeHostOutputFrame,
+  encodeJsonFrame,
+  handshakeProofInput,
+  makeId,
+  parseHello,
+  parseHostRequest,
+  type AttachResult,
+  type HostErrorCode,
+  type HostMessage,
+  type HostRequest,
+  type HostSessionInfo,
+} from '../protocol/index.ts';
+import { leadsOwnGroup } from '../platform/process.ts';
+import { BackendUnavailableError, type BackendProcess, type HostBackend } from './backend.ts';
+import { RingBuffer } from './ring.ts';
+
+export interface HostServerOptions {
+  backend: HostBackend;
+  secret: Buffer;
+  /** Ring buffer size per session (settings `terminal.ringBytes`). */
+  ringBytes?: number;
+  maxSessions?: number;
+  /** Escalation timeouts for kill, in ms. */
+  killTimeouts?: { hangupMs: number; termMs: number; killMs: number };
+  platform?: NodeJS.Platform;
+  now?: () => number;
+  log?: (line: string) => void;
+}
+
+interface Session {
+  hostId: string;
+  proc: BackendProcess;
+  info: HostSessionInfo;
+  ring: RingBuffer;
+  subscribers: Set<Connection>;
+  /** Subscribers whose socket buffer is above the high-water mark; the PTY is paused while any are. */
+  pausedBy: Set<Connection>;
+  exited: Promise<void>;
+  markExited: () => void;
+  killing: boolean;
+}
+
+interface Connection {
+  socket: Socket;
+  authed: boolean;
+  subscriptions: Set<string>;
+  slowTimer?: ReturnType<typeof setTimeout> | undefined;
+}
+
+class RequestError extends Error {
+  readonly code: HostErrorCode;
+  constructor(code: HostErrorCode, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+const hmac = (secret: Buffer, input: string) => createHmac('sha256', secret).update(input).digest();
+
+function safeEqualHex(expected: Buffer, hex: string): boolean {
+  const given = Buffer.from(hex, 'hex');
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export class HostServer {
+  readonly instanceId = randomBytes(12).toString('base64url');
+  readonly #options: Required<Omit<HostServerOptions, 'log'>> & { log: (line: string) => void };
+  readonly #sessions = new Map<string, Session>();
+  readonly #connections = new Set<Connection>();
+  #server: Server | undefined;
+  #draining = false;
+
+  constructor(options: HostServerOptions) {
+    this.#options = {
+      ringBytes: 2 * 1024 * 1024,
+      maxSessions: 50,
+      killTimeouts: { hangupMs: 2000, termMs: 3000, killMs: 2000 },
+      platform: process.platform,
+      now: Date.now,
+      log: () => {},
+      ...options,
+    };
+  }
+
+  get sessionCount(): number {
+    return this.#sessions.size;
+  }
+
+  /** Stop accepting spawns (an older host being replaced, section 5.1); existing sessions keep running. */
+  drain(): void {
+    this.#draining = true;
+  }
+
+  /**
+   * Listens on the endpoint. On Unix a socket file left by a dead host is removed first, but only after a
+   * connection attempt shows nobody is listening: a live host's endpoint doubles as the lock (section 2.3).
+   */
+  async listen(endpoint: string): Promise<void> {
+    if (this.#options.platform !== 'win32' && (await isListening(endpoint)) === false) {
+      try {
+        unlinkSync(endpoint);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+    const server = createServer((socket) => this.#accept(socket));
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(endpoint, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    this.#server = server;
+  }
+
+  /** Closes the endpoint and all connections. Sessions are left to the caller (see `shutdown`). */
+  async close(): Promise<void> {
+    for (const conn of this.#connections) conn.socket.destroy();
+    const server = this.#server;
+    this.#server = undefined;
+    if (server !== undefined) await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  /** Terminates every running session, then closes. */
+  async shutdown(): Promise<void> {
+    await Promise.all([...this.#sessions.values()].map((s) => this.#terminate(s)));
+    await this.close();
+  }
+
+  // -------------------------------------------------------------------------------------------------------
+  // Connections and the handshake
+
+  #accept(socket: Socket): void {
+    const conn: Connection = { socket, authed: false, subscriptions: new Set() };
+    this.#connections.add(conn);
+    const decoder = new FrameDecoder();
+    const hostNonce = randomBytes(HOST_LIMITS.nonceBytes).toString('hex');
+    const timer = setTimeout(() => socket.destroy(), HOST_LIMITS.handshakeTimeoutMs);
+    socket.on('close', () => {
+      clearTimeout(timer);
+      this.#forgetConnection(conn);
+    });
+    socket.on('error', () => socket.destroy());
+    socket.on('drain', () => this.#drained(conn));
+    this.#send(conn, { t: 'challenge', protocol: HOST_PROTOCOL, hostNonce });
+
+    socket.on('data', (chunk: Buffer) => {
+      const decoded = decoder.push(chunk);
+      if (!decoded.ok) {
+        socket.destroy();
+        return;
+      }
+      for (const frame of decoded.frames) {
+        if (socket.destroyed) return;
+        if (frame.type !== HOST_FRAME.json) {
+          socket.destroy(); // clients never send output frames
+          return;
+        }
+        if (!conn.authed) {
+          const hello = parseHello(frame.payload);
+          const expected = hmac(this.#options.secret, handshakeProofInput('coordinator', hostNonce, hello.ok ? hello.value.clientNonce : ''));
+          if (!hello.ok || !safeEqualHex(expected, hello.value.proof)) {
+            this.#options.log('handshake failed; connection closed');
+            socket.destroy();
+            return;
+          }
+          clearTimeout(timer);
+          conn.authed = true;
+          const proof = hmac(this.#options.secret, handshakeProofInput('host', hostNonce, hello.value.clientNonce)).toString('hex');
+          this.#send(conn, { t: 'welcome', hostInstanceId: this.instanceId, proof });
+          continue;
+        }
+        this.#onRequest(conn, frame.payload);
+      }
+    });
+  }
+
+  #forgetConnection(conn: Connection): void {
+    this.#connections.delete(conn);
+    if (conn.slowTimer !== undefined) clearTimeout(conn.slowTimer);
+    for (const hostId of conn.subscriptions) {
+      const session = this.#sessions.get(hostId);
+      if (session !== undefined) this.#unsubscribe(session, conn);
+    }
+    conn.subscriptions.clear();
+  }
+
+  #send(conn: Connection, message: HostMessage): void {
+    if (!conn.socket.destroyed) conn.socket.write(encodeJsonFrame(message));
+  }
+
+  #broadcast(message: HostMessage): void {
+    for (const conn of this.#connections) if (conn.authed) this.#send(conn, message);
+  }
+
+  #onRequest(conn: Connection, payload: Uint8Array): void {
+    const parsed = parseHostRequest(payload);
+    if (!parsed.ok) {
+      // A request we can't parse has no trustworthy ID to answer; the protocol is broken, so close.
+      this.#options.log(`bad request (${parsed.reason}); connection closed`);
+      conn.socket.destroy();
+      return;
+    }
+    const { id, request } = parsed.value;
+    let result: unknown;
+    try {
+      result = this.#handle(conn, request);
+    } catch (error) {
+      const code = error instanceof RequestError ? error.code : error instanceof BackendUnavailableError ? 'backend_unavailable' : 'internal';
+      const message = error instanceof Error ? error.message : String(error);
+      if (code === 'internal') this.#options.log(`internal error in ${request.op}: ${message}`);
+      this.#send(conn, { t: 'res', id, ok: false, error: { code, message: message.slice(0, 1000) } });
+      return;
+    }
+    this.#send(conn, { t: 'res', id, ok: true, result: result ?? null });
+    // Replay after the response, so the client knows the offsets before the bytes arrive.
+    if (request.op === 'attach') this.#replay(conn, request.hostId, (result as AttachResult).startOffset);
+  }
+
+  #session(hostId: string): Session {
+    const session = this.#sessions.get(hostId);
+    if (session === undefined) throw new RequestError('unknown_session', `no session ${hostId}`);
+    return session;
+  }
+
+  #running(hostId: string): Session {
+    const session = this.#session(hostId);
+    if (!session.info.running) throw new RequestError('not_running', `session ${hostId} has exited`);
+    return session;
+  }
+
+  #handle(conn: Connection, request: HostRequest): unknown {
+    switch (request.op) {
+      case 'spawn':
+        return this.#spawn(request);
+      case 'list':
+        return [...this.#sessions.values()].map((s) => ({ ...s.info, endOffset: s.ring.endOffset }));
+      case 'write':
+        this.#running(request.hostId).proc.write(request.data);
+        return null;
+      case 'resize': {
+        const session = this.#running(request.hostId);
+        session.proc.resize(request.cols, request.rows);
+        session.info.cols = request.cols;
+        session.info.rows = request.rows;
+        return null;
+      }
+      case 'kill': {
+        const session = this.#running(request.hostId);
+        void this.#terminate(session);
+        return null;
+      }
+      case 'attach': {
+        const session = this.#session(request.hostId);
+        const read = session.ring.readFrom(request.fromOffset);
+        session.subscribers.add(conn);
+        conn.subscriptions.add(session.hostId);
+        return { startOffset: read.startOffset, endOffset: read.endOffset, gap: read.gap } satisfies AttachResult;
+      }
+      case 'detach': {
+        const session = this.#session(request.hostId);
+        this.#unsubscribe(session, conn);
+        conn.subscriptions.delete(session.hostId);
+        return null;
+      }
+      case 'forget': {
+        const session = this.#session(request.hostId);
+        if (session.info.running) throw new RequestError('not_running', 'a running session cannot be forgotten; kill it first');
+        for (const sub of session.subscribers) sub.subscriptions.delete(session.hostId);
+        this.#sessions.delete(session.hostId);
+        return null;
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------------------------------------
+  // Sessions
+
+  #spawn(request: Extract<HostRequest, { op: 'spawn' }>): HostSessionInfo {
+    if (this.#draining) throw new RequestError('draining', 'this host is being replaced and accepts no new sessions');
+    const running = [...this.#sessions.values()].filter((s) => s.info.running).length;
+    if (running >= this.#options.maxSessions) throw new RequestError('too_many_sessions', `at most ${this.#options.maxSessions} sessions`);
+    const [file, ...args] = request.argv;
+    let proc: BackendProcess;
+    try {
+      proc = this.#options.backend.spawn({ file: file!, args, cwd: request.cwd, env: request.env, cols: request.cols, rows: request.rows });
+    } catch (error) {
+      if (error instanceof BackendUnavailableError) throw error;
+      throw new RequestError('spawn_failed', error instanceof Error ? error.message : String(error));
+    }
+    const now = this.#options.now();
+    const hostId = makeId('host', now, randomBytes(10));
+    let markExited = () => {};
+    const exited = new Promise<void>((resolve) => (markExited = resolve));
+    const session: Session = {
+      hostId,
+      proc,
+      ring: new RingBuffer(this.#options.ringBytes),
+      subscribers: new Set(),
+      pausedBy: new Set(),
+      info: {
+        hostId,
+        pid: proc.pid,
+        argv: request.argv,
+        cwd: request.cwd,
+        cols: request.cols,
+        rows: request.rows,
+        startedAt: new Date(now).toISOString(),
+        endOffset: 0,
+        running: true,
+      },
+      exited,
+      markExited,
+      killing: false,
+    };
+    this.#sessions.set(hostId, session);
+    proc.onData((data) => this.#onData(session, data));
+    proc.onExit(({ exitCode, signal }) => {
+      session.info.running = false;
+      session.info.exitCode = exitCode;
+      if (signal !== undefined) session.info.signal = signal;
+      session.pausedBy.clear();
+      session.markExited();
+      this.#broadcast({ t: 'exit', hostId, exitCode, ...(signal !== undefined && { signal }) });
+    });
+    return { ...session.info };
+  }
+
+  #onData(session: Session, data: Uint8Array): void {
+    let offset = session.ring.append(data);
+    for (let at = 0; at < data.length; at += HOST_LIMITS.maxOutputChunkBytes) {
+      const chunk = data.subarray(at, at + HOST_LIMITS.maxOutputChunkBytes);
+      const frame = encodeHostOutputFrame({ hostId: session.hostId, offset, data: chunk });
+      offset += chunk.length;
+      for (const conn of session.subscribers) this.#write(conn, frame);
+    }
+    for (const conn of session.subscribers) this.#checkBackpressure(session, conn);
+  }
+
+  #replay(conn: Connection, hostId: string, startOffset: number): void {
+    const session = this.#sessions.get(hostId);
+    if (session === undefined) return;
+    let offset = startOffset;
+    for (const chunk of session.ring.readFrom(startOffset).chunks) {
+      for (let at = 0; at < chunk.length; at += HOST_LIMITS.maxOutputChunkBytes) {
+        const piece = chunk.subarray(at, at + HOST_LIMITS.maxOutputChunkBytes);
+        this.#write(conn, encodeHostOutputFrame({ hostId, offset, data: piece }));
+        offset += piece.length;
+      }
+    }
+    this.#checkBackpressure(session, conn);
+  }
+
+  #write(conn: Connection, frame: Uint8Array): void {
+    if (!conn.socket.destroyed) conn.socket.write(frame);
+  }
+
+  // -------------------------------------------------------------------------------------------------------
+  // Backpressure (section 5.1): pause the PTY while a subscriber is behind; drop one that stays behind.
+
+  #checkBackpressure(session: Session, conn: Connection): void {
+    if (conn.socket.writableLength <= HOST_LIMITS.highWaterBytes || session.pausedBy.has(conn) || !session.info.running) return;
+    session.pausedBy.add(conn);
+    if (session.pausedBy.size === 1) session.proc.pause();
+    conn.slowTimer ??= setTimeout(() => {
+      conn.slowTimer = undefined;
+      if (conn.socket.writableLength <= HOST_LIMITS.lowWaterBytes) return;
+      // Still behind: drop its subscriptions (it must re-attach from an offset) and resume the PTYs.
+      for (const hostId of [...conn.subscriptions]) {
+        const s = this.#sessions.get(hostId);
+        if (s === undefined) continue;
+        this.#unsubscribe(s, conn);
+        conn.subscriptions.delete(hostId);
+        this.#send(conn, { t: 'dropped', hostId, reason: 'slow' });
+      }
+    }, HOST_LIMITS.slowSubscriberMs);
+  }
+
+  #drained(conn: Connection): void {
+    if (conn.slowTimer !== undefined) {
+      clearTimeout(conn.slowTimer);
+      conn.slowTimer = undefined;
+    }
+    for (const hostId of conn.subscriptions) {
+      const session = this.#sessions.get(hostId);
+      if (session === undefined || !session.pausedBy.delete(conn)) continue;
+      if (session.pausedBy.size === 0 && session.info.running) session.proc.resume();
+    }
+  }
+
+  #unsubscribe(session: Session, conn: Connection): void {
+    session.subscribers.delete(conn);
+    if (session.pausedBy.delete(conn) && session.pausedBy.size === 0 && session.info.running) session.proc.resume();
+  }
+
+  // -------------------------------------------------------------------------------------------------------
+  // Termination (section 4.3)
+
+  /**
+   * Ends a session's process tree. Unix: SIGHUP, then SIGTERM, then SIGKILL, each to the process group only
+   * while the host still tracks the leader as running and the leader still leads its group (checked before
+   * every signal), else to the leader alone. Windows: close the console, then `taskkill /T /F` as a last resort.
+   */
+  async #terminate(session: Session): Promise<void> {
+    if (!session.info.running || session.killing) return session.exited;
+    session.killing = true;
+    const { hangupMs, termMs, killMs } = this.#options.killTimeouts;
+    const pid = session.info.pid;
+    const waitExit = (ms: number) => Promise.race([session.exited.then(() => true), sleep(ms).then(() => false)]);
+    try {
+      if (this.#options.platform === 'win32') {
+        session.proc.kill();
+        if (await waitExit(hangupMs + termMs)) return;
+        await new Promise<void>((resolve) => execFile('taskkill', ['/T', '/F', '/PID', String(pid)], { timeout: 5000 }, () => resolve()));
+        await waitExit(killMs);
+        return;
+      }
+      for (const [signal, ms] of [['SIGHUP', hangupMs], ['SIGTERM', termMs], ['SIGKILL', killMs]] as const) {
+        if (!session.info.running) return;
+        const group = pid > 1 && (await leadsOwnGroup(pid, this.#options.platform));
+        if (!session.info.running) return; // it exited while we checked: its PID may already be reused
+        try {
+          if (group) process.kill(-pid, signal);
+          else session.proc.kill(signal);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') this.#options.log(`kill ${signal} failed: ${(error as Error).message}`);
+        }
+        if (await waitExit(ms)) return;
+      }
+      this.#options.log(`session ${session.hostId} (pid ${pid}) did not exit after SIGKILL`);
+    } finally {
+      session.killing = false;
+    }
+  }
+}
+
+/** True if something accepts connections on the endpoint, false if nothing does, undefined if unsure. */
+export function isListening(endpoint: string): Promise<boolean | undefined> {
+  return new Promise((resolve) => {
+    const socket = connect(endpoint);
+    const done = (value: boolean | undefined) => {
+      socket.destroy();
+      resolve(value);
+    };
+    socket.setTimeout(1000, () => done(undefined));
+    socket.once('connect', () => done(true));
+    socket.once('error', (error: NodeJS.ErrnoException) => done(error.code === 'ECONNREFUSED' || error.code === 'ENOENT' ? false : undefined));
+  });
+}

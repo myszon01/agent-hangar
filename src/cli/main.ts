@@ -5,16 +5,18 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { HangarPathError, resolveHangarPaths } from '../platform/paths.ts';
+import { runHost } from '../host/main.ts';
+import { HangarPathError, resolveHangarPaths, type HangarPaths } from '../platform/paths.ts';
 
 export const HELP = `Usage: agent-hangar [command]
 
 Commands:
   paths       Print the state, runtime and config directories
+  host        Run the session host in the foreground (normally started by the coordinator)
   --version   Print the version
   --help      Print this help
 
-The coordinator, session host and notify commands are not built yet.
+The coordinator and notify commands are not built yet.
 See docs/architecture.md.
 `;
 
@@ -27,6 +29,35 @@ function readVersion(): string {
 export interface Io {
   out: (text: string) => void;
   err: (text: string) => void;
+}
+
+function paths(io: Io): HangarPaths | undefined {
+  try {
+    return resolveHangarPaths({ platform: process.platform, env: process.env, home: homedir() });
+  } catch (error) {
+    if (!(error instanceof HangarPathError)) throw error;
+    io.err(`agent-hangar: ${error.message}\n`);
+    return undefined;
+  }
+}
+
+/** Commands that run until stopped. Everything else is synchronous (`run`). */
+export async function runAsync(argv: readonly string[], io: Io): Promise<number> {
+  if (argv[0] === 'host') {
+    if (argv.length > 1) {
+      io.err('agent-hangar: host takes no arguments\n');
+      return 2;
+    }
+    const resolved = paths(io);
+    if (resolved === undefined) return 1;
+    try {
+      return await runHost(resolved, { log: (line) => io.err(`${line}\n`) });
+    } catch (error) {
+      io.err(`agent-hangar host: ${error instanceof Error ? error.message : String(error)}\n`);
+      return 1;
+    }
+  }
+  return run(argv, io);
 }
 
 export function run(argv: readonly string[], io: Io): number {
@@ -43,15 +74,10 @@ export function run(argv: readonly string[], io: Io): number {
       io.out(`${readVersion()}\n`);
       return 0;
     case 'paths': {
-      try {
-        const paths = resolveHangarPaths({ platform: process.platform, env: process.env, home: homedir() });
-        io.out(`${JSON.stringify(paths, null, 2)}\n`);
-        return 0;
-      } catch (error) {
-        if (!(error instanceof HangarPathError)) throw error;
-        io.err(`agent-hangar: ${error.message}\n`);
-        return 1;
-      }
+      const resolved = paths(io);
+      if (resolved === undefined) return 1;
+      io.out(`${JSON.stringify(resolved, null, 2)}\n`);
+      return 0;
     }
     default:
       io.err(`agent-hangar: unknown command "${command}"\n\n${HELP}`);
@@ -71,7 +97,7 @@ function invokedDirectly(): boolean {
 }
 
 if (invokedDirectly()) {
-  process.exitCode = run(process.argv.slice(2), {
+  process.exitCode = await runAsync(process.argv.slice(2), {
     out: (text) => process.stdout.write(text),
     err: (text) => process.stderr.write(text),
   });
