@@ -7,6 +7,7 @@ import {
   decodeOutputFrame,
   encodeOutputFrame,
   parseResumeOffset,
+  parseTerminalAuthFrame,
   parseTerminalClientFrame,
   utf8ByteLength,
 } from '../../src/protocol/terminal.ts';
@@ -153,5 +154,33 @@ describe('chunkInput', () => {
 
   it('returns no chunks for empty input', () => {
     assert.deepEqual(chunkInput(''), []);
+  });
+});
+
+describe('parseTerminalAuthFrame', () => {
+  const credential = 'A'.repeat(40) + '_-0';
+
+  it('accepts exactly {type:"auth", credential}', () => {
+    assert.deepEqual(parseTerminalAuthFrame(JSON.stringify({ type: 'auth', credential })), { ok: true, credential });
+  });
+
+  it('rejects malformed credentials and frames', () => {
+    const reason = (raw: string) => {
+      const r = parseTerminalAuthFrame(raw);
+      return r.ok ? 'ok' : r.reason;
+    };
+    assert.equal(reason(JSON.stringify({ type: 'auth', credential: credential.slice(1) })), 'bad_field');
+    assert.equal(reason(JSON.stringify({ type: 'auth', credential: credential.slice(1) + '=' })), 'bad_field');
+    assert.equal(reason(JSON.stringify({ type: 'auth', credential: 42 })), 'bad_field');
+    assert.equal(reason(JSON.stringify({ type: 'auth', credential, extra: 1 })), 'unexpected_keys');
+    assert.equal(reason(JSON.stringify({ type: 'auth' })), 'unexpected_keys');
+    assert.equal(reason(JSON.stringify({ type: 'input', data: 'x' })), 'unknown_type');
+    assert.equal(reason(`{"type":"auth","credential":"${credential}","__proto__":{}}`), 'forbidden_key');
+    assert.equal(reason('x'.repeat(257)), 'too_large');
+    assert.equal(reason('nope'), 'not_json');
+  });
+
+  it('is never accepted as an ordinary client frame', () => {
+    assert.equal(parseTerminalClientFrame(JSON.stringify({ type: 'auth', credential })).ok, false);
   });
 });

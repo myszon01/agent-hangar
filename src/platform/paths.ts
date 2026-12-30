@@ -33,7 +33,11 @@ function nonEmpty(value: string | undefined): string | undefined {
  * the CLI, hooks and the detached host could end up with different state directories.
  */
 function isStrictlyAbsolute(platform: NodeJS.Platform, value: string): boolean {
-  if (platform === 'win32') return /^[A-Za-z]:[\\/]/.test(value) || /^[\\/]{2}[^\\/]/.test(value);
+  if (platform === 'win32') {
+    // Device paths (\\.\ and \\?\) are refused; a UNC path needs both a server and a share.
+    if (/^[\\/]{2}[.?][\\/]/.test(value)) return false;
+    return /^[A-Za-z]:[\\/]/.test(value) || /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.test(value);
+  }
   return value.startsWith('/');
 }
 

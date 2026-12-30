@@ -58,6 +58,42 @@ function isIntInRange(value: unknown, min: number, max: number): value is number
 }
 
 /**
+ * Dashboard credentials are 256 random bits, base64url without padding (section 5.6). The protocol module only
+ * checks the shape; the coordinator compares the value in constant time.
+ */
+export const CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+export type AuthFrameResult = { ok: true; credential: string } | { ok: false; reason: FrameRejection };
+
+/**
+ * Validates the first frame on a terminal WebSocket, which must be exactly {"type":"auth","credential":"..."}
+ * (section 5.4). It is a separate function from parseTerminalClientFrame on purpose: an auth frame is never
+ * valid after the first frame, and input or resize is never valid before it.
+ */
+export function parseTerminalAuthFrame(raw: string): AuthFrameResult {
+  if (raw.length > 256) return { ok: false, reason: 'too_large' };
+  let value: unknown;
+  let sawForbiddenKey = false;
+  try {
+    value = JSON.parse(raw, function (key, val: unknown) {
+      if (FORBIDDEN_KEYS.has(key)) sawForbiddenKey = true;
+      return val;
+    });
+  } catch {
+    return { ok: false, reason: 'not_json' };
+  }
+  if (sawForbiddenKey) return { ok: false, reason: 'forbidden_key' };
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return { ok: false, reason: 'not_object' };
+  const record = value as Record<string, unknown>;
+  if (record['type'] !== 'auth') return { ok: false, reason: 'unknown_type' };
+  const keys = Object.keys(record);
+  if (keys.length !== 2 || !keys.includes('credential')) return { ok: false, reason: 'unexpected_keys' };
+  const credential = record['credential'];
+  if (typeof credential !== 'string' || !CREDENTIAL_PATTERN.test(credential)) return { ok: false, reason: 'bad_field' };
+  return { ok: true, credential };
+}
+
+/**
  * Parses and validates one text frame from the dashboard. Anything not exactly matching
  * a known frame shape is rejected; the caller closes the socket with code 1008.
  */

@@ -68,6 +68,11 @@ describe('resolveHangarPaths', () => {
       ['win32', 'rel'],
       ['win32', 'C:rel'],
       ['win32', '\\rel'],
+      ['win32', '\\\\server'],
+      ['win32', '\\\\server\\'],
+      ['win32', '\\\\.\\pipe\\x'],
+      ['win32', '\\\\?\\C:\\x'],
+      ['win32', '//./pipe/x'],
     ] as const) {
       assert.throws(() => resolveHangarPaths({ platform, home: '/home/u', env: { AGENT_HANGAR_HOME: value } }), HangarPathError);
     }
