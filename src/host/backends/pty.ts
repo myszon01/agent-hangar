@@ -68,23 +68,41 @@ function loadPty(): PtyModule {
   }
 }
 
-/** Internals of the Windows terminal used by releaseConoutWorker (pinned version 0.15.0). */
+/** Internals of the Windows terminal used by releaseWindowsHandles (pinned version 0.15.0). */
 interface WindowsPtyInternals {
-  _agent?: { _conoutSocketWorker?: { dispose?: () => void } };
+  _agent?: {
+    _pty?: number;
+    _useConptyDll?: boolean;
+    _ptyNative?: { kill?: (pty: number, useConptyDll: boolean) => void };
+    _inSocket?: { destroy?: () => void };
+    _outSocket?: { destroy?: () => void };
+    _conoutSocketWorker?: { dispose?: () => void };
+  };
 }
 
 /**
- * On Windows the module reads ConPTY output in a worker thread, which it terminates only from `kill()`. After a
- * program exits on its own, nothing does, and the thread keeps the host's event loop alive. `kill()` after exit
- * is not safe: it signals the PIDs that were on the console, which Windows may already have reused. So we
- * dispose just the worker, after the module's own one-second data flush. Checked against 0.15.0; a version bump
- * must re-check it (docs/spikes/pty.md, "Supply chain").
+ * After a program exits on its own on Windows, the module (0.15.0) leaves the pseudoconsole, the console input
+ * pipe and the output worker thread open; it releases them only from `kill()`, and they keep the host's event loop
+ * alive. `kill()` itself is not safe after an exit: it also signals the PIDs that were on the console, which
+ * Windows may already have reused. So we release only the handles. The native `kill` here is
+ * ClosePseudoConsole, nothing more (src/win/conpty.cc, PtyKill). Run after the module's one-second output flush.
+ * A version bump must re-check this (docs/spikes/pty.md, "Supply chain").
  */
-function releaseConoutWorker(pty: PtyProcess): void {
-  try {
-    (pty as unknown as WindowsPtyInternals)._agent?._conoutSocketWorker?.dispose?.();
-  } catch {
-    // Already disposed.
+function releaseWindowsHandles(pty: PtyProcess): void {
+  const agent = (pty as unknown as WindowsPtyInternals)._agent;
+  if (agent === undefined) return;
+  const steps = [
+    () => agent._pty !== undefined && agent._ptyNative?.kill?.(agent._pty, agent._useConptyDll === true),
+    () => agent._inSocket?.destroy?.(),
+    () => agent._outSocket?.destroy?.(),
+    () => agent._conoutSocketWorker?.dispose?.(),
+  ];
+  for (const step of steps) {
+    try {
+      step();
+    } catch {
+      // Already released.
+    }
   }
 }
 
@@ -95,7 +113,7 @@ class PtyBackendProcess implements BackendProcess {
     this.#pty = pty;
     if (process.platform === 'win32') {
       pty.onExit(() => {
-        setTimeout(() => releaseConoutWorker(pty), 1500).unref();
+        setTimeout(() => releaseWindowsHandles(pty), 1500).unref();
       });
     }
   }
