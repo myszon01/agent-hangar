@@ -204,7 +204,8 @@ describe('sessions', () => {
     const { hostId } = await c.spawn(spawnReq);
     const exited = new Promise((resolve) => c.once('exit', resolve));
     await c.kill(hostId);
-    assert.deepEqual(await exited, { hostId, exitCode: 0, signal: 1 });
+    // Unix sends SIGHUP first; Windows closes the console, which carries no signal.
+    assert.deepEqual(await exited, { hostId, exitCode: 0, ...(process.platform !== 'win32' && { signal: 1 }) });
     // The fake process isn't a real group leader, so the host signalled the leader only.
     assert.equal(backend.processes[0]!.signals.length, 1);
   });
