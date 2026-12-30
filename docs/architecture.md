@@ -1,0 +1,1070 @@
+# Agent Hangar architecture
+
+Status: draft for v0.1, written 2026-12-30. Owner: CTO. Changes go through pull requests.
+
+Agent Hangar is a local workspace for running real terminal coding agents (Claude Code, Codex, OpenCode, pi)
+side by side. A browser dashboard shows the agents' own terminals through xterm.js and adds what a pile of
+terminal windows lacks: sessions grouped by project, an attention inbox fed by each agent's own hooks,
+reconnect after a dropped connection or restart, and a command palette.
+
+This document covers the components, the protocols between them, the attention (hook) flow for each agent, and
+a threat model for local and remote access. It describes what we intend to build; each section says which parts
+are v0.1 and which are only seams for later versions.
+
+## Contents
+
+1. [Scope](#1-scope)
+2. [Components](#2-components)
+3. [Identities](#3-identities)
+4. [Process model and lifecycle](#4-process-model-and-lifecycle)
+5. [Protocols](#5-protocols)
+6. [Attention and the hook flow per agent](#6-attention-and-the-hook-flow-per-agent)
+7. [Reconnect and resync](#7-reconnect-and-resync)
+8. [Persistence and configuration](#8-persistence-and-configuration)
+9. [Packs (Hangar Crew)](#9-packs-hangar-crew)
+10. [Platform notes](#10-platform-notes)
+11. [Threat model](#11-threat-model)
+12. [Repository layout](#12-repository-layout)
+13. [Testing strategy](#13-testing-strategy)
+14. [Delivery plan](#14-delivery-plan)
+15. [Open questions and dependencies](#15-open-questions-and-dependencies)
+
+## 1. Scope
+
+Decisions already made by the Founder (not reopened here): Node >= 24, TypeScript, ESM; a React + Vite
+dashboard using xterm.js; a standalone Node coordinator serving HTTP, SSE and WebSocket; our own
+cross-platform PTY daemon on node-pty (ConPTY on Windows), with tmux only as an optional backend for adopting
+existing sessions; macOS, Linux and Windows supported natively; attention from agent hooks, never from the
+model calling a tool; distribution as `npx agent-hangar`.
+
+| In v0.1 | Seam only (later) |
+|---|---|
+| Coordinator, session host, `agent-hangar` CLI | Shared browser (Playwright/Chromium supervisor), v0.2 |
+| Dashboard: sessions, project groups, real terminal | Phone PWA and any remote access, v0.2 |
+| Launcher for Claude Code, Codex, OpenCode, pi | MCP gateway for connectors, v0.2 |
+| Attention inbox from injected hooks, bell/OSC fallback | Plan board and dispatch engine, v0.3 |
+| Reconnect and resync (terminal WS and SSE) | Pack picker per group/session, third-party pack import, v0.3 |
+| Command palette | Worktree per session, split view, templates, v0.3 |
+| Windows support | |
+| Loading crew-core role packs from hangar-crew | |
+
+"Seam" means: the module boundary, the protocol field or the route prefix exists and is reserved, and the code
+fails closed if the feature is asked for, but nothing behind it is built.
+
+## 2. Components
+
+```txt
+ Browser tab (dashboard SPA: React + Vite + xterm.js)
+   │  HTTP JSON      SSE /api/events      WS /api/sessions/:id/terminal
+   ▼
+ Coordinator  (standalone Node process, loopback HTTP server)
+   │  registry · groups · attention · settings · persistence · auth
+   │  agent adapters (claude, codex, opencode, pi) · pack loader
+   │
+   │  Host protocol v1 (local IPC: Unix socket / Windows named pipe)
+   ▼
+ Session host  (PTY daemon, detached, outlives the coordinator)
+   │  backend: pty (node-pty, ConPTY on Windows)  |  backend: tmux (adopt only, optional)
+   ▼
+ Agent processes (claude / codex / opencode / pi), each with injected hooks
+   │
+   │  hooks run:  agent-hangar notify <agent>:<event>   (reads env, posts, exits quietly)
+   ▼
+ Coordinator  POST /api/hooks/:sessionId   (per-session hook token)
+```
+
+### 2.1 `agent-hangar` CLI
+
+One npm bin with subcommands:
+
+| Command | What it does |
+|---|---|
+| `agent-hangar` / `agent-hangar start` | Starts the coordinator in the foreground (or attaches to a running one), starts the session host if none is running, and opens the dashboard through a `0600` launcher file ([5.6](#56-dashboard-authentication)). The URL it prints carries no code or credential. |
+| `agent-hangar notify <agent>:<event>` | The hook entry point. Reads the session from the environment, posts one event, exits 0. Never prints to stdout. See [6.2](#62-the-notify-cli). |
+| `agent-hangar host` | Runs the session host daemon (normally started by the coordinator, detached). |
+| `agent-hangar open` | Mints a one-time launch code and opens the dashboard in a new tab ([5.6](#56-dashboard-authentication)). |
+| `agent-hangar status` | Reads the discovery file and reports whether the coordinator and host are up. |
+| `agent-hangar stop` | Stops the coordinator; with `--all`, also asks the host to end every session (confirmation required). |
+| `agent-hangar doctor` | Checks node-pty loads, agents are on PATH and their versions, state directory permissions. |
+
+The CLI starts fast: `notify` must not load the coordinator, React, or node-pty. It is a separate entry module
+that imports only `node:` built-ins, `src/protocol` and `src/platform`.
+
+### 2.2 Coordinator
+
+A standalone Node process using `node:http` and `ws` (no Express). It owns:
+
+- **Session registry**: the dashboard's view of each session (name, cwd, agent kind, status, group, colour,
+  conversation reference, attention). It is projected to the browser through an allowlist of fields (see
+  [3](#3-identities)); PIDs, pipe paths, hook tokens and conversation file paths stay server-side.
+- **Launch**: validates the request, canonicalises cwd, resolves the agent executable, builds the argument array
+  and environment through the agent adapter (hook injection included), and asks the host to spawn.
+- **Groups**: automatic buckets plus durable custom groups. An automatic bucket is keyed by the repository's git
+  common dir when the cwd is inside a git repository (so worktrees of one repo share a bucket), otherwise by the
+  canonical cwd. Group rules are pure model functions shared with the SPA
+  (so keyboard and drag-and-drop follow the same rules). Writes carry a revision number; a stale revision gets
+  `409` instead of silently overwriting another window.
+- **Attention and inbox**: ingests hook events and fallback signals, keeps inbox items and a summary state per session ([6.1](#61-model)), and publishes
+  changes on SSE.
+- **Settings and persistence**: atomic JSON files in the state directory.
+- **Discovery**: writes `coordinator.json` (port, pid, protocol version, start time) so the CLI, hooks and a second
+  `agent-hangar` invocation find it.
+- **Auth**: one-time launch codes, dashboard credentials and per-session hook tokens ([5.6](#56-dashboard-authentication), [11](#11-threat-model)).
+
+The coordinator holds no terminal process. If it crashes or is upgraded, sessions keep running in the host and
+it re-adopts them on start.
+
+### 2.3 Session host (PTY daemon)
+
+A small, long-lived daemon that owns the agent processes and their PTYs. It is deliberately dumb: spawn, list,
+attach, write, resize, signal, and an output ring buffer per session. It does not know about groups, agents or
+the dashboard. Keeping it small makes it rarely need restarting, which is what lets sessions survive coordinator
+upgrades.
+
+- **Backend interface** (`HostBackend`): `spawn`, `list`, `write`, `resize`, `kill`, `onData`, `onExit`.
+  Two implementations:
+  - `pty`: node-pty with prebuilt binaries; ConPTY on Windows 10 1809+ (no winpty).
+  - `tmux` (optional, adopt-only in v0.1): lists sessions on a user-chosen tmux socket and attaches to one
+    through a node-pty running `tmux attach` on a grouped session. Never required, never the default.
+- **Ring buffer**: the last N bytes of output per session (default 2 MiB, configurable), each chunk tagged with a
+  monotonically increasing byte offset. Used for reconnect ([7](#7-reconnect-and-resync)).
+- **Fallback attention detector**: scans the output stream for BEL outside escape sequences and for
+  OSC 9 / OSC 777 notifications, and reports them as low-confidence signals ([6.7](#67-fallback-bell-and-osc)).
+- **One writer at a time** is not enforced by the host (several viewers may type, as in tmux); the coordinator
+  applies the read-only switch before input reaches the host.
+
+The host is started by the coordinator as a detached process (`spawn` with `detached: true`, stdio to a log file,
+`unref()`). At most one host **per protocol version** runs per user and state directory (an older one only
+while draining, [5.1](#51-host-protocol-v1-coordinator--session-host)); each version's IPC endpoint doubles as its lock.
+
+### 2.4 Agent adapters
+
+One module per agent in `src/agents/`, the only place that knows an agent's flags and hook format. Each adapter
+returns a launch spec and parses that agent's hook payloads:
+
+```ts
+interface AgentAdapter {
+  kind: 'claude' | 'codex' | 'opencode' | 'pi';
+  detect(env: PlatformEnv): Promise<AgentInstall | undefined>;   // path + version
+  buildLaunch(req: LaunchRequest, ctx: LaunchContext): LaunchSpec; // argv[], env, files to write
+  parseHook(event: string, payload: unknown): AttentionSignal | ConversationRef | undefined;
+  resumeArgs(ref: ConversationRef): string[];                       // resume the same conversation
+}
+```
+
+A `LaunchSpec` is an argument array, never a shell string. Hook config files the adapter needs are written to
+the session's private directory (`<state>/sessions/<id>/`) before spawn and removed when the session is closed.
+
+### 2.5 Dashboard SPA
+
+React + Vite, served by the coordinator from `dist/web` as static files. xterm.js with the fit, web-links,
+unicode11 and (optionally) WebGL addons; screen-reader mode available. Views in v0.1: session sidebar with
+project groups, terminal surface, launcher dialog, attention inbox, command palette (Ctrl/Cmd+K), settings.
+UX rules from the 2026-12-30 mock review apply (status never colour-only, amber only for "blocked on you", no
+list shifting under the pointer, visible focus, correct ARIA roles).
+
+The SPA keeps no authority: state comes from `GET /api/state` plus SSE. LocalStorage holds only layout and
+theme preferences.
+
+### 2.6 Seams for later versions
+
+| Seam | Reserved now | Built in |
+|---|---|---|
+| Browser supervisor | `/api/browser/*` returns `501`; `capabilities.browser = false` in `/api/state`; owner IDs in the identity model | v0.2 |
+| Remote access / PWA | Auth layer has a `Principal` with scopes (`view`, `answer`, `approve`, `admin`); only `local-owner` exists; bind address config rejects non-loopback | v0.2 |
+| MCP gateway | `/api/mcp` reserved; adapters accept an optional `mcpServers` launch input that is empty in v0.1 | v0.2 |
+| Plan board | Sessions carry an optional `taskRef` (`<plan-id>#T<n>`, per `hangar-plan/1`) in metadata; no routes | v0.3 |
+| Worktrees | `LaunchRequest.worktree` reserved, rejected if set | v0.3 |
+| Blocking decision hook | `agent-hangar decide` reserved; `InboxItem.kind = 'permission'` with `resolvedBy`; see [6.9](#69-blocking-decision-hook-seam) | v0.2 |
+| Risk classifier | `classifyRisk()` in `src/protocol/risk.ts`, pure and fail-closed; see [6.10](#610-risk-classifier) | v0.1 (used for display only) |
+
+### 2.7 Where the later services live
+
+Route prefixes alone are not a design, so each later service has a home now, even though none is built in v0.1.
+
+| Service | Process | Survives a coordinator restart? | Notes |
+|---|---|---|---|
+| **Browser service** (v0.2) | A supervisor module in the coordinator that starts one worker process per owning session (Playwright + system Chrome/Edge). Workers are children of the coordinator, not the host: a browser crash must never touch terminals, and browser state is not worth keeping across a coordinator restart. | No; workers are restarted lazily, tabs restored from the last URL list | Owner IDs and the control token are in [3](#3-identities). One **control token** per browser decides who drives: `agent:<sessionId>` or `human:<principal>`; "Take over" moves it to the human and pauses agent actions with a structured `user_driving` error. |
+| **MCP connector gateway** (v0.2) | A separate **gateway process** (`agent-hangar gateway`), started and supervised by the coordinator, holding connector tokens. Agents connect to it over Streamable HTTP on loopback with a per-session MCP token. | Yes: it is its own process, so agents' MCP connections stay up while the coordinator restarts; it re-registers with the new coordinator. Calls needing approval wait (bounded) until the coordinator is back. | Tokens live in the OS keychain. That needs a native keychain module (or shelling out to `security` / `secret-tool` / Windows Credential Manager), which goes beyond L12's two-runtime-dependency target. That is accepted for the gateway only, as an optional dependency loaded only when a connector is configured. |
+| **Check runner** (v0.3) | A coordinator module that runs a plan task's `test`/`checks` commands itself (the "re-run by Hangar" evidence on Review and Decide), as child processes in the task's worktree, with a timeout, output cap and no TTY. | No; a run in flight is marked `interrupted` and re-run | Exit codes are the only red/green signal (`hangar-plan/1` §6). Runs never inherit the hook token or MCP token. |
+| **Worktree manager** (v0.3) | A coordinator module calling `git` with argument arrays. | n/a (state is in git and metadata) | Groups key on the repository's **git common dir** (`git rev-parse --git-common-dir`), not cwd, so a repo and its worktrees stay in one group. One writer per worktree is enforced here. |
+| **Remote access / PWA** (v0.2) | The coordinator, on a second listener bound to the overlay interface only when enabled. | Same as the coordinator | See [11.5](#115-remote-access-not-in-v01-design-constraints-for-v02). |
+
+**Agent-driven browser isolation** (v0.2 rule): the browser service uses its own profile per owner, never the
+user's browser profile. It refuses navigation to any of the coordinator's origins (loopback and overlay, every
+port Hangar listens on), and never hosts the dashboard. So an agent can't use "its" browser to drive the
+dashboard or reach a credential. (It still runs as the user; see [6.11](#611-conversation-references-are-untrusted).)
+
+**Child and sub-agent processes** inherit the agent's environment, including `AGENT_HANGAR_SESSION_ID` and the hook
+token. Without care their hooks would be attributed to the parent session (a subagent's `Stop` marking the parent
+ready for review). Rules:
+
+- Adapters tell top-level events from child events wherever the agent says so: Claude Code has separate
+  `SubagentStop` (ignored for attention) and every hook payload carries the `session_id` of the conversation that
+  fired it; Codex `notify` payloads carry the thread ID; OpenCode events carry the session ID and parent ID; pi's
+  extension reports only for the top-level session ([6.6](#66-pi)).
+- The coordinator pins the **first** conversation ID reported for a session as its top-level ID. Events carrying
+  a different conversation ID are recorded as child activity (shown as a counter, never changing attention) unless
+  the adapter marks them as a deliberate new top-level conversation (e.g. Claude Code `/clear`, which fires
+  `SessionStart` with `source: "clear"`).
+- Child agents launched as *separate Hangar sessions* (v0.3 dispatch) get their own session ID and token; the
+  launcher strips the parent's `AGENT_HANGAR_*` variables first.
+
+## 3. Identities
+
+Kept separate on purpose (from the brief):
+
+| Identity | Example | Who sees it |
+|---|---|---|
+| Session ID | `s_01JH…` (ULID) | Everyone; the stable dashboard identity |
+| Host target | `{ backend: 'pty', hostId: 'h_…' }` or `{ backend: 'tmux', socket, session }` | Coordinator and host only |
+| Conversation reference | Claude session ID, Codex thread ID, OpenCode session ID, pi session file | Coordinator only (used for resume); the SPA gets `resumable: true` |
+| Group ID / automatic bucket | `g_…` / git common dir, or canonical cwd outside a repository | Everyone |
+| Hook token | 32 random bytes, base64url | Agent process env and coordinator memory only |
+| Principal | `local-owner` (v0.1); later `device:<id>` for paired phones | Coordinator; shown as `resolvedBy` on inbox items |
+| Inbox item ID | `i_01JH…` (ULID) | Everyone; see [6.1](#61-model) |
+| Agent request ID | Claude `tool_use_id`, OpenCode permission ID, … | Coordinator; used to match a decision to the agent's own request |
+| Browser owner / control token (v0.2) | owner = session ID; control = `agent:<sessionId>` or `human:<principal>` | Everyone (who is driving); grants are coordinator-only |
+
+The browser receives a `SessionView` built by an allowlist projection (name, cwd, kind, status, attention, group,
+colour, resumable, createdAt, recreatedFromId). A unit test asserts that adding a field to the registry record
+does not leak it.
+
+## 4. Process model and lifecycle
+
+### 4.1 Start
+
+1. `agent-hangar start` reads `coordinator.json`. If a coordinator answers `GET /api/health` with a matching
+   protocol version, it opens the dashboard and exits.
+2. Otherwise it binds `127.0.0.1` on the persisted port (default 4317), falling back to an OS-chosen port if
+   taken (the dashboard origin then changes; server-side groups make that harmless).
+3. It connects to the host endpoint; if nothing answers, it starts `agent-hangar host` detached and retries
+   with backoff for up to 5 s.
+4. It runs **adoption**: `host.list()` returns live sessions; each is matched to persisted metadata by host ID.
+   Live sessions with metadata are re-registered; live sessions without metadata are shown as "unknown
+   session" (adoptable, never killed automatically); metadata without a live session becomes a dead session
+   that can be resumed.
+5. It writes `coordinator.json` atomically, mints a **one-time launch code** with the control secret, writes it
+   into a `0600` launcher file and opens that file, never a code-bearing URL ([5.6](#56-dashboard-authentication)).
+   It prints only the plain `http://127.0.0.1:<port>/` URL, with no code.
+
+### 4.2 Launch
+
+```txt
+POST /api/sessions {kind, cwd, name?, groupId?, args?}
+ → validate (types, lengths, kind allowlist)
+ → canonicalise cwd (realpath.native; must exist and be a directory)
+ → adapter.detect(): resolve executable on PATH (PATHEXT on Windows), cache version
+ → create session dir, hook token, adapter.buildLaunch() → argv[], env, hook files
+ → host.spawn({argv, cwd, env, cols, rows})
+ → registry.add + persist + SSE session.created
+ → 201 {session: SessionView}
+```
+
+Errors are returned as `{error: {code, message}}` with an actionable message (`agent_not_found`,
+`cwd_not_found`, `spawn_failed`), and nothing is registered.
+
+### 4.3 Close, stop, resume
+
+Wording follows the UX review:
+
+- **Hide**: dashboard-only; the session keeps running.
+- **Stop agent**: the coordinator asks the host to end the process tree (SIGHUP then SIGTERM then SIGKILL after
+  timeouts on Unix; ConPTY close then process-tree kill on Windows). Metadata stays; the session is resumable if
+  a conversation reference was reported.
+- **Restart fresh**: stop, then start the same agent in the same cwd with a *new* conversation (no resume). Kept
+  as a separate, explicit action so a fresh start is never what "Resume" silently does.
+- **Close & remove**: stop, then delete metadata and the session directory (confirmation in the UI).
+- **Close & remove worktree** (v0.3, sessions launched in a Hangar worktree): stop, then check the worktree with
+  `git status --porcelain` and `git log <base>..HEAD`; if anything is uncommitted or unpushed, the confirmation
+  lists it and needs an explicit "discard" choice. Then `git worktree remove` (never `rm -rf`) and branch deletion
+  only if merged.
+- **Resume**: spawns the agent again with `adapter.resumeArgs(ref)` in the same cwd, new host target, same session
+  ID, and `recreatedFromId` kept for lineage. Never silently starts a fresh conversation: no reference means no
+  Resume button.
+
+Exit states are distinct: **exited** (exit code 0 after Stop or a normal quit), **crashed** (non-zero exit or a
+signal Hangar didn't send; shows the exit code or signal and offers Resume / Restart fresh), and **lost** (the host
+went away; [7](#7-reconnect-and-resync)).
+
+A termination failure leaves the session in place with the error shown. The host never signals PID 0 or a
+negative PID, and only signals processes it spawned.
+
+## 5. Protocols
+
+All protocol versions live in `src/protocol/` and are imported by the coordinator, host, CLI and SPA. Every
+payload that crosses a process boundary is validated by hand-written validators in that module (no runtime
+schema library in v0.1, to keep the `notify` path tiny); types are derived from the same module.
+
+### 5.1 Host protocol v1 (coordinator ⇄ session host)
+
+- **Transport**: Unix domain socket at `<runtime-dir>/host.sock` (mode `0600`, directory `0700`) on macOS and
+  Linux; named pipe `\\.\pipe\agent-hangar-<random>-host` on Windows, with the random part kept in the
+  state directory.
+- **Framing**: length-prefixed frames: 4-byte big-endian length, 1-byte type (`0x01` JSON, `0x02` binary
+  output), payload. Max frame 1 MiB.
+- **Handshake (challenge-response)**: on connect the host sends `{"t":"challenge","protocol":…,"hostNonce":Nh}`.
+  The client answers `{"t":"hello","role":"coordinator","clientNonce":Nc,"proof":HMAC(k,"coordinator"‖Nh‖Nc)}`. The
+  host verifies it, then replies `{"t":"welcome","hostInstanceId":…,"proof":HMAC(k,"host"‖Nh‖Nc)}`, which the
+  client verifies. `k` is the host secret (32 random bytes in `<state>/tokens/host`, `0600`); nonces are 32 random
+  bytes; HMAC-SHA-256, compared in constant time. Both proofs bind both nonces and the role, so a recorded
+  handshake can't be replayed or reflected, and neither side sends the secret. A client that fails, or doesn't
+  answer within 2 s, is disconnected.
+- **Compatibility and upgrades**: hosts are versioned separately from the coordinator (`host.v1`, `host.v2`, …),
+  and an upgrade never forces `stop --all`:
+  - A coordinator speaks the current host protocol **and the previous major version**. It keeps talking to an
+    older host that still has sessions, but launches new sessions only in a host of the current version.
+  - An older host is **drained**: it accepts no new spawns, keeps serving its sessions until they all exit, then
+    shuts itself down. Several hosts can therefore run at once, one per protocol version, each with its own
+    endpoint (`host-v1.sock`, `host-v2.sock`; pipe names likewise).
+  - A host older than the previous major version is shown as "needs the older Agent Hangar to view"; its
+    sessions keep running and are never killed by the newer coordinator.
+  - The host binary a session runs in is the versioned copy described in [8.4](#84-installed-copies-and-upgrades),
+    so an upgraded npm package doesn't change code under a running host.
+- **Requests** (JSON, correlated by `id`): `spawn`, `list`, `write`, `resize`, `kill`, `attach`
+  (`{hostId, fromOffset}`), `detach`.
+- **Events**: `data` (binary frame: `hostId`, `offset`, bytes), `exit` (`hostId`, `exitCode`, `signal`),
+  `bell` / `osc-notify` (fallback attention).
+- **Backpressure**: the host pauses the PTY (`pty.pause()`) when a subscriber's socket buffer exceeds a high-water
+  mark and resumes below the low-water mark; a subscriber that stays above the limit for 10 s is dropped and
+  must re-attach from an offset.
+
+### 5.2 HTTP JSON (dashboard ⇄ coordinator)
+
+All routes are under `/api` and accept and return `application/json` with request bodies of at most 64 KiB.
+Dashboard routes require `Authorization: Bearer <dashboard-credential>` ([5.6](#56-dashboard-authentication));
+there are no cookies. `/api/health` and `/api/auth/exchange` need no credential, `/api/auth/launch-code` needs the
+control secret, and `/api/hooks/*` uses the hook token instead. Every request must pass the `Host` check (L2). Dashboard routes that change state also require an
+`Origin` equal to our own. The hook route works the other way round: `notify` sends no `Origin`, so the route
+**rejects any request that carries one** (a browser always sends it on cross-origin POSTs), and it accepts only
+`Content-Type: application/json`.
+
+| Method and route | Purpose |
+|---|---|
+| `GET /api/health` | `{ok, protocol, version}`; no auth, no state |
+| `POST /api/auth/launch-code` | Mints a one-time launch code; **control secret only** (used by the CLI), never a dashboard credential ([5.6](#56-dashboard-authentication)) |
+| `POST /api/auth/exchange` | Exchanges a one-time launch code for a dashboard credential, consuming the code atomically ([5.6](#56-dashboard-authentication)) |
+| `GET /api/state` | Sessions, groups (with revision), session attention, open inbox and Ready-for-review items, settings, capabilities, `eventsSeq` |
+| `POST /api/sessions` | Launch |
+| `PATCH /api/sessions/:id` | Rename, colour, group move |
+| `POST /api/sessions/:id/stop` · `/resume` · `/attention/ack` | Lifecycle and attention actions |
+| `DELETE /api/sessions/:id` | Close & remove |
+| `GET /api/inbox` · `POST /api/inbox/:id/resolve` | Inbox and Ready-for-review items; v0.1 resolve accepts only `accepted`/`dismissed` |
+| `GET /api/agents` | Detected agents and versions |
+| `GET /api/fs/dirs?path=&q=` | Launcher directory browsing (directories only, no file contents) |
+| `PUT /api/groups` | Replace the group model with `If-Match: <revision>` |
+| `PATCH /api/settings` | Settings, including the terminal read-only switch |
+| `POST /api/hooks/:sessionId` | Hook ingress from `notify` (hook token; requests with an `Origin` header are refused) |
+| `GET /api/packs` | Loaded packs (crew-core) |
+
+### 5.3 SSE `/api/events`
+
+Small lifecycle events, not terminal bytes. Each event has a coordinator-wide `id` (monotonic integer for this
+coordinator instance) and the `instanceId` it belongs to:
+
+`session.created | session.updated | session.exited | session.removed | attention.changed | inbox.created |
+inbox.updated | groups.changed | settings.changed | packs.changed | reset`
+
+The coordinator keeps the last 1,000 events in memory. On reconnect the client sends `Last-Event-ID`; if the ID
+is from another instance or older than the buffer, the server sends a single `reset` and the client refetches
+`/api/state`. The client uses `fetch` streaming (not `EventSource`) so it can send headers and control retries.
+
+### 5.4 Terminal WebSocket `/api/sessions/:id/terminal?offset=<n>`
+
+- **Subprotocol**: `agent-hangar.terminal.v1`; the server refuses an upgrade without it, or with an `Origin`
+  other than our own.
+- **Authentication in the first message**: browsers can't set headers on a WebSocket, and credentials never go in
+  URLs. The first client frame must be `{"type":"auth","credential":"<43 base64url chars>"}` within 5 s,
+  validated by `parseTerminalAuthFrame` in `src/protocol/terminal.ts`; ordinary frames are validated by
+  `parseTerminalClientFrame`, which never accepts `auth`.
+  - **Nothing is revealed before auth**: the upgrade is accepted the same way whether or not the session ID
+    exists. The server looks up the session, and attaches to the host, only *after* the credential is verified.
+    Until then it sends nothing, queues no output for the socket and accepts no other frame. A wrong or late
+    credential closes with 1008; an unknown session, after valid auth, closes with 4404.
+  - **Cap on unauthenticated sockets**: at most 16 concurrent sockets that haven't authenticated yet (further
+    upgrades get `503`). Each is closed as soon as its first frame isn't a valid auth frame, and otherwise after
+    the 5 s deadline. **Accepted availability risk**: another local user who reconnects in a loop can still keep
+    the slots full and delay the dashboard's terminal connections. That costs availability only, never
+    confidentiality or control; the server logs it, and the user can restart on another port.
+- **Size limit before parsing**: the `ws` server is created with `maxPayload: 64 KiB`, so an oversized message
+  is refused while it is still arriving rather than after buffering (the `ws` default is 100 MiB). The frame
+  validator's limits apply on top.
+- **Resume point in the URL**: the client puts the last output offset it rendered in the upgrade URL
+  (`?offset=<n>`, omitted on first attach). The offset is not a secret and not a credential. Because the
+  server knows where to start before it sends anything, there is no window in which live output can race the
+  replay.
+- **Order on attach**: `hello` → `replay-start` → replayed binary frames → `replay-end` → live binary frames.
+  The server queues live output for that viewer until `replay-end` has been sent.
+- **Server → client, binary frames**: an 8-byte header (the stream offset of the frame's first byte, as two
+  big-endian uint32 halves, high then low) followed by raw terminal bytes. Every frame carries its offset, so
+  the client always knows exactly where it is and can detect a gap itself.
+- **Server → client, JSON text frames**: `{"type":"hello","offset":n,"cols":c,"rows":r,"readOnly":bool,"sizeOwner":bool}`,
+  `{"type":"replay-start","from":n}`, `{"type":"replay-end","offset":n}`, `{"type":"gap","from":n,"to":m}` (the
+  requested offset fell out of the ring buffer), `{"type":"mode","readOnly":bool}` (sent when the read-only
+  switch changes after `hello`), `{"type":"size","cols":c,"rows":r,"sizeOwner":bool}` (the PTY was resized or
+  size ownership moved), `{"type":"exit","code":n,"signal":s|null}`.
+- **Client → server** (text frames only): `{"type":"input","data":"…"}` (max 8,192 UTF-8 bytes) and
+  `{"type":"resize","cols":120,"rows":40}` (cols 2–500, rows 1–200). Unknown types, extra keys, prototype keys
+  (`__proto__`, `constructor`, `prototype`) and oversized frames are rejected and the socket is closed with code
+  1008.
+- **Pastes and large input**: the 8 KiB limit is per frame, not per paste. The client splits larger input into
+  frames of at most 8,192 UTF-8 bytes, cutting only on code-point boundaries and never inside a bracketed-paste
+  marker (`ESC[200~` … `ESC[201~` are sent whole), and sends them in order on the same socket. The server
+  forwards them in order; a paste interrupted by a disconnect is not resent ([7](#7-reconnect-and-resync)).
+  Pastes over 1 MiB ask for confirmation in the UI.
+- **Terminal size ownership**: the PTY has one size. The **size owner** is the most recently *focused writable*
+  viewer (keyboard focus or input in the terminal); only its `resize` frames change the PTY. Other viewers render
+  at the owner's size (scaled or scrolled). A remote viewer (v0.2 phone) never becomes size owner unless the user
+  taps "Fit to this screen", which takes ownership until the desktop sends input again.
+- **Read-only**: when the session or global switch is read-only, input frames are dropped and counted, never
+  forwarded; the change is announced with a `mode` frame.
+
+### 5.5 Hook ingress
+
+`POST /api/hooks/:sessionId` with `Authorization: Bearer <hook-token>`, no `Origin` header, and body
+`{"agent":"claude","event":"notification","payload":{…}}` (max 64 KiB). The coordinator compares the token in
+constant time against the session's token, hands the payload to the adapter's `parseHook`, and answers `204`.
+The payload is untrusted text: it is bounded, stripped of control characters and only ever rendered as text.
+
+### 5.6 Dashboard authentication
+
+There is **no ambient credential**. Browsers don't isolate cookies by port, and `SameSite` ignores ports, so a
+cookie set by `127.0.0.1:4317` would also be sent to every other server on `127.0.0.1:*`: another user's server,
+or an agent's own dev server. Any of them could replay it with a forged `Origin`. So:
+
+1. **Minting a launch code over a user-only channel**: `agent-hangar start` and `agent-hangar open` read the
+   **control secret** (`<state>/tokens/control`, 32 random bytes, `0600` / per-user ACL) and call
+   `POST /api/auth/launch-code` with `Authorization: Bearer <control secret>`. That route accepts only the
+   control secret, never a dashboard credential and never an unauthenticated request. It returns a launch
+   code: 128 random bits, single use, valid for 60 s, kept only in coordinator memory.
+2. **Never in argv**: the code must not appear on any command line, because `ps` and `/proc/*/cmdline` are
+   readable by other local users, who could exchange it first with a forged `Host`/`Origin` from a non-browser
+   client. Single use alone would only reveal that theft afterwards. Instead the CLI writes a **launcher page**,
+   `<runtime>/open-<random>.html` (`0600`, in the user-only runtime directory), containing a small script that
+   does `location.replace("http://127.0.0.1:<port>/#code=<code>")`, and opens *that file* (`file://…`) with the
+   system opener. Only the file path is in argv (the Jupyter approach). The CLI also prints the plain dashboard
+   URL **without** a code.
+   - **Who deletes the file**: the coordinator, not the CLI, which may already have exited. It deletes the file
+     when the code is exchanged or expires (60 s), and on start it sweeps any stale `open-*.html` left in the
+     runtime directory.
+   - **Confined browsers**: Snap and Flatpak browsers (the default Firefox on Ubuntu is a snap) often can't read
+     files under `$XDG_RUNTIME_DIR` or in hidden home directories. If the coordinator sees no exchange within a few
+     seconds of opening the file, the CLI says so and suggests `agent-hangar open --print`. `doctor` also detects a
+     snap or Flatpak default browser.
+   - **`--print`**: for headless, SSH or confined-browser setups, `agent-hangar open --print` prints the
+     code-bearing URL to the user's own terminal on request, warning that it is valid for 60 s and is then in
+     the scrollback.
+3. **Exchange, atomically**: the SPA immediately calls `POST /api/auth/exchange {"code":…}` (Host and Origin
+   checked). The coordinator looks the code up and **deletes it in the same synchronous step, before any
+   `await`**, so two concurrent exchanges can't both win; the loser gets `401`. The SPA receives a **dashboard
+   credential** (256 random bits, base64url; stored hashed in the coordinator; idle expiry 12 h, absolute
+   expiry 7 days) and removes the fragment from the address bar with `history.replaceState`. The code was
+   already spent, so the fragment left in history is useless.
+4. **Storage**: the credential is kept in `sessionStorage`, which is scoped to the exact origin (port included)
+   and to one tab. Other tabs of the same dashboard origin get it over a `BroadcastChannel` from a tab that has
+   it.
+   - **UX cost**: once every dashboard tab is closed, the user runs `agent-hangar open` (or clicks the tray/CLI
+     link) to get in again. This is deliberate: nothing survives the tab that another local server could pick
+     up. The coordinator keeps running.
+   - **Development**: the Vite dev server runs on its own origin (`127.0.0.1:5173`). In dev mode only
+     (`AGENT_HANGAR_DEV=1`, never in a packaged build), the coordinator adds exactly that origin to its Origin
+     allowlist, and `agent-hangar open --dev` writes a launcher page that points at the Vite origin.
+5. **Use**: sent as `Authorization: Bearer …` on every fetch (SSE included, since we read SSE with `fetch`)
+   and as the first WebSocket message (5.4). It is never put in a URL, cookie or log.
+6. **Restart**: credential hashes are persisted (`tokens/credentials.json`, `0600`), so a coordinator restart
+   doesn't log the dashboard out; `agent-hangar stop --logout` revokes them all.
+7. **Installed PWA and phone (v0.2)**: `sessionStorage` is lost when an installed PWA is killed, and a
+   service worker can't read it. Paired devices (R3) therefore get **device credentials** stored in IndexedDB,
+   with their own lifetime and revocation, sent only by the PWA's own code. The phone/overlay listener has its own
+   `Host`/`Origin` allowlist (the overlay hostname only), separate from the loopback one, and never accepts
+   loopback dashboard credentials.
+
+The persistent material on disk (`tokens/*`) is readable only by the user (`0600`, per-user ACL on Windows); no
+long-lived secret is ever passed on a command line.
+
+## 6. Attention and the hook flow per agent
+
+### 6.1 Model
+
+Two layers, kept separate: **session attention** (a summary state per session, for the sidebar) and **inbox
+items** (one record per thing that wants a person, for the inbox and later the phone).
+
+**Session attention** is derived from the session's open inbox items and its latest lifecycle signal:
+
+| State | Meaning | Shape and word in the UI |
+|---|---|---|
+| `needs-you` | At least one open `permission` or `question` item | ◆ Needs you |
+| `review` | At least one open `review` item and nothing that needs you | ✓ Ready for review |
+| `error` | Agent reported an error or crashed | ✕ Failed |
+| `running` | Prompt submitted / tool running | ring, Running |
+| `idle` | Nothing pending | ○ Idle |
+| `unknown` | No hook seen (adopted session, unsupported version, hooks broken) | ? Status unknown |
+
+**Inbox items** are first-class records in the coordinator:
+
+```ts
+interface InboxItem {
+  id: string;                     // i_<ULID>
+  sessionId: string;
+  kind: 'permission' | 'question' | 'review' | 'error'
+      | 'connector-write' | 'decide';  // last two reserved: v0.2 MCP gateway, v0.3 plan board
+  agentRequestId?: string;        // the agent's own ID for the request (e.g. Claude tool_use_id), when it gives one
+  title: string;                  // bounded plain text
+  detail?: { command?: string; cwd?: string; tool?: string; text?: string };  // bounded, as reported
+  risk: RiskTier;                 // from classifyRisk(); 'unknown' is treated as the highest tier (6.10)
+  confidence: 'hook' | 'fallback'; // hook = from the agent's own event; fallback = bell/OSC
+  createdAt: string;              // RFC 3339
+  expiresAt?: string;             // after this, the item can no longer be acted on remotely
+  stale: boolean;                 // the agent moved on (a later hook) without Hangar seeing a resolution
+  resolution?: {
+    outcome: 'allowed' | 'denied' | 'answered' | 'accepted' | 'changes-requested' | 'dismissed' | 'superseded';
+    resolvedBy: { principal: string; via: 'desktop' | 'phone' | 'terminal' | 'agent' };
+    at: string;
+  };
+}
+```
+
+Rules:
+
+- Hooks create items (`claude:permission` → `permission`, `claude:stop` → `review`, …). A later hook for the same
+  session that shows the agent moved on (`UserPromptSubmit`, a tool result, `Stop` after a permission) resolves
+  open `permission`/`question` items as `superseded` with `via: 'terminal'` when Hangar didn't resolve them itself;
+  if it can't tell, the item is marked `stale` instead of being guessed closed.
+- `review` items (a finished turn) go to a separate **Ready for review** list, not the inbox, matching the mocks:
+  the inbox is for things blocked on you. Acknowledging a review item (select the session or press Done) resolves it
+  as `accepted` by the desktop principal.
+- Items are kept 7 days after resolution, then pruned; open items survive a coordinator restart (persisted).
+- Fallback signals create items with `confidence: 'fallback'` and `risk: 'unknown'`; a hook item for the same
+  session within 2 s supersedes them.
+- The inbox lists open items oldest first; the sidebar never duplicates it (UX review, item 3).
+
+In v0.1 the attention marker is not the decision UI: the user answers permission prompts in the real terminal,
+so v0.1 items are resolved only via `terminal` or by acknowledgement. Deciding from Hangar is the
+[6.9](#69-blocking-decision-hook-seam) seam.
+
+### 6.2 The `notify` CLI
+
+```txt
+agent-hangar notify <agent>:<event> [json-arg]
+```
+
+- Reads `AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL` (e.g. `http://127.0.0.1:4317`) and
+  `AGENT_HANGAR_HOOK_TOKEN` from the environment set at launch. If any is missing, exits 0 immediately: this is
+  how hooks stay harmless in sessions Hangar didn't start.
+- Reads the payload from stdin (Claude Code, OpenCode plugin) or the last argv (Codex), up to 64 KiB; extra input
+  is discarded.
+- Posts once with a 750 ms total timeout. On any error (refused, timeout, non-2xx) exits 0 silently.
+- Never writes to stdout (Claude Code treats stdout of some hooks as context or decisions) and never to stderr
+  unless `AGENT_HANGAR_DEBUG=1`.
+- Never blocks the agent's decision: it doesn't return hook decisions or exit 2.
+- Starts in under ~60 ms: it imports only `node:` built-ins, `src/protocol` and `src/platform` (the same rule as
+  [2.1](#21-agent-hangar-cli) and [12](#12-repository-layout), enforced by ESLint).
+
+The hook command is written as an absolute path to the Node binary plus the **installed copy** of the CLI script,
+`"<node>" "<state>/versions/<version>/notify.js"` ([8.4](#84-installed-copies-and-upgrades)), never a path inside
+the npx cache. A cache clean or an upgrade therefore can't break the hooks of a running session.
+
+`notify` is deliberately **non-blocking**: it only reports. Anything that waits for a person's decision goes through
+the separate decision hook ([6.9](#69-blocking-decision-hook-seam)).
+
+### 6.3 Claude Code
+
+Injected with `claude --settings <session-dir>/claude-settings.json`. Settings passed this way are merged with
+the user's own settings, so their hooks keep running; ours are additive.
+
+| Hook event | Our event | Attention |
+|---|---|---|
+| `SessionStart` | `claude:session-start` | records `session_id` as the conversation reference; `idle` |
+| `UserPromptSubmit` | `claude:prompt` | `running` |
+| `Notification` (matcher `permission_prompt`) | `claude:permission` | `permission` item |
+| `Notification` (matcher `idle_prompt`) | `claude:idle` | `question` item (idle after asking) |
+| `Stop` | `claude:stop` | `review` item; open permission/question items superseded |
+| `SessionEnd` | `claude:session-end` | `idle` / exited |
+
+Resume: `claude --resume=<session_id>` ([6.11](#611-conversation-references-are-untrusted)). The hook JSON on stdin
+carries `session_id`, `cwd` and `hook_event_name`; the adapter reads only those and the notification `message`
+(bounded). `session_id` must be a UUID, or it is ignored.
+
+### 6.4 Codex
+
+Injected with two argv elements, `-c` and `notify=[<node>,<notify.js>,"codex:notify"]` (no shell is involved).
+The value is TOML. Each array element is encoded with `JSON.stringify`, because JSON string escapes are valid
+TOML basic-string escapes. Strings containing control characters (U+0000–U+001F, U+007F) or lone surrogates are
+**refused** rather than encoded, since `JSON.stringify` emits DEL and lone surrogates that TOML rejects. A Windows
+path such as `C:\Users\n…\node_modules` stays a path instead of gaining
+a newline (`\n`) or an invalid `\U` escape. Codex runs the `notify` program with a JSON argument
+(`type: "agent-turn-complete"`, thread ID, last assistant message) at the end of each turn.
+
+- `agent-turn-complete` → `review` item, and the thread ID becomes the conversation reference
+  (`codex resume -- <id>`, see [6.11](#611-conversation-references-are-untrusted)).
+- Codex's `notify` doesn't fire on approval requests in the versions we know. Permission waits therefore come
+  from the fallback: we also set `-c tui.notifications=true` so the Codex TUI emits a terminal notification
+  (OSC 9) when it needs approval, which the host detects. This is still deterministic (emitted by Codex's code,
+  not the model) but carries less detail. If a pinned Codex version offers a richer hook, the adapter switches
+  to it.
+- `-c notify=…` replaces a user's own `notify` setting for Hangar sessions. v0.1 does not chain to it, and the
+  launcher says so when the user's `config.toml` has one; chaining is a possible later addition.
+
+### 6.5 OpenCode
+
+OpenCode loads plugins from config. The adapter writes `<session-dir>/opencode/hangar-plugin.js` and a config
+file that lists it, and points OpenCode at it with the `OPENCODE_CONFIG` environment variable (merged with the
+user's global and project config). The plugin subscribes to OpenCode events and spawns our `notify` CLI with
+the event JSON on stdin:
+
+| OpenCode event | Our event | Attention |
+|---|---|---|
+| `session.created` / `session.updated` | `opencode:session` | conversation reference (session ID) |
+| `permission.updated` (asked) | `opencode:permission` | `permission` item (OpenCode's permission ID as `agentRequestId`) |
+| `session.idle` | `opencode:idle` | `review` item |
+| `session.error` | `opencode:error` | `error` |
+
+The plugin is fire-and-forget (`spawn` with `detached`, no await on the result) so it can't slow the agent.
+Event names are checked against the pinned OpenCode version in the adapter's tests; OpenCode has renamed events
+before.
+
+### 6.6 pi
+
+pi loads TypeScript extensions; the adapter passes `--extension <session-dir>/pi/hangar-extension.ts`. The
+extension listens to pi's lifecycle events (`session_start`, `agent_start`, `agent_end`) and to events from the
+permission and ask-user extensions when present, and spawns `notify` the same way as the OpenCode plugin.
+
+- `agent_start` → `running`; `agent_end` → `review` item; `session_start` → conversation reference (session file,
+  kept server-side).
+- pi has no built-in permission prompt. If `@gotgenes/pi-permission-system` or `pi-ask-user` is installed, their
+  prompt events map to `permission` / `question` items. Without them, pi's own `agent_end` is the only signal
+  besides the fallback.
+- Child agents (pi-subagents) must not overwrite the top-level conversation reference: the extension only
+  reports `session_start` for the top-level session, and the coordinator ignores a reference change after the
+  first unless the event says it's a deliberate new session.
+
+### 6.7 Fallback: bell and OSC
+
+The host scans PTY output with a small state machine (not regexes over text): BEL (`0x07`) outside any escape
+sequence, `OSC 9 ; <text> ST` and `OSC 777 ; notify ; <title> ; <body> ST`. These raise a
+`confidence: 'fallback'` `question` item (risk `unknown`) with the bounded text, unless a hook signal arrived in the last 2 s.
+We don't scrape screen contents for prompts.
+
+### 6.8 Hook flow (sequence)
+
+```txt
+Agent (e.g. Claude Code)          notify CLI                   Coordinator              Dashboard
+   | Notification(permission_prompt) |                             |                        |
+   |---- runs hook, JSON on stdin --->|                             |                        |
+   |                                  |-- POST /api/hooks/:id ----->|                        |
+   |                                  |   Bearer <hook token>       |-- adapter.parseHook    |
+   |                                  |<---------- 204 -------------|-- inbox item: permission
+   |<---- exit 0, no output ----------|                             |-- SSE inbox.created + attention.changed ->|
+   |                                  |                             |                        |-- inbox row ◆
+   |  (user answers in the terminal; next hook UserPromptSubmit/Stop moves state on)          |
+```
+
+If the coordinator is down, `notify` gets a connection refusal in a few milliseconds and exits 0; the agent is
+unaffected and the state is corrected on the next hook after the coordinator is back.
+
+### 6.9 Blocking decision-hook seam
+
+Reserved, not built in v0.1. Phone approvals (v0.2), one-click approvals from the inbox, connector write actions
+and Decide need the agent to **wait** for an answer from Hangar. This is a different contract from `notify`, so it
+is a separate entry point:
+
+```txt
+agent-hangar decide <agent>:<event>     # reserved; exits 0 with no output in v0.1 (= "no decision, ask in the terminal")
+```
+
+- Used only where an agent offers a *blocking* hook that can return a decision. Claude Code's `PreToolUse` /
+  permission-request hooks can return allow/deny; Codex, OpenCode and pi are checked per pinned version. Agents
+  without one keep deciding in the terminal.
+- Creates a `permission` inbox item with the agent's request ID, then waits up to a **timeout** (default 60 s,
+  never more than the agent's own hook timeout minus a margin) for a resolution. On timeout, coordinator down, or
+  any error it returns **"no decision"**, which makes the agent fall back to its normal terminal prompt. It never
+  returns "allow" by default.
+- Only `principal`s with the `approve` scope can resolve it. Tiers `touches-remote`, `destructive` and
+  `unknown` are **never one-click and never "always allow", on every device**, desktop included: they open the
+  detail view and need an explicit confirm (plus the R5 step-up on remote devices).
+- **Spoof resistance**: each waiting `decide` call creates exactly one item and holds the only handle to it. A
+  second item with the same `agentRequestId` in the same session is refused. A decision is delivered only to the
+  call that created the item, over that call's own connection, never by ID lookup from another caller. The item
+  expires with the call.
+- The terminal stays authoritative: if the user answers in the terminal first, the item is resolved `via:
+  'terminal'` and a late Hangar decision is discarded.
+
+### 6.10 Risk classifier
+
+`classifyRisk(request) → RiskTier` in `src/protocol/risk.ts` (pure, no I/O, shared with the SPA), reserved for
+step 2 and used in v0.1 only to label inbox items.
+
+| Tier | Examples |
+|---|---|
+| `read-only` | reading files, `git status`, `ls`, searches |
+| `writes-local` | editing files in the session's cwd, `npm install`, local commits |
+| `touches-remote` | `git push`, `kubectl`, `terraform apply`, network writes, connector writes |
+| `destructive` | `rm -rf`, `git reset --hard`, force-push, deleting branches or worktrees |
+| `unknown` | anything not matched |
+
+It **fails closed**: `unknown` is ranked as the highest tier everywhere a tier gates an action, and a parse
+failure yields `unknown`. Claude Code's `Notification` hook and Codex's OSC 9 carry only display text, so items
+from them are always `unknown` until a structured hook (6.9) supplies the tool name and arguments. The classifier
+only ever makes approval *harder*; it never auto-approves.
+
+### 6.11 Conversation references are untrusted
+
+The conversation reference (Claude `session_id`, Codex thread ID, OpenCode session ID, pi session file) arrives
+in hook payloads. The hook token is in the agent's environment, so **the agent, or a prompt injection steering
+it, can call `notify` itself** with any payload. A reference therefore must never be able to change what a
+resume runs:
+
+- **Strict validation per adapter**: Claude Code and Codex IDs must be UUIDs; OpenCode IDs must match its ID
+  charset (`^ses_[A-Za-z0-9]{1,64}$` or as pinned); pi session files must be a canonical path inside pi's
+  sessions directory, with no `..` and no symlink out of it. No reference may start with `-`. Anything else is
+  dropped and logged (without the value).
+- **Argument form that can't become a flag**: `--resume=<id>` where the agent's parser supports the `=` form,
+  otherwise `--` before the positional ID. Adapter tests check the exact argv.
+- **Validated again at resume time**, not only on receipt, because the persisted file could have been edited.
+- **Windows `cmd.exe` fallback** ([10](#10-platform-notes)): `cmd.exe` re-parses `%…%`, `"`, `!` (delayed
+  expansion) and `^`, and batch files re-read `%*` (BatBadBut). Instead of escaping, the fallback **refuses** any
+  argument that contains `%`, `"`, `!`, `^`, `&`, `|`, `<`, `>`, a newline or a NUL, and reports the session as
+  not launchable that way (the user can install a native `.exe` or a standard npm shim).
+
+**Accepted risk (forged attention)**: the same access lets an agent fake attention events, e.g. mark itself
+"Ready for review" or raise a permission item. That contradicts the "never from the model" goal in [1](#1-scope)
+only for an agent that deliberately abuses its own environment. Here is what we accept, and its limits:
+
+- Hooks are deterministic for a cooperating agent: they come from the agent program's code, not from a tool call
+  the model may forget. They are not a security boundary against the agent itself.
+- *Through the hook token*, a forged event can change only that session's attention display and inbox items,
+  and a conversation reference that passes the validation above. The hook route can't launch, stop or resume
+  anything, resolve an item or reach another session (the token is per session).
+- **Approval is a UX guard, not a security boundary against the agent.** The agent runs as the user. It can read
+  `tokens/control` and `tokens/host`, run `agent-hangar open`, or simply run the commands it wants approval for.
+  Hangar's approvals protect against mistakes, mis-taps and other people (other local users, websites, remote
+  attackers), not against a malicious agent process. The agent's own permission system, worktrees and OS
+  accounts are the boundary against that, and we say so in the UI and docs.
+- Items show their source (`confidence`), and permission items created only by `notify` never enable
+  one-click approval. Approval needs the structured blocking hook (6.9), whose request the agent program makes.
+
+## 7. Reconnect and resync
+
+The rule: **never replay human keystrokes**. Output can be replayed; input cannot.
+
+- **Terminal WS**: the client tracks the last output `offset` it rendered. On disconnect it shows a
+  "Reconnecting…" overlay and makes input read-only locally (keystrokes typed while disconnected are dropped
+  with a visible note, not queued). It reconnects with exponential backoff (250 ms doubling to 10 s, with
+  jitter), putting its offset in the upgrade URL ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)). The
+  server replays from the ring buffer (`replay-start` … `replay-end`) and continues live. If the offset is gone,
+  it sends `gap`; the client resets the terminal and replays what the buffer holds.
+- **Replay boundaries (known problem, spike before step 6)**: replay from an arbitrary offset can start in the
+  middle of an escape sequence, and the bytes before it may have switched to the alternate screen, set scroll
+  regions, modes or colours that the replay never shows. Two options, to be decided by a spike:
+  1. **Terminal-state snapshot**: the coordinator (not the host) keeps a headless terminal emulator per session
+     (`@xterm/headless` + the serialize addon) fed from the stream, and on reconnect sends a serialized screen
+     (alternate screen, modes, cursor) followed by live output from the snapshot's offset.
+  2. **Safe boundary + forced repaint**: the host records offsets where the parser was in the ground state;
+     replay starts at the latest safe offset before the requested one, and after replay the coordinator nudges a
+     repaint (resize by one column and back, which full-screen TUIs answer with a redraw).
+  Option 1 is more faithful but costs memory and CPU per session, adds `@xterm/headless` against L12's
+  dependency target, and, because the snapshot lives in the coordinator, a coordinator restart loses it (the
+  first reconnect after a restart then falls back to option 2). Option 2 is cheap but relies on the TUI
+  repainting. The spike measures both with the four agents and picks one.
+- **SSE**: `Last-Event-ID` resume or `reset` → refetch `/api/state` (see [5.3](#53-sse-apievents)).
+- **Coordinator restart**: the SPA sees both streams drop, polls `/api/health`, re-authenticates with its
+  credential from `sessionStorage`, refetches state, and reattaches terminals with their offsets. Host offsets are per host target, so
+  they survive a coordinator restart.
+- **Host restart** (crash or upgrade): processes die with it (the PTY master closes). Metadata remains;
+  sessions show as exited and resumable where a conversation reference exists.
+
+## 8. Persistence and configuration
+
+### 8.1 Directories
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| State | `$XDG_STATE_HOME/agent-hangar` or `~/.local/state/agent-hangar` | `~/Library/Application Support/agent-hangar` | `%LOCALAPPDATA%\agent-hangar` |
+| Runtime | `$XDG_RUNTIME_DIR/agent-hangar` or `<state>/run` | `<state>/run` | `<state>\run` (logs and locks; IPC uses named pipes) |
+| Config | `$XDG_CONFIG_HOME/agent-hangar` or `~/.config/agent-hangar` | `<state>` | `%APPDATA%\agent-hangar` |
+
+`AGENT_HANGAR_HOME` overrides all of them (one directory with `state/`, `run/`, `config/`). Tests and
+development always set it, so they never touch a user's live coordinator. Unix socket paths are limited to
+about 104 bytes, so when the runtime path is too long we fall back to a short directory created with
+`fs.mkdtemp` under `os.tmpdir()` (an unpredictable name), and record its path in `<state>/run-dir`. Before every
+use, the coordinator and host `lstat` it and require: a directory, not a symlink, owned by our UID, mode `0700`.
+If any check fails, they refuse to use it and create a new one; they never use a predictable shared path.
+
+### 8.2 Files
+
+`coordinator.json` (discovery), `sessions.json`, `groups.json`, `settings.json`, `tokens/credentials.json`, `tokens/control` and `tokens/host` (`0600`),
+`sessions/<id>/` (hook config files), `logs/`. Each JSON file has a `schemaVersion`. Writes are atomic (write to
+`<file>.<pid>.tmp`, `fsync`, rename; on Windows retry the rename on `EPERM`/`EBUSY` for up to 1 s). Readers
+sanitise: unknown keys dropped, wrong types replaced by defaults, oversized files (> 5 MiB) refused with a
+backup kept as `<file>.corrupt-<time>`.
+
+### 8.3 Settings layers
+
+Defaults → user config (`config/settings.json`) → project config (none in v0.1) → CLI flags. Security-relevant
+settings (bind address, auth) are user-config or flag only.
+
+| Setting | Default |
+|---|---|
+| Bind | `127.0.0.1`, port 4317 (fallback to a free port) |
+| Auth | On (launch code → dashboard credential in `sessionStorage`, no cookies; see [5.6](#56-dashboard-authentication)) |
+| Terminal writable | On (read-only switch per session and global) |
+| Ring buffer | 2 MiB per session |
+| Max sessions | 50 |
+| Browser, remote, MCP gateway | Off and not available in v0.1 |
+
+### 8.4 Installed copies and upgrades
+
+`npx agent-hangar` runs from npm's cache, which can be cleaned or replaced at any time. Anything a *running*
+session depends on is therefore copied out of it on start:
+
+- `<state>/versions/<version>/` holds `notify.js`, `decide.js`, the host entry and its bundled dependencies
+  (node-pty's prebuilt binary for this platform included), written once per version, read-only afterwards,
+  verified by a content hash recorded next to it.
+- Hook config files and the host are started from that copy. The Node binary path is recorded too; if it
+  disappears (e.g. an nvm switch), `doctor` and the session view say "hooks broken" and offer Restart.
+- A version directory is deleted only when no session, host or hook config refers to it (reference list in
+  `<state>/versions/refs.json`), so an upgrade never pulls code out from under a live session.
+- The coordinator itself may run from the npx cache: restarting it is safe ([7](#7-reconnect-and-resync)).
+
+## 9. Packs (Hangar Crew)
+
+Prompts, roles and skills are not part of this repository. They come from **Hangar Crew**
+(`myszon01/hangar-crew`) as packs. A pack is an agentic-bundle harness in its own folder
+(`packs/<name>/` in hangar-crew): `bundle.json` (name, version, `hangar-pack` keyword, targets), `AGENTS.md`,
+`agents/`, `commands/`, `skills/` and `mcp.json`. Packs are published as npm packages or used as local folders.
+
+v0.1 loads the **crew-core** pack (planner, tester, developer and reviewer roles; `/plan` and `/build`; the
+`hangar-plan` skill):
+
+- **Source**: an npm package or a local folder (development), resolved from a pinned version in our config,
+  never "latest" at runtime.
+- **Load**: read `bundle.json`, list skills/commands/agents with their names and descriptions, list every
+  executable part (skill `scripts/`, hooks, MCP servers), compute a content hash, and expose all of it at
+  `GET /api/packs` (shown in the palette and the launcher).
+- **Apply**: at launch, if the user ticks "crew-core" in the launcher, Hangar applies the pack to that session
+  through agentic-bundle's library: per session where the agent supports it (e.g. a session-scoped
+  `--settings` / config directory). An agent that can't take a pack per session gets none in v0.1; undoable
+  project-level installs are deferred ([14](#14-delivery-plan)).
+- **Trust (the one pack policy, also stated in L11)**:
+  - Packs that declare hooks or MCP servers are refused (crew-core's `mcp.json` is empty).
+  - Skill scripts (crew-core's `check-plan.mjs`, `run-phase.mjs`, `worktree.mjs`) are allowed **only for
+    first-party packs** pinned by version and by an **integrity hash shipped in Agent Hangar's own source**.
+    They are helpers that the agent runs under its own tool permissions, not code Hangar runs, and the UI lists
+    them.
+  - Packs are fetched with `npm install --ignore-scripts` (or `npm pack` + extract), so no npm lifecycle script
+    ever runs, and the tarball's integrity is checked against the shipped hash before anything is read.
+  - Third-party packs, and the review-and-approve flow for anything that runs code, are v0.3.
+
+**Plan and task format**: owned by hangar-crew, [`docs/plan-format.md`](https://github.com/myszon01/hangar-crew/blob/main/docs/plan-format.md),
+format id **`hangar-plan/1`**: one Markdown file (by convention `.hangar/plans/<plan-id>.md`) holding exactly
+one `json hangar-plan` fenced block, which is the plan. Agent Hangar is a *reader* and, from v0.3, a *runner* of
+that format; it defines no format of its own. In v0.1 nothing reads plans. Sessions only reserve an optional
+`taskRef` of the form `<plan-id>#T<n>`, which is how the v0.3 plan board will tag a session with its task. The
+v0.3 runner must follow the format's rules: red and green proven only by exit codes from runs the runner makes
+itself, at most 3 review rounds, one writer per worktree, and the reference checker (`check-plan.mjs`) used in
+tests.
+
+## 10. Platform notes
+
+**All platforms**: node-pty with its prebuilt binaries (no compiler needed for supported Node versions; if a
+prebuild is missing, `doctor` explains the fallback build requirements). Argument arrays only. Paths are
+canonicalised with `fs.realpath.native` before comparison.
+
+**Linux and macOS**: process groups — the host spawns each agent as a session leader (node-pty does this) and
+signals the group. macOS: node-pty's `spawn-helper` must keep its executable bit after `npm install`; `doctor`
+checks it.
+
+**Windows**:
+
+- ConPTY via node-pty (Windows 10 1809+ / Windows Server 2019+). winpty is not supported.
+- Agents installed through npm are `.cmd` shims (`claude.cmd`, `codex.cmd`). ConPTY's `CreateProcess` can't
+  run a `.cmd` directly. The adapter resolves the shim to the underlying Node script where the shim follows npm's
+  standard layout and runs `node <script>`; otherwise it falls back to `cmd.exe /d /s /c`, and that fallback
+  **refuses** arguments containing cmd metacharacters rather than trying to escape them
+  ([6.11](#611-conversation-references-are-untrusted)). Native `.exe` agents are spawned directly.
+- `PATHEXT` and case-insensitive path comparison; drive-letter normalisation.
+- Process-tree termination: node-pty `kill()` then `taskkill /T /F /PID <pid>` as a last resort.
+- Named pipes instead of Unix sockets, authenticated by the host handshake secret (Node cannot set a pipe DACL); no file modes, so the token files are created in
+  `%LOCALAPPDATA%` (per-user ACL by default).
+- **Hook command encoding**: each agent's config wants the hook command in a different form, so there is one
+  encoder per target, all in `src/agents/` and unit-tested:
+  - argv arrays (Codex `notify`, OpenCode/pi plugins spawning `notify`): no quoting, elements passed as-is;
+    in TOML each element is written with `JSON.stringify`;
+  - a command string run by a POSIX shell (Claude Code hooks on macOS/Linux): each element single-quoted, with
+    `'` written as `'\''`, so `$`, backticks, `"` and spaces are inert;
+  - Claude Code on Windows may run hook commands through Git Bash rather than `cmd.exe`, in which case `$` and
+    backticks are live. The step 1.5 spike confirms which shell runs them, and the Windows encoder refuses `$` and
+    backticks in paths until it is known;
+  - a command string on Windows: elements double-quoted per the MSVCRT rules; paths containing `%`, `"`, `!` or
+    `^` are refused (they can't be passed safely through `cmd.exe`), and the user is told to move the install.
+  - Tests cover paths with spaces, `$`, `%`, `&`, `'`, `"` and non-ASCII characters on each OS.
+
+**tmux backend** (optional): only on Linux/macOS, only for adoption, uses a socket the user names explicitly,
+attaches through a grouped session so our viewer never changes the user's window selection, and never kills
+sessions it didn't create.
+
+## 11. Threat model
+
+### 11.1 What we protect
+
+1. **Code execution as the user**: anyone who can type into an agent terminal can run commands as the user.
+   This is the main asset.
+2. **Agent output and conversation data**: source code, secrets that appear in terminal output, prompts.
+3. **Hook integrity**: false attention events could trick the user into approving the wrong thing.
+4. **The user's machine stability**: resource exhaustion from sessions, buffers or logs.
+
+### 11.2 Actors
+
+| Actor | Capability |
+|---|---|
+| The user (owner) | Full control; trusted |
+| Agent processes and their children | Run as the user; trusted to the extent the user trusts the agent; their output is untrusted data |
+| Websites in the user's browser | Can make requests to `127.0.0.1` (fetch, forms, WebSocket), DNS-rebind a hostname to loopback |
+| Other local users on the same machine | Can connect to loopback TCP ports; cannot read the user's files if permissions are right |
+| Other processes of the same user | Can do anything the user can; out of scope (same trust as the user) |
+| Pack authors (crew-core now, third parties later) | Supply text that agents follow |
+| Network attackers (remote access only) | Can reach an exposed port, steal tokens over plaintext, phish approvals |
+| Supply chain | Compromised npm dependency or prebuilt binary |
+
+### 11.3 Trust boundaries
+
+Browser ⇄ coordinator (HTTP/SSE/WS on loopback) · coordinator ⇄ host (local IPC) · agent ⇄ coordinator (hook
+ingress) · terminal output ⇄ dashboard rendering · pack content ⇄ agents · (later) remote device ⇄ coordinator.
+
+### 11.4 Local threats and mitigations
+
+| # | Threat | Mitigation |
+|---|---|---|
+| L1 | A malicious website sends requests to the coordinator (CSRF) or opens the terminal WebSocket (cross-site WebSocket hijacking) | No ambient credentials: the browser never sends anything automatically (no cookies, no HTTP auth), so a cross-site request carries no credential. Dashboard routes need the `Authorization` header (only our own origin's script has the credential, in `sessionStorage`); state-changing routes also require `Content-Type: application/json` (forces a CORS preflight, which we never approve) and our own `Origin`. WS upgrades need our `Origin`, the subprotocol and the credential as the first message. The hook route refuses any request with an `Origin`. No CORS headers are ever sent. |
+| L2 | DNS rebinding: `evil.example` resolves to `127.0.0.1` and becomes same-origin | `Host` header must be `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`; anything else gets `421`. A rebound origin also has no credential, since nothing is ambient and `sessionStorage` is per origin. |
+| L3 | **Another local user** (or another server on `127.0.0.1:*`) connects to the loopback port and types into a terminal | Auth is **on by default**, also on loopback. This departs from the brief's original default (auth off): loopback TCP is reachable by every user on the machine. Credentials are never ambient (cookies would leak to every localhost port, [5.6](#56-dashboard-authentication)). No credential or launch code ever appears on a command line (`ps` and `/proc/*/cmdline` are readable by other users): the browser is opened on a `0600` launcher file that holds a one-time, 60-second code, consumed atomically on exchange. Launch codes are minted only with the `0600` control secret. Persistent credentials stay in coordinator memory, `0600` files and the tab's `sessionStorage`. |
+| L4 | Another local user connects to the host IPC endpoint | Unix socket in a `0700` directory (the `mkdtemp` fallback is checked for owner, mode and symlinks before each use, [8.1](#81-directories)), socket `0600`, and the first exchange must be the challenge-response handshake ([5.1](#51-host-protocol-v1-coordinator--session-host)) from a client that can read the `0600` host secret file in the state directory (Node has no portable peer-credential API, so we rely on file permissions); on Windows, Node can't set a named pipe's DACL, so the same handshake secret is the control there, and the pipe name carries a random suffix stored in the user's state directory. The coordinator refuses a host that can't prove it holds the secret (prevents squatting). |
+| L5 | Forged hook events (from another session or user) mark a session "done" or "needs permission" | Per-session hook token, compared in constant time; the session ID in the URL must match the token's session. Tokens live in the agent's environment only, never on disk or in the hook config files. Hook payloads never trigger actions, only attention state. The agent itself can forge events for *its own* session; that is an accepted risk with stated limits ([6.11](#611-conversation-references-are-untrusted)), and conversation references from payloads are strictly validated before any resume. |
+| L6 | Terminal output attacks the dashboard: escape sequences that write the clipboard (OSC 52), set misleading titles, or produce links to dangerous schemes; HTML in titles or hook text | xterm.js renders into canvas/DOM text, never HTML. OSC 52 clipboard read disabled; clipboard write needs a user gesture setting (off by default). Links open only for `http(s):` with `noopener`, after showing the target. Titles and hook text are plain text, bounded and stripped of control characters. Because the credential sits in `sessionStorage`, script injection would expose it, so the SPA is served with a strict CSP (`default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`, no inline script; Vite `assetsInlineLimit: 0`). Whether xterm.js injects `<style>` elements (which `style-src 'self'` would block) is checked by the browser test in step 5; if it does, we use a nonce for those styles only, never `'unsafe-inline'` for scripts and never renders HTML from any source. |
+| L7 | Path tricks in the launcher (`..`, symlinks, UNC paths, device names) | cwd canonicalised with `realpath.native`; must be an existing directory; Windows device paths (`\\.\`, `\\?\`) and UNC paths refused in v0.1; directory listing returns names only. |
+| L8 | Command injection through names, cwd, args or hook-supplied IDs | Argument arrays only; IDs from hook payloads validated strictly and passed as `--resume=<id>` or after `--`; the one Windows `cmd.exe` fallback refuses metacharacters instead of escaping them; hook command strings use per-shell encoders ([10](#10-platform-notes)); session names are never put in argv. |
+| L9 | Resource exhaustion (huge output, many sessions, big payloads) | Ring buffer cap, frame and body limits (`ws` `maxPayload` 64 KiB so oversized messages are refused before buffering), max sessions, PTY pause/backpressure, slow-consumer drop, log rotation. |
+| L10 | Secrets leaking into logs or Notion | Tokens never logged (a redaction helper wraps every logger call that could include headers or env); hook payload text is not logged unless debug is on; env passed to agents is the user's own environment plus the variables we add, listed exhaustively in each adapter (`AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL`, `AGENT_HANGAR_HOOK_TOKEN`, and per agent e.g. `OPENCODE_CONFIG`), never anything we read from config files. |
+| L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only first-party crew-core, pinned by version and an integrity hash shipped in our source, installed with `--ignore-scripts`; hooks and MCP servers refused; skill scripts allowed only for such pinned first-party packs. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
+| L12 | Supply chain (node-pty prebuilds, ws, xterm) | Few runtime dependencies (target: `node-pty`, `ws` only; the SPA is bundled at build time); committed lockfile; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (Founder action). |
+| L13 | A second coordinator or an old host squats the endpoint | Discovery file and host handshake carry instance IDs and protocol versions; the coordinator refuses a host it didn't verify; the endpoint path is per-user and per-state-directory. |
+
+Out of scope locally: malware running as the same user (it can already read the token file and type into the
+user's terminals), and OS-level sandboxing of agents (agent permission systems and worktrees are the boundary;
+Hangar doesn't claim to sandbox).
+
+### 11.5 Remote access (not in v0.1; design constraints for v0.2)
+
+v0.1 refuses to bind anything but loopback. When remote access (phone PWA) is built, it must meet these
+constraints, and its own threat-model update is part of that work:
+
+| # | Threat | Required mitigation |
+|---|---|---|
+| R1 | Port exposed to the internet or LAN | Never bind `0.0.0.0` by default. Remote access goes through a private overlay (e.g. Tailscale) or a user-run tunnel; Hangar binds the overlay interface only when the user enables it, and shows the exposure in the UI. |
+| R2 | Token theft over plaintext | TLS required for any non-loopback bind (the overlay's certificates, or a local CA the user installs); HSTS; credentials only in `Authorization` headers and first WebSocket messages, never cookies or URLs. |
+| R3 | Stolen or lost phone | Per-device tokens from QR pairing (short-lived one-time code shown on the desktop, confirmed there), listed with last-seen time, revocable from the desktop; tokens stored hashed server-side. |
+| R4 | Over-privileged devices | Scopes per device: `view` (default), `answer`, `approve`. No terminal input from remote devices in the first remote version; quick actions only. |
+| R5 | Phished or mis-tapped approvals | Approvals reach the agent only through the blocking decision hook ([6.9](#69-blocking-decision-hook-seam)), which falls back to the terminal on timeout and never defaults to allow. Risk comes from the fail-closed classifier ([6.10](#610-risk-classifier)). Risky actions (commands that write remotely or delete) need step-up (press-and-hold plus a passkey/WebAuthn on the phone); the approval card shows the exact command, cwd and branch; approvals already handled on the desktop are shown as such. |
+| R6 | Brute force and abuse | Rate limits per device and per IP on auth and actions; lockout with desktop notification. |
+| R7 | Push notification leakage | Push payloads carry no command text or code, only "session X needs you"; content is fetched after the app opens. |
+| R8 | Audit | Every remote action is logged locally with device, scope and time; visible in the dashboard. |
+| R9 | Host IPC exposure | The host endpoint is never reachable remotely, under any setting. |
+
+## 12. Repository layout
+
+A single npm package (`agent-hangar`) so `npx agent-hangar` installs one thing. Components are folders with
+enforced import rules, not separate packages, until there is a reason to publish one separately.
+
+```txt
+src/
+  protocol/     shared types, versions, validators (no Node APIs; imported by the SPA too)
+  platform/     state/runtime paths, IPC endpoint names, process helpers per OS
+  cli/          bin entry (main.ts) and the tiny notify entry (notify.ts)
+  coordinator/  HTTP/SSE/WS server, registry, groups, attention, auth, persistence
+  host/         session host daemon; backends/pty, backends/tmux
+  agents/       one adapter per agent: claude, codex, opencode, pi
+  packs/        crew-core pack loader
+web/            dashboard SPA (React + Vite + xterm.js), built into dist/web
+test/           unit tests (node:test), mirrors src/
+docs/           this document and later design notes
+scripts/        repository scripts (pack smoke test)
+```
+
+Import rules (checked by ESLint `no-restricted-imports`): `protocol` imports nothing else; `cli/notify` imports
+only `protocol` and `platform`; `host` doesn't import `coordinator` or `agents`; `web` imports only `protocol`.
+
+## 13. Testing strategy
+
+- **Unit tests** with `node:test` on the TypeScript sources (Node 24's type stripping; no transpile step for
+  tests). Pure model functions (groups, attention, projections, validators, quoting, paths) get most of the
+  coverage.
+- **Fake transports**: an in-memory `HostBackend` and fake host IPC let coordinator tests run without node-pty.
+- **Native tests**: real node-pty spawn, input, resize and kill on all three OSes in CI (a small Node script as the
+  "agent", not a real coding agent), including Windows ConPTY and the `.cmd` shim path.
+- **Adapter contract tests**: recorded hook payloads per agent version, run through `parseHook`; the generated
+  hook config files checked for quoting on each OS. Where an agent CLI is installable in CI without an account,
+  a smoke test checks it accepts our flags (`--settings`, `-c notify=`, `--extension`).
+- **Isolation**: every test that touches disk uses a temporary `AGENT_HANGAR_HOME`; nothing touches the user's
+  live coordinator.
+- **Reporting**: each PR says what was actually run and on which OS, and what remains unproven (per the brief).
+- **CI**: GitHub Actions on `ubuntu-latest`, `macos-latest` and `windows-latest` with Node 24 and 26; one
+  aggregate `ci-ok` check for branch protection.
+
+## 14. Delivery plan
+
+Small PRs, each green on all three OSes, each merged by the Founder:
+
+- **1. This PR**: architecture, scaffold (TypeScript, lint, tests, CI), protocol seed (terminal frames, output frame
+  header, paste chunking, resume offset) and platform paths.
+- **1.5. Windows-first spike** (on `windows-latest`, Node 26, before steps 3 and 7; throwaway code, findings
+  written up in `docs/spikes/`):
+  - node-pty prebuilds load when installed through `npx` (go/no-go for the easy install);
+  - ConPTY with `.cmd` shims, OSC 9 passthrough and resize;
+  - each of the four agents honours its injected hook, with real payloads recorded as contract-test fixtures;
+  - the replay-boundary question of [7](#7-reconnect-and-resync) (snapshot vs safe boundary + repaint).
+- **2. Protocol and models**: identities, `SessionView` projection, inbox items and session attention, risk
+  classifier (fail-closed), group model functions (git common dir buckets), storage sanitisers, settings
+  defaults.
+- **3. Session host**: host protocol v1 with version negotiation and draining, pty backend, ring buffer, IPC
+  endpoints per OS, installed copies ([8.4](#84-installed-copies-and-upgrades)), native tests.
+- **4. Coordinator core**: HTTP server, auth (launch code, credential exchange, Host/Origin checks), discovery, launch/stop/close with
+  a fake agent, persistence, adoption.
+- **5. Claude Code end to end** (pulled forward): adapter, `notify`, hook ingress and inbox for one agent, with a
+  terminal WS and a minimal SPA, so the whole path is proven early.
+- **6. Reconnect and resync**: offsets, replay per the spike's choice, gap handling, SSE resume/reset.
+- **7. Other adapters**: Codex, OpenCode, pi; fallback detector.
+- **8. Dashboard**: launcher, groups, inbox and Ready for review, command palette, accessibility pass.
+- **9. Packs**: crew-core loader and per-session apply (depends on hangar-crew PR #1).
+- **10. `doctor`**, packaging smoke test from a packed tarball.
+
+### Follow-ups from the design review (2026-12-30)
+
+Tracked here until each lands in the step named:
+
+| Follow-up | Step |
+|---|---|
+| Move fallback attention detection (BEL/OSC parsing and its meaning) out of the session host into the coordinator; the host only streams bytes. Keeps meaning out of the process whose restart kills sessions. | 3 / 7 |
+| Drop the tmux adopt backend from v0.1 (revisit after v0.1). | 3 |
+| Drop Codex chain-notify from v0.1; document that our `-c notify` overrides the user's own for Hangar sessions. | 7 |
+| Defer undoable project-level pack installs; v0.1 applies packs per session only and refuses agents that can't. | 9 |
+| Host handshake: the challenge-response of [5.1](#51-host-protocol-v1-coordinator--session-host) is used on every platform (resolved; required on Windows because Node can't set a pipe DACL). | 3 |
+| Hook liveness: no `SessionStart` (or the agent's first event) within N seconds of launch → `unknown` with "hooks may be broken". | 5 |
+| API capability negotiation for a cached, offline PWA: `/api` reports `HTTP_API_VERSION` and capabilities; the client checks before use. | 4 |
+| A version field in the hook-ingress body and in SSE events. | 2 / 5 |
+| A push outbox (queued notifications with retry) for the v0.2 phone app. | v0.2 |
+| A fake agent that emits hooks like a real one, for end-to-end tests. | 4 / 5 |
+| A browser-level UI test (Playwright against the built SPA); also checks the CSP against xterm.js style injection. | 5 / 8 |
+| Spike: check whether Claude Code subagents share the parent's `session_id` in hook payloads (affects the child-attribution rules in [2.7](#27-where-the-later-services-live)). | 1.5 |
+| Code and tests for the conversation-ID validators and the per-target hook command encoders ([6.11](#611-conversation-references-are-untrusted), [10](#10-platform-notes)). | 5 / 7 |
+| Pin GitHub Actions to commit SHAs instead of `@v5` tags. Not done in PR #1: this session's GitHub access is limited to our own repositories, so it can't look up the upstream SHAs; do it with Dependabot (or a session that can read `actions/*`). | 2 |
+| Align with `hangar-plan/1` once hangar-crew's review settles: a `.hangar/runs/<plan-id>.jsonl` reader, interventions and decisions, per-task assignees and worktrees, the approval digest, and an undo mechanism. | v0.3 |
+
+## 15. Open questions and dependencies
+
+| Item | Owner | Status |
+|---|---|---|
+| crew-core and `docs/plan-format.md` (`hangar-plan/1`) are in hangar-crew PR #1, not yet merged. Delivery step 9 needs crew-core on `main` (or a published version) to pin. | Founder (merge) | Open |
+| npm name `agent-hangar` appears unclaimed (registry 404 on 2026-12-30). Reserving or publishing it is a Founder action; `package.json` is `private: true` until then. | Founder | Later, with the first release |
+| Auth on by default on loopback (L3) departs from the brief's default. | CTO | Decided here (security design); the Founder can overrule |
+| Codex approval events: confirm whether the pinned Codex version offers a hook richer than `notify` + OSC 9. | CTO | Verify in the adapter PR |
+| OpenCode and pi event names drift between versions; pin tested versions per adapter. | CTO | Adapter PR |
