@@ -237,7 +237,7 @@ function writesTo(targets: readonly string[]): RiskTier {
 
 const READ_ONLY_PROGRAMS = new Set([
   'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'pwd', 'echo', 'printf', 'which', 'type', 'whoami',
-  'date', 'stat', 'du', 'df', 'diff', 'cmp', 'cut', 'tr', 'basename', 'dirname', 'realpath', 'readlink', 'true',
+  'stat', 'du', 'df', 'diff', 'cmp', 'cut', 'tr', 'basename', 'dirname', 'realpath', 'readlink', 'true',
   'false', 'test', '[', 'printenv', 'uname', 'jq', 'sha256sum', 'shasum', 'md5sum', 'nl', 'column',
 ]);
 /** Programs that write only to the operands they are given. Every operand must be a local target. */
@@ -248,7 +248,7 @@ const REMOTE_PROGRAMS = new Set([
   'heroku', 'vercel', 'netlify', 'fly', 'flyctl',
 ]);
 /** A word that, anywhere in a remote CLI's arguments, makes it destructive (`gh repo delete`, `aws s3 rb`, …). */
-const DESTRUCTIVE_REMOTE_WORD = /^(delete|destroy|rb|rm|remove|uninstall|terminate|drain|purge|replace|DELETE)$|^(delete|terminate|remove)-/;
+const DESTRUCTIVE_REMOTE_WORD = /^(delete|destroy|rb|rm|remove|uninstall|terminate|drain|purge|replace|DELETE)$|^(delete|terminate|remove)-|^-X\s*DELETE$|^--request=DELETE$|^--method=DELETE$/i;
 /**
  * Programs that run other programs or code, or load code from config (sudo, interpreters, build tools,
  * linters and formatters with JS configs, `fd -x`): their effect is not visible here.
@@ -281,6 +281,34 @@ function basename(word: string): string {
 
 const operands = (args: readonly string[]) => args.filter((a) => !a.startsWith('-'));
 
+/**
+ * Every path a writer may write: its operands, plus the values of options that carry one. `-t <dir>`,
+ * `-t<dir>` and `--target-directory=<dir>` name the destination, and any `--opt=value` value is treated as a
+ * possible path (`--backup=…`, `--suffix=…` are relative words, so they still pass isLocalTarget).
+ */
+function writeTargets(args: readonly string[]): string[] {
+  const targets: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === '--') {
+      targets.push(...args.slice(i + 1));
+      break;
+    }
+    if (a === '-t' || a === '--target-directory') {
+      targets.push(args[i + 1] ?? '');
+      i++;
+    } else if (/^-[A-Za-z]*t./.test(a) && !a.startsWith('--')) {
+      // `-t/etc` or `-vt/etc`: the rest of the word after `t` is the directory.
+      targets.push(a.slice(a.indexOf('t') + 1));
+    } else if (a.startsWith('--') && a.includes('=')) {
+      targets.push(a.slice(a.indexOf('=') + 1));
+    } else if (!a.startsWith('-')) {
+      targets.push(a);
+    }
+  }
+  return targets;
+}
+
 function classifyProgram(program: string, args: string[]): RiskTier {
   switch (program) {
     case 'git':
@@ -306,15 +334,18 @@ function classifyProgram(program: string, args: string[]): RiskTier {
       const files = operands(args);
       return files.length >= 2 ? writesTo(files.slice(1)) : 'read-only';
     }
+    case 'date':
+      // `date -s …`, `date --set=…` and BSD `date 0101…` set the clock; only `+FORMAT` and display flags read.
+      return args.every((a) => a.startsWith('+') || ['-u', '--utc', '--universal', '-R', '--rfc-email', '-I', '-Iseconds', '--iso-8601'].includes(a) || /^--iso-8601=/.test(a)) ? 'read-only' : 'unknown';
     case 'chmod':
       // The first operand is the mode.
-      return writesTo(operands(args).slice(1));
+      return writesTo(writeTargets(args).slice(1));
     case 'tsc':
       return args.some((a) => a.startsWith('--outDir') || a.startsWith('--outFile') || a === '-p' || a.startsWith('--project')) ? 'unknown' : 'writes-local';
   }
   if (DESTRUCTIVE_PROGRAMS.has(program)) return 'destructive';
   if (READ_ONLY_PROGRAMS.has(program)) return 'read-only';
-  if (OPERAND_WRITERS.has(program)) return writesTo(operands(args));
+  if (OPERAND_WRITERS.has(program)) return writesTo(writeTargets(args));
   if (REMOTE_PROGRAMS.has(program)) return args.some((a) => DESTRUCTIVE_REMOTE_WORD.test(a)) ? 'destructive' : 'touches-remote';
   if (WRAPPERS.has(program)) return 'unknown';
   return 'unknown';
@@ -341,9 +372,13 @@ function gitSubcommand(args: string[]): { sub: string; rest: string[]; elsewhere
     const a = args[i]!;
     if (a === '-c' || a.startsWith('--config-env') || a.startsWith('--exec-path') || a.startsWith('-c')) return undefined;
     if (a === '-C' || a === '--git-dir' || a === '--work-tree' || a === '--namespace') {
+      // Another repository's config (core.fsmonitor, textconv, a pager) can run programs, so a directory outside
+      // the cwd makes any git command unknown. A subdirectory of the cwd only moves within this repository.
+      if (a !== '--namespace' && !isLocalTarget(args[i + 1] ?? '')) return undefined;
       elsewhere = true;
       i += 2;
     } else if (a.startsWith('--git-dir=') || a.startsWith('--work-tree=')) {
+      if (!isLocalTarget(a.slice(a.indexOf('=') + 1))) return undefined;
       elsewhere = true;
       i += 1;
     } else if (a === '--no-pager' || a === '-P' || a === '--bare') i += 1;
@@ -383,8 +418,12 @@ function classifyGitSubcommand(sub: string, rest: string[]): RiskTier {
       return 'destructive'; // discards uncommitted changes
     case 'switch':
       return hasFlag(rest, '--discard-changes', '--force') || hasShortFlag(rest, 'f') ? 'destructive' : 'writes-local';
-    case 'checkout':
-      return rest.includes('--') || rest.includes('.') || hasFlag(rest, '--force') || hasShortFlag(rest, 'f') ? 'destructive' : 'writes-local';
+    case 'checkout': {
+      if (rest.includes('--') || rest.includes('.') || hasFlag(rest, '--force') || hasShortFlag(rest, 'f')) return 'destructive';
+      // `git checkout <rev> <path>…` overwrites those paths with the revision's content, discarding changes.
+      const words = rest.filter((a, i) => !a.startsWith('-') && !['-b', '-B', '--orphan'].includes(rest[i - 1] ?? ''));
+      return words.length > 1 ? 'destructive' : 'writes-local';
+    }
     case 'branch':
       if (hasFlag(rest, '--delete') || hasShortFlag(rest, 'd') || hasShortFlag(rest, 'D') || hasFlag(rest, '--force') || hasShortFlag(rest, 'f')) return 'destructive';
       return rest.every((a) => a === '-a' || a === '-r' || a === '-v' || a === '-vv' || a === '--list' || a === '--all' || a === '--show-current') ? 'read-only' : 'writes-local';
@@ -399,7 +438,10 @@ function classifyGitSubcommand(sub: string, rest: string[]): RiskTier {
       return rest.length === 0 || rest[0] === 'show' || rest[0] === 'exists' ? 'read-only' : 'unknown';
     case 'worktree':
       if (rest[0] === 'remove' || rest[0] === 'prune') return 'destructive';
-      return rest[0] === 'list' ? 'read-only' : 'writes-local';
+      if (rest[0] === 'list') return 'read-only';
+      // `worktree add <path>`: the new tree must stay inside the cwd.
+      if (rest[0] === 'add') return writesTo(operands(rest.slice(1)).slice(0, 1));
+      return 'unknown';
     case 'remote':
       return rest.length === 0 || (rest.length === 1 && rest[0] === '-v') ? 'read-only' : 'writes-local';
     case 'config':

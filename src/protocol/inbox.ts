@@ -22,6 +22,28 @@ export interface InboxDetail {
   cwd?: string;
   tool?: string;
   text?: string;
+  /**
+   * Set when any field was cut to a length limit. A UI must say so, and an approval flow must never present a
+   * truncated command as the whole command.
+   */
+  truncated?: true;
+}
+
+const DETAIL_TEXT_KEYS = ['command', 'cwd', 'tool', 'text'] as const;
+
+/** Cuts each detail field to `max` characters, setting `truncated` if anything was cut. */
+export function shortenInboxDetail(detail: InboxDetail | undefined, max: number): InboxDetail | undefined {
+  if (detail === undefined) return undefined;
+  const out: InboxDetail = {};
+  let cut = detail.truncated === true;
+  for (const key of DETAIL_TEXT_KEYS) {
+    const value = detail[key];
+    if (value === undefined) continue;
+    if (value.length > max) cut = true;
+    out[key] = value.slice(0, max);
+  }
+  if (cut) out.truncated = true;
+  return out;
 }
 
 export interface InboxResolution {
@@ -139,18 +161,19 @@ const iso = (ms: number) => new Date(ms).toISOString();
 function cleanDetail(detail: InboxDetail | undefined): InboxDetail | undefined {
   if (detail === undefined) return undefined;
   const out: InboxDetail = {};
-  for (const key of ['command', 'cwd', 'tool'] as const) {
+  let cut = detail.truncated === true;
+  for (const key of DETAIL_TEXT_KEYS) {
     const value = detail[key];
-    if (typeof value === 'string') {
-      const text = cleanText(value, INBOX_LIMITS.maxDetailChars);
-      if (text !== '') out[key] = text;
-    }
+    if (typeof value !== 'string') continue;
+    // Clean without a limit, then cut, so we know whether anything was lost.
+    const cleaned = key === 'text' ? cleanText(value, value.length, { multiline: true }).trim() : cleanText(value, value.length);
+    if (cleaned.length > INBOX_LIMITS.maxDetailChars) cut = true;
+    const text = cleaned.slice(0, INBOX_LIMITS.maxDetailChars);
+    if (text !== '') out[key] = text;
   }
-  if (typeof detail.text === 'string') {
-    const text = cleanText(detail.text, INBOX_LIMITS.maxDetailChars, { multiline: true }).trim();
-    if (text !== '') out.text = text;
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
+  if (Object.keys(out).length === 0) return undefined;
+  if (cut) out.truncated = true;
+  return out;
 }
 
 function cleanRequestId(value: string | undefined): string | undefined {
@@ -158,18 +181,8 @@ function cleanRequestId(value: string | undefined): string | undefined {
   return /^[A-Za-z0-9_.:-]{1,128}$/.test(value) ? value : undefined;
 }
 
-function shortenDetail(detail: InboxDetail | undefined): InboxDetail | undefined {
-  if (detail === undefined) return undefined;
-  const out: InboxDetail = {};
-  for (const key of ['command', 'cwd', 'tool', 'text'] as const) {
-    const value = detail[key];
-    if (value !== undefined) out[key] = value.slice(0, INBOX_LIMITS.maxResolvedDetailChars);
-  }
-  return out;
-}
-
 function resolve(item: InboxItem, outcome: ResolutionOutcome, via: ResolvedVia, principal: string, now: number): InboxItem {
-  const detail = shortenDetail(item.detail);
+  const detail = shortenInboxDetail(item.detail, INBOX_LIMITS.maxResolvedDetailChars);
   const next: InboxItem = { ...item, stale: false, resolution: { outcome, resolvedBy: { principal, via }, at: iso(now) } };
   if (detail === undefined) delete next.detail;
   else next.detail = detail;
@@ -429,10 +442,11 @@ export function sanitizeInboxItem(raw: unknown): InboxItem | undefined {
   if (agentRequestId !== undefined) item.agentRequestId = agentRequestId;
   if (isRecord(raw.detail)) {
     const source: InboxDetail = {};
-    for (const key of ['command', 'cwd', 'tool', 'text'] as const) {
+    for (const key of DETAIL_TEXT_KEYS) {
       const value = raw.detail[key];
       if (typeof value === 'string') source[key] = value;
     }
+    if (raw.detail.truncated === true) source.truncated = true;
     const detail = cleanDetail(source);
     if (detail !== undefined) item.detail = detail;
   }

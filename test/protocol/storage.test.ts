@@ -113,7 +113,7 @@ describe('fitInboxFile', () => {
 
   it('keeps a file that fits as it is', () => {
     const file = { schemaVersion: 1 as const, lifecycle: {}, items: [item(1, false)] };
-    assert.deepEqual(fitInboxFile(file), { file, droppedResolved: 0, shortened: 0, droppedOpen: 0 });
+    assert.deepEqual(fitInboxFile(file), { file, droppedResolved: 0, shortened: 0, droppedOpen: 0, fits: true });
   });
 
   it('drops the oldest resolved items first, so the file always loads back', () => {
@@ -127,11 +127,39 @@ describe('fitInboxFile', () => {
     assert.ok(loaded.ok);
   });
 
-  it('shortens, then drops, open items only when nothing else is left', () => {
-    const items = Array.from({ length: 2000 }, (_, n) => item(n, false));
-    const { file, shortened } = fitInboxFile({ schemaVersion: 1, lifecycle: {}, items }, 512 * 1024);
-    assert.ok(shortened > 0);
-    assert.ok(serializeStoredFile(file).length <= 512 * 1024);
+  it('shortens open details and marks them truncated before dropping any open item', () => {
+    const items = Array.from({ length: 200 }, (_, n) => item(n, false));
+    const { file, shortened, droppedOpen, fits } = fitInboxFile({ schemaVersion: 1, lifecycle: {}, items }, 200 * 1024);
+    assert.equal(shortened, 200);
+    assert.equal(droppedOpen, 0);
+    assert.ok(fits);
+    assert.ok(file.items.every((i) => i.detail?.truncated === true && i.detail.text?.length === 512));
+    const loaded = loadInboxFile(serializeStoredFile(file));
+    assert.ok(loaded.ok && loaded.value.items.every((i) => i.detail?.truncated === true), 'the flag survives a reload');
+  });
+
+  it('drops open items from the fullest session first, never a session\'s only open permission', () => {
+    const S2 = 's_01JH000000000000000000000B';
+    const S3 = 's_01JH000000000000000000000C';
+    const items = [
+      ...Array.from({ length: 300 }, (_, n) => ({ ...item(n, false), sessionId: S1 })),
+      ...Array.from({ length: 20 }, (_, n) => ({ ...item(1000 + n, false), sessionId: S2 })),
+      { ...item(5000, false), sessionId: S3, kind: 'permission' as const },
+    ];
+    const { file, droppedOpen, fits } = fitInboxFile({ schemaVersion: 1, lifecycle: {}, items }, 100 * 1024);
+    assert.ok(fits);
+    assert.ok(droppedOpen > 0);
+    const count = (sid: string) => file.items.filter((i) => i.sessionId === sid).length;
+    assert.equal(count(S2), 20, 'the smaller session keeps everything');
+    assert.equal(count(S3), 1, 'the only permission stays');
+    assert.ok(count(S1) < 300);
+  });
+
+  it('reports fits: false when only protected items are left', () => {
+    const items = Array.from({ length: 30 }, (_, n) => ({ ...item(n, false), sessionId: `s_01JH${String(n).padStart(22, '0')}`, kind: 'permission' as const }));
+    const result = fitInboxFile({ schemaVersion: 1, lifecycle: {}, items }, 1024);
+    assert.equal(result.fits, false);
+    assert.equal(result.file.items.length, 30);
   });
 });
 

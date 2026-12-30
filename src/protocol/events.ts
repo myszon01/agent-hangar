@@ -64,7 +64,7 @@ export const SSE_EVENT_VERSION = 1;
 
 export const SSE_EVENT_TYPES = [
   'session.created', 'session.updated', 'session.exited', 'session.removed', 'attention.changed', 'inbox.created',
-  'inbox.updated', 'groups.changed', 'settings.changed', 'packs.changed', 'reset',
+  'inbox.updated', 'groups.changed', 'settings.changed', 'packs.changed', 'warning', 'reset',
 ] as const;
 export type SseEventType = (typeof SSE_EVENT_TYPES)[number];
 

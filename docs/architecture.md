@@ -366,7 +366,10 @@ coordinator instance), the `instanceId` it belongs to and a body version `v` (`S
 line is `<instanceId>:<id>`, so `Last-Event-ID` names both:
 
 `session.created | session.updated | session.exited | session.removed | attention.changed | inbox.created |
-inbox.updated | groups.changed | settings.changed | packs.changed | reset`
+inbox.updated | groups.changed | settings.changed | packs.changed | warning | reset`
+
+`warning` carries a short code and message for something the user should know about but that isn't tied to a
+session, such as open inbox items dropped to keep `inbox.json` loadable (it is also logged).
 
 The coordinator keeps the last 1,000 events in memory. On reconnect the client sends `Last-Event-ID`; if the ID
 is from another instance or older than the buffer, the server sends a single `reset` and the client refetches
@@ -549,6 +552,8 @@ Rules:
 - At most 50 open items per session: further events are dropped, so a flood of forged events can't grow memory.
   At most 200 resolved items per session (the oldest go first), pruned on every transition along with those
   older than seven days. Resolved items keep 512 characters of detail.
+- A detail field cut to a length limit marks the detail `truncated: true`. The UI says so, and an approval flow
+  never shows a truncated command as the whole command.
 - A second open item with the same `agentRequestId` is refused: the first one wins, so a forged event can't
   shadow the item a decision (6.9) will be matched against.
 - A fallback signal within 2 s *after* a hook item is the same event seen twice and adds nothing.
@@ -729,7 +734,10 @@ failure yields `unknown`. In particular `unknown` covers:
 
 - any environment prefix except `CI`, `NODE_ENV`, `FORCE_COLOR`, `NO_COLOR`, `TZ`, `LANG` and `LC_ALL` with plain
   values (`GIT_PAGER=…`, `LD_PRELOAD=…` and `PATH=…` change what runs);
-- a write whose target isn't a relative path without `..`, `~`, `$` or globs;
+- a write whose target isn't a relative path without `..`, `~`, `$` or globs, counting option values that carry
+  a path (`-t <dir>`, `-t<dir>`, `--target-directory=<dir>`, any `--opt=value`);
+- `git -C`, `--git-dir` or `--work-tree` pointing outside the cwd (another repository's config can run
+  programs), and `git worktree add` outside it;
 - anything that runs scripts or a configured program: `npm install`/`run`/`test` and the like, `make`, linters
   and formatters with JS configs, `git -c`, `git --config-env`, `git rebase -x`, `git bisect run`, `git grep -O`,
   `--output`, `--ext-diff`, `fd -x` and `rg --pre`.
@@ -832,7 +840,9 @@ lifecycle state per session), `tokens/credentials.json`, `tokens/control` and `t
 sanitise: unknown keys dropped, wrong types replaced by defaults, oversized files (> 5 MiB) refused with a
 backup kept as `<file>.corrupt-<time>`. `schemaVersion` must be an integer from 1 to the current version; only
 the hand-written `config/settings.json` may omit it. Before each write, `inbox.json` is fitted under 4 MiB
-(oldest resolved items first, then shortened details, then the oldest open items), so it always loads back. A file with a newer `schemaVersion` than this build knows is refused the
+(oldest resolved items first; then open details shortened and marked `truncated`; as a last resort open items,
+oldest first from the session with the most, never a session's only open permission), so it always loads back.
+Dropping an open item is logged and sent as a `warning` event. A file with a newer `schemaVersion` than this build knows is refused the
 same way, never downgraded. A session read back as `running` becomes `lost` until the host confirms it, and a
 persisted `running` lifecycle state becomes `unknown`. The sanitisers are in `src/protocol/storage.ts`.
 

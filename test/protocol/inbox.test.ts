@@ -228,6 +228,15 @@ describe('review fixes (PR #2)', () => {
     assert.deepEqual(byKind, { review: 'accepted', question: 'superseded' });
   });
 
+  it('marks a detail cut to the length limit as truncated', () => {
+    const h = harness();
+    const long = h.apply({ type: 'permission', title: 'p', detail: { command: 'x'.repeat(INBOX_LIMITS.maxDetailChars + 10) } }).created[0]!;
+    assert.equal(long.detail?.truncated, true);
+    assert.equal(long.detail?.command?.length, INBOX_LIMITS.maxDetailChars);
+    const short = h.apply({ type: 'question', title: 'q', detail: { text: 'fine' } }).created[0]!;
+    assert.equal(short.detail?.truncated, undefined);
+  });
+
   it('resolveItem refuses reserved kinds and expired items', () => {
     const base = { sessionId: SID, title: 't', risk: 'unknown' as const, confidence: 'hook' as const, createdAt: '2026-12-30T10:00:00.000Z', stale: false };
     const state: SessionInboxState = {

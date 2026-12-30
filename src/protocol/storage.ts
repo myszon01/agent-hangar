@@ -6,7 +6,7 @@
 
 import { cleanLabel, isIsoTime, isRecord, parseJsonStrict } from './json.ts';
 import { isGroupId, isHostId, isSessionId } from './ids.ts';
-import { sanitizeInboxItem, type InboxItem, type LifecycleState } from './inbox.ts';
+import { sanitizeInboxItem, shortenInboxDetail, type InboxItem, type LifecycleState } from './inbox.ts';
 import { sanitizeGroupModel, type GroupModel } from './groups.ts';
 import { sanitizeSettingsLayer, type SettingsLayer } from './settings.ts';
 import {
@@ -170,50 +170,74 @@ export function loadInboxFile(raw: string): LoadResult<InboxFile> {
   return { ok: true, value: { schemaVersion: 1, lifecycle, items }, dropped };
 }
 
+export interface FitInboxResult {
+  file: InboxFile;
+  droppedResolved: number;
+  /** Open items whose detail was shortened (they are marked `detail.truncated`). */
+  shortened: number;
+  /** Open items dropped. When this is above zero the coordinator logs it and emits a `warning` SSE event. */
+  droppedOpen: number;
+  /** False if the file is still above the limit: every remaining item is protected (see below). */
+  fits: boolean;
+}
+
 /**
- * Fits inbox.json under maxInboxWriteBytes before a write: first drops the oldest resolved items, then shortens
- * the detail of open items, and only then drops the oldest open items. The per-session caps in inbox.ts make
- * the later steps rare, but without this an oversized file would be refused on the next start and the whole
- * inbox lost.
+ * Fits inbox.json under maxInboxWriteBytes before a write, so it always loads back on the next start:
+ *
+ * 1. drop the oldest resolved items;
+ * 2. shorten the detail of open items to 512 characters, marking them `truncated`;
+ * 3. as a last resort, drop open items, oldest first, from the session with the most open items, but never a
+ *    session's only open permission (the one thing an agent is blocked on).
+ *
+ * The per-session caps in inbox.ts make step 3 need about 30 full sessions, so it is rare.
  */
-export function fitInboxFile(file: InboxFile, maxBytes: number = STORAGE_LIMITS.maxInboxWriteBytes): { file: InboxFile; droppedResolved: number; shortened: number; droppedOpen: number } {
+export function fitInboxFile(file: InboxFile, maxBytes: number = STORAGE_LIMITS.maxInboxWriteBytes): FitInboxResult {
   const size = (f: InboxFile) => utf8ByteLength(serializeStoredFile(f));
   let items = file.items.slice();
   const result = { droppedResolved: 0, shortened: 0, droppedOpen: 0 };
   const fits = () => size({ ...file, items }) <= maxBytes;
-  if (fits()) return { file: { ...file, items }, ...result };
+  const done = (): FitInboxResult => ({ file: { ...file, items }, ...result, fits: fits() });
+  if (fits()) return done();
 
-  const byAge = (a: InboxItem, b: InboxItem) => {
-    const at = (i: InboxItem) => i.resolution?.at ?? i.createdAt;
-    return at(a) < at(b) ? -1 : at(a) > at(b) ? 1 : 0;
-  };
-  // Drop in chunks, re-measuring, so a large file costs a few serialisations rather than one per item.
-  const dropOldest = (select: (i: InboxItem) => boolean) => {
-    let dropped = 0;
-    while (!fits()) {
-      const candidates = items.filter(select).sort(byAge);
-      if (candidates.length === 0) break;
-      const chunk = new Set(candidates.slice(0, Math.max(1, Math.ceil(candidates.length / 8))).map((i) => i.id));
-      items = items.filter((i) => !chunk.has(i.id));
-      dropped += chunk.size;
-    }
-    return dropped;
-  };
-  result.droppedResolved = dropOldest((i) => i.resolution !== undefined);
-  if (!fits()) {
-    items = items.map((i) => {
-      if (i.detail === undefined) return i;
-      result.shortened++;
-      const detail: NonNullable<InboxItem['detail']> = {};
-      for (const key of ['command', 'cwd', 'tool', 'text'] as const) {
-        const value = i.detail[key];
-        if (value !== undefined) detail[key] = value.slice(0, 512);
-      }
-      return { ...i, detail };
-    });
+  const age = (i: InboxItem) => i.resolution?.at ?? i.createdAt;
+  const byAge = (a: InboxItem, b: InboxItem) => (age(a) < age(b) ? -1 : age(a) > age(b) ? 1 : 0);
+
+  // 1. Resolved items, in chunks with a re-measure, so a large file costs a few serialisations.
+  while (!fits()) {
+    const resolved = items.filter((i) => i.resolution !== undefined).sort(byAge);
+    if (resolved.length === 0) break;
+    const chunk = new Set(resolved.slice(0, Math.max(1, Math.ceil(resolved.length / 8))).map((i) => i.id));
+    items = items.filter((i) => !chunk.has(i.id));
+    result.droppedResolved += chunk.size;
   }
-  result.droppedOpen = dropOldest(() => true);
-  return { file: { ...file, items }, ...result };
+  if (fits()) return done();
+
+  // 2. Shorten open details.
+  items = items.map((i) => {
+    const detail = shortenInboxDetail(i.detail, 512);
+    if (detail === undefined) return i;
+    if (detail.truncated === true && i.detail?.truncated !== true) result.shortened++;
+    return { ...i, detail };
+  });
+
+  // 3. Open items from the fullest session, never a session's only open permission.
+  while (!fits()) {
+    const open = items.filter((i) => i.resolution === undefined);
+    const bySession = new Map<string, InboxItem[]>();
+    for (const item of open) bySession.set(item.sessionId, [...(bySession.get(item.sessionId) ?? []), item]);
+    const droppable = (list: InboxItem[]) => {
+      const permissions = list.filter((i) => i.kind === 'permission');
+      return list.filter((i) => !(i.kind === 'permission' && permissions.length === 1));
+    };
+    const fullest = [...bySession.values()]
+      .filter((list) => droppable(list).length > 0)
+      .sort((a, b) => b.length - a.length || (a[0]!.sessionId < b[0]!.sessionId ? -1 : 1))[0];
+    if (fullest === undefined) break;
+    const victim = droppable(fullest).sort(byAge)[0]!;
+    items = items.filter((i) => i.id !== victim.id);
+    result.droppedOpen++;
+  }
+  return done();
 }
 
 /** Serialises a file for an atomic write. Stable key order keeps diffs of the state directory readable. */
