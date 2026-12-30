@@ -340,7 +340,7 @@ export function withVersionsLock<T>(paths: HangarPaths, fn: () => T, waitMs: num
       writeFileSync(lock, token, { flag: 'wx', mode: 0o600 });
       break;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      if (!isBusy(error)) throw error;
     }
     if (lockIsStale(lock)) {
       try {
@@ -348,6 +348,7 @@ export function withVersionsLock<T>(paths: HangarPaths, fn: () => T, waitMs: num
       } catch {
         // Someone else cleared it first.
       }
+      sleepSync(1);
       continue;
     }
     if (Date.now() > deadline) throw new VersionInstallError(`timed out waiting for ${lock}`);
@@ -356,10 +357,28 @@ export function withVersionsLock<T>(paths: HangarPaths, fn: () => T, waitMs: num
   try {
     return fn();
   } finally {
+    releaseLock(lock, token);
+  }
+}
+
+/**
+ * EEXIST: someone holds the lock. On Windows a file that another process is deleting, or has open, also refuses
+ * to be created or deleted for a moment (EPERM, EACCES, EBUSY).
+ */
+function isBusy(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'EEXIST' || (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'));
+}
+
+function releaseLock(lock: string, token: string): void {
+  for (let attempt = 0; attempt < 100; attempt++) {
     try {
-      if (readFileSync(lock, 'utf8') === token) unlinkSync(lock);
-    } catch {
-      // Already gone.
+      if (readFileSync(lock, 'utf8') !== token) return; // taken over as stale: not ours to delete
+      unlinkSync(lock);
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' || !isBusy(error)) return;
+      sleepSync(10);
     }
   }
 }

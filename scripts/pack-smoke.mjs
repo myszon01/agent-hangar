@@ -3,7 +3,7 @@
 // so CI proves what a user of `npx agent-hangar` gets (bin target, Windows .cmd shim, realpath check), including
 // the exact dependency versions from npm-shrinkwrap.json and a PTY module that loads and spawns.
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -88,5 +88,20 @@ try {
   if (out !== version) throw new Error(`installed bin printed "${out}", expected "${version}"`);
   console.log(`pack smoke test passed: ${packed[0].filename}, ${files.length} files, bin prints ${out}`);
 } finally {
-  rmSync(work, { recursive: true, force: true });
+  // Installed copies are read-only, directories included; make them writable again so they can be removed.
+  const unlock = (dir) => {
+    chmodSync(dir, 0o755);
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      const stat = lstatSync(p);
+      if (stat.isDirectory()) unlock(p);
+      else if (stat.isFile()) chmodSync(p, 0o644);
+    }
+  };
+  try {
+    unlock(work);
+  } catch {
+    // Best effort.
+  }
+  rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
