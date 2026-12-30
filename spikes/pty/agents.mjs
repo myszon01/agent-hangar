@@ -114,6 +114,15 @@ for (const file of fired) {
     keys = 'unparsed';
   }
   emit('hook-fired', { file, event: record.event, sessionEnv: record.env.AGENT_HANGAR_SESSION_ID, payloadKeys: keys, stdinBytes: record.stdin.length });
+  // The payload as a contract-test fixture, with machine paths replaced by placeholders.
+  const scrub = (text) => {
+    let out = text;
+    for (const [path, name] of [[fakeHome, '<home>'], [dir, '<cwd>']]) {
+      for (const form of [path, JSON.stringify(path).slice(1, -1), path.replace(/\\/g, '/')]) out = out.split(form).join(name);
+    }
+    return out;
+  };
+  emit('fixture', { event: record.event, payload: scrub(record.stdin) });
 }
 emit('hooks-summary', { fired: fired.length });
 process.exit(0);

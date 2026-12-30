@@ -24,7 +24,7 @@ if (results.length > 0) {
 }
 if (agents.length > 0) {
   md += `\n### Agents on ${agents[0].platform}, Node ${agents[0].node}\n\n`;
-  for (const a of agents) {
+  for (const a of agents.filter((x) => x.kind !== 'fixture')) {
     const rest = { ...a };
     for (const key of ['kind', 'platform', 'node']) delete rest[key];
     const kind = a.kind;
