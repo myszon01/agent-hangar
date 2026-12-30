@@ -1,0 +1,49 @@
+{
+  "name": "agent-hangar",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Run, watch and steer real terminal coding agents (Claude Code, Codex, OpenCode, pi) from one local dashboard.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/myszon01/agent-hangar.git"
+  },
+  "bin": {
+    "agent-hangar": "dist/cli/main.js"
+  },
+  "files": [
+    "dist",
+    "docs",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "eslint .",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "check": "npm run lint && npm run typecheck && npm test && npm run build",
+    "dev": "node src/cli/main.ts"
+  },
+  "keywords": [
+    "agents",
+    "terminal",
+    "claude-code",
+    "codex",
+    "opencode",
+    "pi",
+    "xterm",
+    "dashboard"
+  ],
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.5",
+    "eslint": "^10.17.0",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.79.0"
+  }
+}
