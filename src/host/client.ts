@@ -40,7 +40,23 @@ export class HostRequestError extends Error {
 
 export class HostHandshakeError extends Error {
   override name = 'HostHandshakeError';
+  /** True when trying again may work (the host closed or didn't answer in time), false for a wrong proof. */
+  readonly retryable: boolean;
+  constructor(message: string, retryable = false) {
+    super(message);
+    this.retryable = retryable;
+  }
 }
+
+export interface HostConnectOptions {
+  /** How long to keep retrying a handshake the host closed or didn't finish (it may be busy with others). */
+  retryMs?: number;
+  /** A request not answered within this is rejected. */
+  requestTimeoutMs?: number;
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_RETRY_MS = 5_000;
 
 export interface HostClientEvents {
   data: [OutputChunk];
@@ -56,15 +72,35 @@ export class HostClient extends EventEmitter<HostClientEvents> {
   readonly #socket: Socket;
   readonly #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   #nextId = 1;
+  readonly #requestTimeoutMs: number;
 
-  private constructor(socket: Socket, hostInstanceId: string) {
+  private constructor(socket: Socket, hostInstanceId: string, requestTimeoutMs: number) {
     super();
     this.#socket = socket;
     this.hostInstanceId = hostInstanceId;
+    this.#requestTimeoutMs = requestTimeoutMs;
   }
 
-  /** Connects and runs the handshake. Rejects if the host doesn't prove it holds the secret within 2 s. */
-  static connect(endpoint: string, secret: Buffer): Promise<HostClient> {
+  /**
+   * Connects and runs the handshake, retrying with backoff while the host closes the handshake or doesn't finish
+   * it (it closes its oldest pending handshake when too many are open). A host that fails to prove it holds the
+   * secret, or speaks another protocol, is refused at once.
+   */
+  static async connect(endpoint: string, secret: Buffer, options: HostConnectOptions = {}): Promise<HostClient> {
+    const deadline = Date.now() + (options.retryMs ?? DEFAULT_RETRY_MS);
+    let delay = 50;
+    for (;;) {
+      try {
+        return await HostClient.#connectOnce(endpoint, secret, options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+      } catch (error) {
+        if (!(error instanceof HostHandshakeError) || !error.retryable || Date.now() + delay > deadline) throw error;
+        await new Promise((r) => setTimeout(r, delay));
+        delay = Math.min(delay * 2, 1000);
+      }
+    }
+  }
+
+  static #connectOnce(endpoint: string, secret: Buffer, requestTimeoutMs: number): Promise<HostClient> {
     return new Promise((resolve, reject) => {
       const socket = connect(endpoint);
       const decoder = new FrameDecoder();
@@ -76,7 +112,7 @@ export class HostClient extends EventEmitter<HostClientEvents> {
         socket.destroy();
         reject(error);
       };
-      const timer = setTimeout(() => fail(new HostHandshakeError('the host did not complete the handshake in time')), HOST_LIMITS.handshakeTimeoutMs);
+      const timer = setTimeout(() => fail(new HostHandshakeError('the host did not complete the handshake in time', true)), HOST_LIMITS.handshakeTimeoutMs);
       socket.once('error', (error) => {
         if (client === undefined) fail(error);
       });
@@ -108,14 +144,14 @@ export class HostClient extends EventEmitter<HostClientEvents> {
           const given = Buffer.from(welcome.value.proof, 'hex');
           if (given.length !== expected.length || !timingSafeEqual(given, expected)) return fail(new HostHandshakeError('the host failed to prove it holds the secret'));
           clearTimeout(timer);
-          client = new HostClient(socket, welcome.value.hostInstanceId);
+          client = new HostClient(socket, welcome.value.hostInstanceId, requestTimeoutMs);
           socket.on('close', () => client!.#closed());
           socket.on('error', () => socket.destroy());
           resolve(client);
         }
       });
       socket.once('close', () => {
-        if (client === undefined) fail(new HostHandshakeError('the host closed the connection during the handshake'));
+        if (client === undefined) fail(new HostHandshakeError('the host closed the connection during the handshake', true));
       });
     });
   }
@@ -157,7 +193,15 @@ export class HostClient extends EventEmitter<HostClientEvents> {
     if (this.#socket.destroyed) return Promise.reject(new Error('connection to the session host closed'));
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (!this.#pending.delete(id)) return;
+        reject(new Error(`the session host did not answer ${request.op} within ${this.#requestTimeoutMs} ms`));
+      }, this.#requestTimeoutMs);
+      timer.unref();
+      this.#pending.set(id, {
+        resolve: (value) => (clearTimeout(timer), resolve(value)),
+        reject: (error) => (clearTimeout(timer), reject(error)),
+      });
       this.#socket.write(encodeJsonFrame({ t: 'req', id, ...request }));
     });
   }

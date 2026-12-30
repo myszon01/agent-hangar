@@ -19,6 +19,7 @@ import {
   makeId,
   parseHello,
   parseHostRequest,
+  requestIdOf,
   type AttachResult,
   type HostErrorCode,
   type HostInfo,
@@ -180,12 +181,10 @@ export class HostServer {
   // Connections and the handshake
 
   #accept(socket: Socket): void {
-    // Few handshakes at a time: an unauthenticated peer can only cost a small, bounded amount.
-    const pending = [...this.#connections].filter((c) => !c.authed).length;
-    if (pending >= HOST_LIMITS.maxPendingHandshakes) {
-      socket.destroy();
-      return;
-    }
+    // Few handshakes at a time: an unauthenticated peer can only cost a small, bounded amount. The oldest pending
+    // one is closed to make room, so silent peers can delay the coordinator by one connect, not lock it out.
+    const pending = [...this.#connections].filter((c) => !c.authed);
+    if (pending.length >= HOST_LIMITS.maxPendingHandshakes) pending[0]!.socket.destroy();
     const conn: Connection = { socket, authed: false, subscriptions: new Set() };
     this.#connections.add(conn);
     const decoder = new FrameDecoder(HOST_LIMITS.maxHandshakeFrameBytes);
@@ -200,6 +199,23 @@ export class HostServer {
     this.#send(conn, { t: 'challenge', protocol: HOST_PROTOCOL, hostNonce });
 
     socket.on('data', (chunk: Buffer) => {
+      try {
+        this.#onSocketData(conn, decoder, hostNonce, timer, chunk);
+      } catch (error) {
+        // A bug in one connection's handling closes that connection only.
+        try {
+          this.#options.log(`error handling a connection (closed): ${error instanceof Error ? error.message : String(error)}`);
+        } catch {
+          // Logging failed too; closing is still right.
+        }
+        socket.destroy();
+      }
+    });
+  }
+
+  #onSocketData(conn: Connection, decoder: FrameDecoder, hostNonce: string, timer: ReturnType<typeof setTimeout>, chunk: Buffer): void {
+    const socket = conn.socket;
+    {
       const decoded = decoder.push(chunk);
       if (!decoded.ok) {
         socket.destroy();
@@ -228,7 +244,7 @@ export class HostServer {
         }
         this.#onRequest(conn, frame.payload);
       }
-    });
+    }
   }
 
   #forgetConnection(conn: Connection): void {
@@ -265,7 +281,13 @@ export class HostServer {
   #onRequest(conn: Connection, payload: Uint8Array): void {
     const parsed = parseHostRequest(payload);
     if (!parsed.ok) {
-      // A request we can't parse has no trustworthy ID to answer; the protocol is broken, so close.
+      const id = requestIdOf(payload);
+      if (id !== undefined) {
+        // A well-formed request with bad arguments: answer it and keep the connection and its subscriptions.
+        this.#send(conn, { t: 'res', id, ok: false, error: { code: 'bad_request', message: parsed.reason } });
+        return;
+      }
+      // No trustworthy ID to answer: the protocol is broken, so close.
       this.#options.log(`bad request (${parsed.reason}); connection closed`);
       conn.socket.destroy();
       return;

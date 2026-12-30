@@ -81,7 +81,9 @@ describe('handshake', () => {
   });
 
   it('closes on a client with the wrong secret', async () => {
-    await assert.rejects(HostClient.connect(endpoint, randomBytes(32)), HostHandshakeError);
+    const started = Date.now();
+    await assert.rejects(HostClient.connect(endpoint, randomBytes(32), { retryMs: 0 }), HostHandshakeError);
+    assert.ok(Date.now() - started < 1500);
   });
 
   it('client refuses an impostor that cannot prove the secret', async () => {
@@ -90,7 +92,7 @@ describe('handshake', () => {
     await impostor.listen(other);
     try {
       // The impostor closes us (our proof doesn't match its secret) before it could answer; either way we refuse.
-      await assert.rejects(HostClient.connect(other, secret));
+      await assert.rejects(HostClient.connect(other, secret, { retryMs: 0 }));
     } finally {
       await impostor.close();
     }
@@ -210,11 +212,63 @@ describe('sessions', () => {
     assert.equal(backend.processes[0]!.signals.length, 1);
   });
 
-  it('closes a client that sends a malformed request after a valid handshake', async () => {
+  it('answers a malformed request that has an ID with bad_request and keeps the connection', async () => {
+    const c = await client();
+    const { hostId } = await c.spawn(spawnReq);
+    await c.attach(hostId, 0);
+    const s = await rawHandshake(endpoint, secret);
+    const decoder = new FrameDecoder();
+    const answer = new Promise<unknown>((resolve) => {
+      s.on('data', (d: Buffer) => {
+        const r = decoder.push(d);
+        if (r.ok && r.frames.length > 0) resolve(JSON.parse(new TextDecoder().decode(r.frames[0]!.payload)));
+      });
+    });
+    s.write(encodeJsonFrame({ t: 'req', id: 7, op: 'spawn', argv: [''], cwd: CWD, env: {}, cols: 80, rows: 24 } as never));
+    assert.deepEqual(await answer, { t: 'res', id: 7, ok: false, error: { code: 'bad_request', message: 'bad_argv' } });
+    assert.equal(s.destroyed, false);
+    // The typed client's spawn validation failure doesn't cost it its subscriptions either.
+    await assert.rejects(c.spawn({ ...spawnReq, env: { 'A=B': 'x' } }), (e: HostRequestError) => e.code === 'bad_request');
+    const chunks: OutputChunk[] = [];
+    c.on('data', (chunk) => chunks.push(chunk));
+    backend.processes[0]!.emit('still here');
+    await tick();
+    assert.equal(text(chunks), 'still here');
+    s.destroy();
+  });
+
+  it('closes a connection that sends a request with no usable ID', async () => {
     const s = await rawHandshake(endpoint, secret);
     const closed = new Promise((resolve) => s.once('close', resolve));
-    s.write(encodeJsonFrame({ t: 'req', id: 1, op: 'list', extra: true } as never));
+    s.write(encodeJsonFrame({ t: 'req', op: 'list' } as never));
     await closed;
+  });
+
+  it('an exception while handling a connection closes that connection only', async () => {
+    let throwOnce = true;
+    const own = new HostServer({
+      backend,
+      secret,
+      log: (line) => {
+        if (throwOnce && line.startsWith('bad request')) {
+          throwOnce = false;
+          throw new Error('boom');
+        }
+      },
+    });
+    const at = freshEndpoint();
+    await own.listen(at);
+    try {
+      const good = await HostClient.connect(at, secret);
+      clients.push(good);
+      const s = await rawHandshake(at, secret);
+      const closed = new Promise((resolve) => s.once('close', resolve));
+      s.write(encodeJsonFrame({ t: 'req', op: 'list' } as never)); // logs "bad request", which throws
+      await closed;
+      assert.deepEqual(await good.list(), [], 'the host keeps serving others');
+    } finally {
+      await own.close();
+    }
   });
 
   it('info reports the copy, draining and counts; drain fires onDrained once the last session is forgotten', async () => {
@@ -238,6 +292,30 @@ describe('sessions', () => {
       await c.drain();
       await tick();
       assert.equal(drained, 1, 'reported once');
+    } finally {
+      await own.close();
+    }
+  });
+
+  it('draining works with the exited-session cap: evicted and forgotten sessions both count as gone', async () => {
+    let drained = 0;
+    const own = new HostServer({ backend, secret, maxSessions: 100, onDrained: () => drained++ });
+    const at = freshEndpoint();
+    await own.listen(at);
+    try {
+      const c = await HostClient.connect(at, secret);
+      clients.push(c);
+      const ids: string[] = [];
+      for (let i = 0; i < HOST_LIMITS.maxExitedSessions + 8; i++) ids.push((await c.spawn(spawnReq)).hostId);
+      await c.drain();
+      for (const proc of backend.processes.slice(-ids.length)) proc.exit({ exitCode: 0 });
+      await tick();
+      const kept = await c.list();
+      assert.equal(kept.length, HOST_LIMITS.maxExitedSessions, 'the oldest exited ones were evicted');
+      assert.equal(drained, 0);
+      for (const s of kept) await c.forget(s.hostId);
+      await tick();
+      assert.equal(drained, 1);
     } finally {
       await own.close();
     }
@@ -302,19 +380,51 @@ describe('limits from the security review of PR #4', () => {
     await c.attach(hostId, 0);
   });
 
-  it('caps connections still in the handshake', async () => {
-    const idle = Array.from({ length: HOST_LIMITS.maxPendingHandshakes }, () => connect(endpoint).on('error', () => {}));
+  it('caps connections still in the handshake by closing the oldest, so a real client gets in promptly', async () => {
+    const closedAt: number[] = [];
+    const idle = Array.from({ length: HOST_LIMITS.maxPendingHandshakes }, (_, i) =>
+      connect(endpoint)
+        .on('error', () => {})
+        .on('close', () => (closedAt[i] = Date.now()))
+        .resume(), // read, so the remote close is seen
+    );
     await new Promise((r) => setTimeout(r, 100));
     const started = Date.now();
-    const refused = await new Promise<boolean>((resolve) => {
-      const s = connect(endpoint);
-      s.on('error', () => {});
-      s.on('close', () => resolve(Date.now() - started < 1000));
-    });
-    assert.ok(refused, 'the extra connection is closed at once');
+    await client();
+    assert.ok(Date.now() - started < 1000, `took ${Date.now() - started} ms`);
+    await tick();
+    assert.ok(closedAt.some((t) => t !== undefined), 'a silent connection was closed to make room');
     for (const s of idle) s.destroy();
-    await new Promise((r) => setTimeout(r, 100));
-    await client(); // and a real client gets in again
+  });
+
+  it('the client times out a request the host never answers', async () => {
+    // A host that completes the handshake and then ignores requests.
+    const { createServer } = await import('node:net');
+    const at = freshEndpoint();
+    const silent = createServer((socket) => {
+      const hostNonce = randomBytes(32).toString('hex');
+      socket.write(encodeJsonFrame({ t: 'challenge', protocol: 'agent-hangar.host.v1', hostNonce }));
+      const decoder = new FrameDecoder();
+      socket.on('data', (d) => {
+        const r = decoder.push(d);
+        if (!r.ok) return;
+        for (const f of r.frames) {
+          const m = JSON.parse(new TextDecoder().decode(f.payload)) as { t: string; clientNonce?: string };
+          if (m.t !== 'hello') continue;
+          const proof = createHmac('sha256', secret).update(handshakeProofInput('host', hostNonce, m.clientNonce!)).digest('hex');
+          socket.write(encodeJsonFrame({ t: 'welcome', hostInstanceId: 'silent', proof }));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => silent.listen(at, resolve));
+    try {
+      const c = await HostClient.connect(at, secret, { requestTimeoutMs: 200 });
+      clients.push(c);
+      await assert.rejects(c.list(), /did not answer list/);
+    } finally {
+      for (const c of clients.splice(0)) c.close();
+      await new Promise((r) => silent.close(r));
+    }
   });
 
   it('closes a connection with a pre-handshake frame over the small limit', async () => {

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { PTY_WORKAROUND_VERSION } from '../../src/host/backends/pty.ts';
 import { parseEntryArgs } from '../../src/host/entry.ts';
 import { HostStartError, startHost } from '../../src/host/launch.ts';
 import { installVersion, packageCopyFiles } from '../../src/platform/versions.ts';
@@ -68,6 +69,10 @@ describe('parseEntryArgs', () => {
 describe('the session host from an installed copy', () => {
   it('starts detached, is found again, drains and shuts itself down', async () => {
     const copy = installVersion(paths, '0.0.0', packageCopyFiles({ distRoot: SRC }));
+    // The copy carries the PTY module's package.json, so the ConPTY workaround's version guard reads the
+    // copy's own version (src/host/backends/pty.ts).
+    const ptyPackage = JSON.parse(readFileSync(path.join(copy.dir, 'node_modules', '@homebridge', 'node-pty-prebuilt-multiarch', 'package.json'), 'utf8'));
+    assert.equal(ptyPackage.version, PTY_WORKAROUND_VERSION);
     const first = await startHost(paths, { hostEntry: copy.hostEntry, versionId: copy.id });
     assert.equal(first.started, true);
     pids.push(first.pid!);

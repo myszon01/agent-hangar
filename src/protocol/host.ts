@@ -347,6 +347,17 @@ function parseSpawn(r: Record<string, unknown>): ParseResult<SpawnRequest> {
 }
 
 /** Validates a request frame from the coordinator. Anything unexpected is refused; the host answers bad_request. */
+/**
+ * The request ID of a payload that didn't validate, if it has a usable one: the host then answers `bad_request`
+ * to that ID and keeps the connection (and its subscriptions), instead of closing it.
+ */
+export function requestIdOf(payload: Uint8Array): number | undefined {
+  const parsed = parsePayload(payload);
+  if (!parsed.ok || parsed.value['t'] !== 'req') return undefined;
+  const id = parsed.value['id'];
+  return isRequestId(id) ? id : undefined;
+}
+
 export function parseHostRequest(payload: Uint8Array): ParseResult<{ id: number; request: HostRequest }> {
   const parsed = parsePayload(payload);
   if (!parsed.ok) return parsed;

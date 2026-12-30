@@ -330,7 +330,9 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
   never gets a request.
 - **Framing**: length-prefixed frames: 4-byte big-endian length, 1-byte type (`0x01` JSON, `0x02` binary
   output), payload. Max frame 1 MiB; until the handshake completes, 4 KiB. At most 8 connections can be in the
-  handshake at once; more are closed at once. The decoder copies each byte once, so a frame sent in tiny pieces
+  handshake at once; a new one closes the oldest pending one, so silent peers can't lock the coordinator out.
+  The client retries a handshake the host closed or didn't finish, with backoff for up to 5 s, and gives each
+  request 30 s to be answered. The decoder copies each byte once, so a frame sent in tiny pieces
   costs linear time.
 - **Handshake (challenge-response)**: on connect the host sends `{"t":"challenge","protocol":…,"hostNonce":Nh}`.
   The client answers `{"t":"hello","role":"coordinator","clientNonce":Nc,"proof":P("coordinator")}`. The host
@@ -362,7 +364,9 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
   event. `attach` answers `{startOffset, endOffset, gap}` and then replays the buffer from `startOffset` as
   `data` frames, followed by live output. Errors carry a code: `unknown_session`, `not_running`,
   `spawn_failed`, `draining`, `too_many_sessions`, `backend_unavailable`, `internal`. A request that doesn't
-  validate has no trustworthy ID to answer, so the host closes the connection.
+  validate but carries a usable ID is answered with `bad_request` (the connection and its subscriptions stay);
+  one with no usable ID closes the connection. An exception while handling a connection closes that
+  connection only.
 - **Events**: `data` (binary frame: 1-byte host ID length, host ID, 8-byte big-endian offset, bytes, in chunks of
   at most 64 KiB), `exit` (`hostId`, `exitCode`, `signal`; sent to every connection, not only subscribers),
   `dropped` (a slow subscriber was unsubscribed, below), and later `bell` / `osc-notify` (fallback attention,
