@@ -48,6 +48,8 @@ Candidates: `node-pty@1.1.0` (upstream), `@homebridge/node-pty-prebuilt-multiarc
 
 `ok` everywhere unless listed. Node 24 and 26 gave the same results on every OS.
 
+Whether a candidate compiled is the probe's `compiled` check (a `build/Release` binary exists after install).
+
 | Candidate | Linux x64 | macOS arm64 | Windows x64 |
 |---|---|---|---|
 | `node-pty@1.1.0` | Compiles from source at install (8–12 s). **Fails to install without build tools.** With `--ignore-scripts` it can't load (no Linux prebuild). | Installs and loads, but **every spawn fails** (`posix_spawnp failed`): the prebuilt `spawn-helper` is mode `644`, not executable. Same with and without scripts. | ok (prebuilds; install 7–21 s). |
@@ -76,10 +78,13 @@ Checks that behaved the same for every candidate that could spawn:
 
 Pinned versions: Claude Code 2.1.358, Codex 0.180.0, OpenCode 1.19.6, pi 0.73.1.
 
+- The agents job runs through `@homebridge/node-pty-prebuilt-multiarch@0.15.0`, the chosen module. (Its first runs
+  used `@lydell/node-pty`, the fallback; the results were the same.)
 - **All four install and start through a PTY** on all three OSes and print their version. On Windows this goes
   through npm's `.cmd` shims.
 - **Claude Code honours `--settings` hooks** on Linux, macOS and Windows, before login and with no credentials.
-  `SessionStart`, `UserPromptSubmit` and `SessionEnd` fire. `Stop` and `Notification` need a real turn, so they
+  `SessionStart`, `UserPromptSubmit` and `SessionEnd` fire. This was seen only in print mode (`claude -p`), which
+  then exits with "Not logged in". The interactive TUI, which is what Hangar runs, is checked in step 5. `Stop` and `Notification` need a real turn, so they
   didn't fire. The hook process inherits `AGENT_HANGAR_SESSION_ID`.
 - The hook command form `"<node>" "<script>" <event>` worked on all three OSes, Windows included. The Windows
   hook shell is recorded under [Hook shell on Windows](#hook-shell-on-windows).
@@ -90,7 +95,8 @@ Pinned versions: Claude Code 2.1.358, Codex 0.180.0, OpenCode 1.19.6, pi 0.73.1.
 
 Fixtures: Claude Code 2.1.358 `SessionStart`, `UserPromptSubmit` and `SessionEnd` payloads per OS are in
 `test/fixtures/hooks/claude-code/2.1.358/`. Machine paths are replaced by `<home>`, `<cwd>` and
-`<project-slug>`; the session IDs are the random ones from the CI run.
+`<project-slug>`; the session IDs are the random ones from the CI run. They are written only by
+`spikes/pty/extract-fixtures.mjs` from the agents job's log, never by hand.
 
 ### Hook shell on Windows
 
@@ -112,8 +118,10 @@ Consequences:
 
 | Question | Why | Proposed next step |
 |---|---|---|
-| `Stop`/`Notification` (Claude), `notify` (Codex), OpenCode plugin and pi extension payloads | They need a logged-in agent and a model turn. CI has no credentials, and adding API keys to CI is a Founder decision (cost, secrets). | Record them once by hand on a developer machine in the adapter PRs (steps 5 and 7), scrubbed with the same rules, or the Founder adds a CI key for a scheduled recording job. |
+| `Stop`/`Notification` (Claude), `notify` (Codex), OpenCode plugin and pi extension payloads | They need a logged-in agent and a model turn. CI has no credentials, and adding API keys to CI is a Founder decision (cost, secrets). | Record them once by hand in the adapter PRs (steps 5 and 7), or the Founder adds a CI key for a scheduled recording job. Hand recording only under the rules in [architecture §14](../architecture.md#14-delivery-plan): a throwaway account, an empty temporary project, synthetic prompts, a stronger scrubber and a check that fails on any remaining absolute path or email. The current scrubber only knows the spike's temporary directories, so it isn't enough. |
 | Claude subagents and `session_id` | Needs real turns. | Same as above, in step 5. |
+| Hooks in the interactive TUI | The spike saw hooks only in `claude -p` print mode, before it exited "Not logged in". | Step 5, with the fake-agent tests and one hand-recorded run. |
+| The Windows hook encoder | The Git Bash single-quote encoding is inferred from the shell markers, not tested with hostile paths. | Before the `$`/backtick refusal is dropped (step 5): real Claude hooks with paths containing spaces (`C:\Program Files\nodejs`), `'`, `$`, `%` and non-ASCII. |
 | Replay boundary (§7): snapshot vs safe boundary plus repaint | Not started; it needs the four TUIs running real turns to be meaningful. ConPTY's full repaint on resize is a point for option 2 on Windows. | Spike before step 6, as §7 already plans. |
 | Windows without Git for Windows | GitHub's runner has Git, so the hook shell question has only one data point. | `doctor` checks, and the adapter test runs on a runner without Git if one is available. |
 
@@ -132,8 +140,33 @@ Consequences:
 - Both are forks with node-pty's API. The host wraps the module behind its own interface (step 3), so the choice
   stays swappable.
 
-Supply-chain measures: pin the exact version, commit the lockfile with the integrity hash, review the diff of each
-bump, and keep the native module only in the session host (the coordinator and `notify` never load it).
+### Supply chain
+
+A lockfile doesn't protect `npx` users: npm ignores a dependency's `package-lock.json`, so `npx agent-hangar`
+resolves our dependencies' ranges afresh. The measures are:
+
+- **Exact pins** in `package.json` for the PTY module *and* its one dependency, `node-addon-api` (homebridge asks
+  for `^8.9.0`; we add it as a direct dependency at the exact version so the range resolves to it).
+- **`npm-shrinkwrap.json`** in the published package (npm honours a shrinkwrap under `npx`), with integrity hashes,
+  generated in the release job. Decided in step 3, when the dependency lands; this is a Founder-visible release
+  change, so it goes in that PR's approval request.
+- **Each bump's diff is reviewed**, the prebuilt binaries included (their hashes are recorded in the PR).
+- The native module is loaded **only in the session host**; the coordinator and `notify` never load it.
+
+**The PTY package runs install scripts under `npx`.** `install` is `node scripts/prebuild.js || node-gyp
+rebuild`; `postinstall` is `node scripts/post-install.js`. Read for 0.15.0: `prebuild.js` checks that the
+prebuild for this platform exists and *loads*, and exits non-zero otherwise; `post-install.js` deletes stray files
+from `build/Release` and, on Windows, copies the bundled `conpty.dll`. Neither touches the network or anything
+outside the package directory. If `npm_config_build_from_source=true` is set, prebuild.js deletes the prebuilds and
+forces a compile.
+
+**When the prebuild doesn't load** (a glibc older than the prebuild's, an architecture without a prebuild such as
+FreeBSD or linux-ppc64), the install script falls back to `node-gyp rebuild`: the same compile that fails without
+build tools, which is why we rejected upstream. It only happens off the tested platforms, but then the user sees
+an npm error. Step 3 handles it: the session host catches the module's load failure and exits with an error that
+names the platform, the glibc version, and the two ways out (install build tools: `build-essential` and
+`python3`, or Xcode command-line tools; or run on a supported platform). `doctor` runs the same load check and
+prints the same advice.
 
 ## Changes to the architecture
 
@@ -142,6 +175,6 @@ Applied in `docs/architecture.md` with this spike:
 - §10: the PTY package, group signalling on Linux and macOS, zombie-aware liveness, and the ConPTY notes.
 - §10 and §6.11: the `cmd.exe` metacharacter refusal applies to any `.cmd` or `.bat` target, including a direct
   spawn.
-- §4.3: the host signals the process group of a session leader it spawned. That needs a negative PID, which the
+- §4.3: the host signals the process group of a session leader it spawned, only while it tracks the leader and after checking its group and session IDs. That needs a negative PID, which the
   old wording forbade.
 - §14: step 1.5 status and the items above.

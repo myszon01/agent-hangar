@@ -289,8 +289,18 @@ signal Hangar didn't send; shows the exit code or signal and offers Resume / Res
 went away; [7](#7-reconnect-and-resync)).
 
 A termination failure leaves the session in place with the error shown. The host only signals processes it
-spawned. On Unix it signals the process group of a session leader it spawned (`kill(-pid)`, with `pid > 1` and the
-group checked to be that leader's), never PID 0, PID 1 or any other negative PID.
+spawned. On Unix it signals the process group of a session leader it spawned (`kill(-pid)`), never PID 0, PID 1 or
+any other negative PID, and only under these checks:
+
+- only while the host still tracks the leader as running, that is before its PTY exit callback (once the leader
+  is reaped its PID, and so its group ID, can be reused);
+- `pid > 1`, and before the first signal *and each escalation* the host reads the leader's group and session IDs
+  (Node has no `getpgid`: `/proc/<pid>/stat` fields 5 and 6 on Linux, `ps -o pgid=,sess= -p <pid>` on macOS) and
+  signals only if both equal the PID it spawned;
+- if the check can't be made (the process is gone, `ps` fails), it doesn't signal the group.
+
+Processes that call `setsid` or `setpgid` themselves leave the group and escape the kill; the host doesn't hunt
+for them. Exit reports them only if they keep the PTY open.
 
 ## 5. Protocols
 
@@ -958,7 +968,7 @@ ingress) · terminal output ⇄ dashboard rendering · pack content ⇄ agents �
 | L9 | Resource exhaustion (huge output, many sessions, big payloads) | Ring buffer cap, frame and body limits (`ws` `maxPayload` 64 KiB so oversized messages are refused before buffering), max sessions, PTY pause/backpressure, slow-consumer drop, log rotation. |
 | L10 | Secrets leaking into logs or Notion | Tokens never logged (a redaction helper wraps every logger call that could include headers or env); hook payload text is not logged unless debug is on; env passed to agents is the user's own environment plus the variables we add, listed exhaustively in each adapter (`AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL`, `AGENT_HANGAR_HOOK_TOKEN`, and per agent e.g. `OPENCODE_CONFIG`), never anything we read from config files. |
 | L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only first-party crew-core, pinned by version and an integrity hash shipped in our source, installed with `--ignore-scripts`; hooks and MCP servers refused; skill scripts allowed only for such pinned first-party packs. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
-| L12 | Supply chain (PTY prebuilds, ws, xterm) | Few runtime dependencies (target: the PTY module (a node-pty fork, exact version, each bump's diff reviewed) and `ws` only; the SPA is bundled at build time); committed lockfile; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (Founder action). |
+| L12 | Supply chain (PTY prebuilds, ws, xterm) | Few runtime dependencies (target: the PTY module (a node-pty fork, exact version, each bump's diff reviewed) and `ws` only; the SPA is bundled at build time); committed lockfile; an `npm-shrinkwrap.json` in the published package, since npm ignores a dependency's lockfile under `npx`; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (Founder action). |
 | L13 | A second coordinator or an old host squats the endpoint | Discovery file and host handshake carry instance IDs and protocol versions; the coordinator refuses a host it didn't verify; the endpoint path is per-user and per-state-directory. |
 
 Out of scope locally: malware running as the same user (it can already read the token file and type into the
@@ -1068,7 +1078,10 @@ Tracked here until each lands in the step named:
 | A fake agent that emits hooks like a real one, for end-to-end tests. | 4 / 5 |
 | A browser-level UI test (Playwright against the built SPA); also checks the CSP against xterm.js style injection. | 5 / 8 |
 | Spike: check whether Claude Code subagents share the parent's `session_id` in hook payloads (affects the child-attribution rules in [2.7](#27-where-the-later-services-live)). Needs a logged-in agent; not answerable in 1.5's credential-free CI. | 5 |
-| Record the payloads that need a model turn (Claude `Stop`/`Notification`, Codex `notify`, OpenCode, pi) as fixtures, scrubbed like `test/fixtures/hooks/`. | 5 / 7 |
+| Record the payloads that need a model turn (Claude `Stop`/`Notification`, Codex `notify`, OpenCode, pi) as fixtures. By hand only with a throwaway account, an empty temporary project and synthetic prompts; a scrubber that also redacts the real username and home, hostnames and model output (`message`, `last_assistant_message`); and a check that fails if any absolute path or email remains. (Or a Founder-approved CI key.) | 5 / 7 |
+| Check Claude's hooks in the interactive TUI, not only `claude -p` (the spike saw only print mode). | 5 |
+| Test the Windows Claude hook encoder (Git Bash single quotes, inferred in 1.5) with real hooks and paths containing spaces (`C:\Program Files\nodejs`), `'`, `$`, `%` and non-ASCII, before dropping the `$`/backtick refusal. Also Windows without Git, the replay boundary (7), Codex `notify`, OpenCode and pi, still open from 1.5. | 5 / 7 |
+| Ship `npm-shrinkwrap.json` and pin `node-addon-api` exactly (a lockfile doesn't reach `npx` users); a clear load-failure error and `doctor` check for platforms without a prebuild. See the [PTY spike](spikes/pty.md#supply-chain). | 3 |
 | Code and tests for the conversation-ID validators and the per-target hook command encoders ([6.11](#611-conversation-references-are-untrusted), [10](#10-platform-notes)). | 5 / 7 |
 | Pin GitHub Actions to commit SHAs instead of `@v5` tags. Not done in PR #1: this session's GitHub access is limited to our own repositories, so it can't look up the upstream SHAs; do it with Dependabot (or a session that can read `actions/*`). | 2 |
 | Align with `hangar-plan/1` once hangar-crew's review settles: a `.hangar/runs/<plan-id>.jsonl` reader, interventions and decisions, per-task assignees and worktrees, the approval digest, and an undo mechanism. | v0.3 |

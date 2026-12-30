@@ -47,8 +47,9 @@ try {
   installLog = `${error.stdout ?? ''}\n${error.stderr ?? ''}`;
 }
 const installMs = Date.now() - t0;
-const usedNodeGyp = /node-gyp|gyp info/.test(installLog);
-console.log(`SPIKE-INSTALL ${JSON.stringify({ label, installOk, installMs, usedNodeGyp })}`);
+// Whether the native addon was compiled is reported by probe.mjs (`compiled`: a build/Release binary exists);
+// grepping the install log for node-gyp would match the echoed install script itself.
+console.log(`SPIKE-INSTALL ${JSON.stringify({ label, installOk, installMs })}`);
 if (!installOk) console.log(installLog.slice(-3000));
 const probe = new URL('probe.mjs', import.meta.url);
 const probePath = decodeURIComponent(probe.pathname.replace(/^\/([A-Za-z]:)/, '$1'));

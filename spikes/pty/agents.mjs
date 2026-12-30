@@ -124,7 +124,8 @@ for (const file of fired) {
     for (const [path, name] of [[realpathSync(fakeHome), '<home>'], [fakeHome, '<home>'], [realpathSync(dir), '<cwd>'], [dir, '<cwd>']]) {
       for (const form of [path, JSON.stringify(path).slice(1, -1), path.replace(/\\/g, '/')]) out = out.split(form).join(name);
     }
-    return out.replace(/projects[\\/]+[^\\/"]+/g, 'projects/<project-slug>');
+    // Keep the separator as the agent wrote it (`\\\\` in JSON on Windows), so fixtures show the real format.
+    return out.replace(/projects(\\\\|\/)[^\\/"]+/g, 'projects$1<project-slug>');
   };
   emit('fixture', { event: record.event, payload: scrub(record.stdin) });
 }
