@@ -13,12 +13,15 @@ for (const line of readFileSync(log, 'utf8').split(/\r?\n/)) {
   const at = line.indexOf('SPIKE-AGENT ');
   if (at < 0) continue;
   const record = JSON.parse(line.slice(at + 'SPIKE-AGENT '.length));
-  if (record.kind !== 'fixture' || !/^[A-Za-z]+$/.test(record.event ?? '')) continue;
+  if (record.kind !== 'fixture') continue;
   const payload = JSON.parse(record.payload);
+  // The file is named after the agent's own event name (hook.cjs records Hangar's, e.g. `claude-SessionStart`).
+  const event = payload.hook_event_name;
+  if (typeof event !== 'string' || !/^[A-Za-z]+$/.test(event)) throw new Error(`no usable hook_event_name in ${record.event}`);
   if (!/^(linux|darwin|win32)$/.test(record.platform)) throw new Error(`unexpected platform ${record.platform}`);
   const dir = join(root.pathname.replace(/^\/([A-Za-z]:)/, '$1'), agent, version, record.platform);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `${record.event}.json`), `${JSON.stringify(payload, null, 2)}\n`);
+  writeFileSync(join(dir, `${event}.json`), `${JSON.stringify(payload, null, 2)}\n`);
   written++;
 }
 console.log(`wrote ${written} fixtures`);

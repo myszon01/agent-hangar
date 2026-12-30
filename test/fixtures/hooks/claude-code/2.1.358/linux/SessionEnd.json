@@ -1,8 +1,8 @@
 {
-  "session_id": "2b1cd5dc-9f13-46de-9108-dbee636e613c",
-  "transcript_path": "<home>/.claude/projects/<project-slug>/2b1cd5dc-9f13-46de-9108-dbee636e613c.jsonl",
+  "session_id": "1ca48d0e-3623-486a-b058-5fd54331e93b",
+  "transcript_path": "<home>/.claude/projects/<project-slug>/1ca48d0e-3623-486a-b058-5fd54331e93b.jsonl",
   "cwd": "<cwd>",
-  "prompt_id": "989175c7-e6fa-46f3-98a9-afcfe6222428",
+  "prompt_id": "7de6ed49-9869-47a1-8f88-f093772cde37",
   "hook_event_name": "SessionEnd",
   "reason": "other"
 }

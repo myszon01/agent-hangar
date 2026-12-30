@@ -1,6 +1,6 @@
 {
-  "session_id": "2b1cd5dc-9f13-46de-9108-dbee636e613c",
-  "transcript_path": "<home>/.claude/projects/<project-slug>/2b1cd5dc-9f13-46de-9108-dbee636e613c.jsonl",
+  "session_id": "1ca48d0e-3623-486a-b058-5fd54331e93b",
+  "transcript_path": "<home>/.claude/projects/<project-slug>/1ca48d0e-3623-486a-b058-5fd54331e93b.jsonl",
   "cwd": "<cwd>",
   "hook_event_name": "SessionStart",
   "source": "startup"
