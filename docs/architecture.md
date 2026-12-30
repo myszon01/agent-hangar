@@ -881,7 +881,10 @@ tests.
 **All platforms**: the PTY module is `@homebridge/node-pty-prebuilt-multiarch`, a node-pty fork with node-pty's
 API and bundled prebuilds, pinned to an exact version. Upstream `node-pty@1.1.0` can't be installed by `npx` on
 Linux without build tools, and on macOS its prebuilt `spawn-helper` isn't executable, so every spawn fails. See
-the [PTY spike](spikes/pty.md). `@lydell/node-pty` is the tested fallback. Only the session host loads the
+the [PTY spike](spikes/pty.md). This is a Founder decision (2026-12-30): the module and `node-addon-api` are
+pinned exactly, it stays behind the host's backend interface so that going back to upstream `node-pty` is a
+one-line dependency change, and we switch back once upstream ships working prebuilds. `@lydell/node-pty` is a
+documented fallback only, never a dependency. Only the session host loads the
 native module, behind its own interface. Argument arrays only. Paths are canonicalised with `fs.realpath.native`
 before comparison (on macOS an agent reports `/private/var/…` for a `/var/…` directory).
 
@@ -1081,6 +1084,7 @@ Tracked here until each lands in the step named:
 | Record the payloads that need a model turn (Claude `Stop`/`Notification`, Codex `notify`, OpenCode, pi) as fixtures. By hand only with a throwaway account, an empty temporary project and synthetic prompts; a scrubber that also redacts the real username and home, hostnames and model output (`message`, `last_assistant_message`); and a check that fails if any absolute path or email remains. (Or a Founder-approved CI key.) | 5 / 7 |
 | Check Claude's hooks in the interactive TUI, not only `claude -p` (the spike saw only print mode). | 5 |
 | Test the Windows Claude hook encoder (Git Bash single quotes, inferred in 1.5) with real hooks and paths containing spaces (`C:\Program Files\nodejs`), `'`, `$`, `%` and non-ASCII, before dropping the `$`/backtick refusal. Also Windows without Git, the replay boundary (7), Codex `notify`, OpenCode and pi, still open from 1.5. | 5 / 7 |
+| On each upstream `node-pty` release, check whether it ships working Linux prebuilds (installs with no build tools) and a macOS `spawn-helper` with mode 755. When it does, switch back to it: a one-line dependency change behind the host's backend interface (Founder condition, 2026-12-30). Rerun `spike-pty` with the new version to check. | ongoing, from 3 |
 | Ship `npm-shrinkwrap.json` and pin `node-addon-api` exactly (a lockfile doesn't reach `npx` users); a clear load-failure error and `doctor` check for platforms without a prebuild. See the [PTY spike](spikes/pty.md#supply-chain). | 3 |
 | Code and tests for the conversation-ID validators and the per-target hook command encoders ([6.11](#611-conversation-references-are-untrusted), [10](#10-platform-notes)). | 5 / 7 |
 | Pin GitHub Actions to commit SHAs instead of `@v5` tags. Not done in PR #1: this session's GitHub access is limited to our own repositories, so it can't look up the upstream SHAs; do it with Dependabot (or a session that can read `actions/*`). | 2 |

@@ -129,6 +129,18 @@ Consequences:
 
 **Use `@homebridge/node-pty-prebuilt-multiarch`, pinned to an exact version, as the PTY backend.**
 
+**Decided by the Founder on 2026-12-30**, on the CTO's proposal, with these conditions:
+
+- The exact version is pinned, and `node-addon-api` is pinned exactly too (or an `npm-shrinkwrap.json` is
+  shipped), so `npx` users get exactly what we tested.
+- The module stays behind the session host's backend interface, so switching back to upstream `node-pty` is a
+  one-line dependency change.
+- On each upstream `node-pty` release we re-check whether it ships working Linux prebuilds and a correct macOS
+  `spawn-helper` mode, and switch back when it does ([architecture §14](../architecture.md#14-delivery-plan)).
+- `@lydell/node-pty` is a documented fallback only, not a dependency.
+
+The CTO's reasoning:
+
 - Upstream `node-pty@1.1.0` fails `npx agent-hangar` on two of the three OSes: Linux without build tools can't
   install it, and macOS can't spawn with it at all. That fails the go/no-go for the easy install.
 - Homebridge passed every check on every OS and Node version. It works with and without install scripts, and
