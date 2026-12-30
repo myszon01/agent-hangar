@@ -103,7 +103,9 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   common dir when the cwd is inside a git repository (so worktrees of one repo share a bucket), otherwise by the
   canonical cwd. Group rules are pure model functions shared with the SPA
   (so keyboard and drag-and-drop follow the same rules). Writes carry a revision number; a stale revision gets
-  `409` instead of silently overwriting another window.
+  `409` instead of silently overwriting another window. A session outside any custom group shows in its
+  automatic bucket, sessions of a deleted custom group fall back to theirs, and a session can't be moved into
+  another repository's bucket (`src/protocol/groups.ts`).
 - **Attention and inbox**: ingests hook events and fallback signals, keeps inbox items and a summary state per session ([6.1](#61-model)), and publishes
   changes on SSE.
 - **Settings and persistence**: atomic JSON files in the state directory.
@@ -227,7 +229,7 @@ Kept separate on purpose (from the brief):
 | Browser owner / control token (v0.2) | owner = session ID; control = `agent:<sessionId>` or `human:<principal>` | Everyone (who is driving); grants are coordinator-only |
 
 The browser receives a `SessionView` built by an allowlist projection (name, cwd, kind, status, attention, group,
-colour, resumable, createdAt, recreatedFromId). A unit test asserts that adding a field to the registry record
+colour, resumable, exitCode, createdAt, recreatedFromId; `projectSessionView` in `src/protocol/session.ts`). A unit test asserts that adding a field to the registry record
 does not leak it.
 
 ## 4. Process model and lifecycle
@@ -360,10 +362,14 @@ control secret, and `/api/hooks/*` uses the hook token instead. Every request mu
 ### 5.3 SSE `/api/events`
 
 Small lifecycle events, not terminal bytes. Each event has a coordinator-wide `id` (monotonic integer for this
-coordinator instance) and the `instanceId` it belongs to:
+coordinator instance), the `instanceId` it belongs to and a body version `v` (`SSE_EVENT_VERSION`). The SSE `id:`
+line is `<instanceId>:<id>`, so `Last-Event-ID` names both:
 
 `session.created | session.updated | session.exited | session.removed | attention.changed | inbox.created |
-inbox.updated | groups.changed | settings.changed | packs.changed | reset`
+inbox.updated | groups.changed | settings.changed | packs.changed | warning | reset`
+
+`warning` carries a short code and message for something the user should know about but that isn't tied to a
+session, such as open inbox items dropped to keep `inbox.json` loadable (it is also logged).
 
 The coordinator keeps the last 1,000 events in memory. On reconnect the client sends `Last-Event-ID`; if the ID
 is from another instance or older than the buffer, the server sends a single `reset` and the client refetches
@@ -422,7 +428,9 @@ is from another instance or older than the buffer, the server sends a single `re
 ### 5.5 Hook ingress
 
 `POST /api/hooks/:sessionId` with `Authorization: Bearer <hook-token>`, no `Origin` header, and body
-`{"agent":"claude","event":"notification","payload":{…}}` (max 64 KiB). The coordinator compares the token in
+`{"v":1,"agent":"claude","event":"notification","payload":{…}}` (max 64 KiB, nesting depth ≤ 32; `parseHookIngress`
+in `src/protocol/events.ts`). `v` is the body version: a `notify` from an older installed copy sends its own, and the
+coordinator refuses versions it doesn't know. The coordinator compares the token in
 constant time against the session's token, hands the payload to the adapter's `parseHook`, and answers `204`.
 The payload is untrusted text: it is bounded, stripped of control characters and only ever rendered as text.
 
@@ -537,6 +545,25 @@ Rules:
 - Fallback signals create items with `confidence: 'fallback'` and `risk: 'unknown'`; a hook item for the same
   session within 2 s supersedes them.
 - The inbox lists open items oldest first; the sidebar never duplicates it (UX review, item 3).
+- A new prompt (`UserPromptSubmit` or the agent's equivalent) also accepts open `review` items via `terminal`: the
+  user carried on in the terminal. A finished turn replaces the session's older open `review` item, so there is at
+  most one per session.
+- Tool events match open items by `agentRequestId`; when either side has none, the item is marked `stale`.
+- At most 50 open items per session: further events are dropped, so a flood of forged events can't grow memory.
+  At most 200 resolved items per session (the oldest go first), pruned on every transition along with those
+  older than seven days. Resolved items keep 512 characters of detail.
+- A detail field cut to a length limit marks the detail `truncated: true`. The UI says so, and an approval flow
+  never shows a truncated command as the whole command.
+- A second open item with the same `agentRequestId` is refused: the first one wins, so a forged event can't
+  shadow the item a decision (6.9) will be matched against.
+- A fallback signal within 2 s *after* a hook item is the same event seen twice and adds nothing.
+- Reserved kinds (`decide`, `connector-write`) can't be resolved through `POST /api/inbox/:id/resolve`.
+  `expiresAt` is set only by the v0.2 remote flows; an expired item can't be resolved.
+- Attention priority: `needs-you` (open `permission`, `question` or the reserved kinds) → `review` → `error`
+  (an open `error` item, or the lifecycle state) → the lifecycle state.
+
+These rules are the pure transition functions in `src/protocol/inbox.ts` (`applySignal`, `acknowledgeReview`,
+`resolveItem`, `pruneResolved`); the coordinator supplies the clock and ID factory.
 
 In v0.1 the attention marker is not the decision UI: the user answers permission prompts in the real terminal,
 so v0.1 items are resolved only via `terminal` or by acknowledgement. Deciding from Hangar is the
@@ -697,13 +724,35 @@ step 2 and used in v0.1 only to label inbox items.
 | Tier | Examples |
 |---|---|
 | `read-only` | reading files, `git status`, `ls`, searches |
-| `writes-local` | editing files in the session's cwd, `npm install`, local commits |
+| `writes-local` | editing files in the session's cwd, `cp`/`mv`/`>` to relative paths inside it, local commits |
 | `touches-remote` | `git push`, `kubectl`, `terraform apply`, network writes, connector writes |
 | `destructive` | `rm -rf`, `git reset --hard`, force-push, deleting branches or worktrees |
 | `unknown` | anything not matched |
 
 It **fails closed**: `unknown` is ranked as the highest tier everywhere a tier gates an action, and a parse
-failure yields `unknown`. Claude Code's `Notification` hook and Codex's OSC 9 carry only display text, so items
+failure yields `unknown`. In particular `unknown` covers:
+
+- any environment prefix except `CI`, `NODE_ENV`, `FORCE_COLOR`, `NO_COLOR`, `TZ`, `LANG` and `LC_ALL` with plain
+  values (`GIT_PAGER=…`, `LD_PRELOAD=…` and `PATH=…` change what runs);
+- a write whose target isn't a relative path without `..`, `~`, `$` or globs, counting option values that carry
+  a path (`-t <dir>`, `-t<dir>`, `--target-directory=<dir>`, any `--opt=value`);
+- `git -C`, `--git-dir` or `--work-tree` pointing outside the cwd (another repository's config can run
+  programs), and `git worktree add` outside it;
+- `rsync` to a local destination outside the cwd (a remote destination is `touches-remote`, `--delete`
+  `destructive`).
+
+The classifier is pure and sees only words, so a relative path that is a symlink out of the cwd (`git -C sub`,
+`cp a sub/x`) looks local. Before classifying, the coordinator (step 4) resolves `-C`/`--git-dir`/`--work-tree`
+values and the write targets with `fs.realpath.native` against the session's cwd. Any path that resolves outside
+the cwd is passed to the classifier as that absolute path, which makes it `unknown`; so is any path that can't be
+resolved (except a not-yet-existing file whose parent resolves inside).
+- anything that runs scripts or a configured program: `npm install`/`run`/`test` and the like, `make`, linters
+  and formatters with JS configs, `git -c`, `git --config-env`, `git rebase -x`, `git bisect run`, `git grep -O`,
+  `--output`, `--ext-diff`, `fd -x` and `rg --pre`.
+
+Remote CLIs are `destructive` when any argument is a destructive verb (`delete`, `rb`, `uninstall`,
+`terminate-…`, `-X DELETE`). Hooks and config already in a repository can still run programs the classifier
+can't see, which is one more reason it never approves anything. Claude Code's `Notification` hook and Codex's OSC 9 carry only display text, so items
 from them are always `unknown` until a structured hook (6.9) supplies the tool name and arguments. The classifier
 only ever makes approval *harder*; it never auto-approves.
 
@@ -792,16 +841,25 @@ If any check fails, they refuse to use it and create a new one; they never use a
 
 ### 8.2 Files
 
-`coordinator.json` (discovery), `sessions.json`, `groups.json`, `settings.json`, `tokens/credentials.json`, `tokens/control` and `tokens/host` (`0600`),
+`coordinator.json` (discovery), `sessions.json`, `groups.json`, `settings.json`, `inbox.json` (items and the
+lifecycle state per session), `tokens/credentials.json`, `tokens/control` and `tokens/host` (`0600`),
 `sessions/<id>/` (hook config files), `logs/`. Each JSON file has a `schemaVersion`. Writes are atomic (write to
 `<file>.<pid>.tmp`, `fsync`, rename; on Windows retry the rename on `EPERM`/`EBUSY` for up to 1 s). Readers
 sanitise: unknown keys dropped, wrong types replaced by defaults, oversized files (> 5 MiB) refused with a
-backup kept as `<file>.corrupt-<time>`.
+backup kept as `<file>.corrupt-<time>`. `schemaVersion` must be an integer from 1 to the current version; only
+the hand-written `config/settings.json` may omit it. Before each write, `inbox.json` is fitted under 4 MiB
+(oldest resolved items first; then open details shortened and marked `truncated`; as a last resort open items,
+oldest first from the session with the most, never a session's only open permission), so it always loads back.
+Dropping an open item is logged and sent as a `warning` event. A file with a newer `schemaVersion` than this build knows is refused the
+same way, never downgraded. A session read back as `running` becomes `lost` until the host confirms it, and a
+persisted `running` lifecycle state becomes `unknown`. The sanitisers are in `src/protocol/storage.ts`.
 
 ### 8.3 Settings layers
 
 Defaults → user config (`config/settings.json`) → project config (none in v0.1) → CLI flags. Security-relevant
-settings (bind address, auth) are user-config or flag only.
+settings (bind address, auth) are user-config or flag only; `PATCH /api/settings` accepts only the terminal
+read-only switch and refuses any other key. Auth is not a setting. In v0.1 the bind host is `127.0.0.1` or `::1`;
+any other value is dropped (remote access is v0.2).
 
 | Setting | Default |
 |---|---|
@@ -1050,7 +1108,7 @@ Tracked here until each lands in the step named:
 | Host handshake: the challenge-response of [5.1](#51-host-protocol-v1-coordinator--session-host) is used on every platform (resolved; required on Windows because Node can't set a pipe DACL). | 3 |
 | Hook liveness: no `SessionStart` (or the agent's first event) within N seconds of launch → `unknown` with "hooks may be broken". | 5 |
 | API capability negotiation for a cached, offline PWA: `/api` reports `HTTP_API_VERSION` and capabilities; the client checks before use. | 4 |
-| A version field in the hook-ingress body and in SSE events. | 2 / 5 |
+| A version field in the hook-ingress body and in SSE events. | Done in 2 (`src/protocol/events.ts`); used in 5 |
 | A push outbox (queued notifications with retry) for the v0.2 phone app. | v0.2 |
 | A fake agent that emits hooks like a real one, for end-to-end tests. | 4 / 5 |
 | A browser-level UI test (Playwright against the built SPA); also checks the CSP against xterm.js style injection. | 5 / 8 |

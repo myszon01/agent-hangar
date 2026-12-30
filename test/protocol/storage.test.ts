@@ -1,0 +1,217 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  STORAGE_LIMITS,
+  fitInboxFile,
+  inboxFileBytes,
+  loadGroupsFile,
+  loadInboxFile,
+  loadSessionsFile,
+  loadSettingsFile,
+  sanitizeSessionRecord,
+  serializeStoredFile,
+} from '../../src/protocol/storage.ts';
+
+const S1 = 's_01JH0000000000000000000001';
+const S2 = 's_01JH0000000000000000000002';
+const session = {
+  id: S1,
+  name: 'app · claude',
+  kind: 'claude',
+  cwd: '/home/u/app',
+  bucketKey: 'git:/home/u/app/.git',
+  status: 'exited',
+  createdAt: '2026-12-30T10:00:00.000Z',
+  conversationRef: { kind: 'claude', value: '0b1c2d3e-0000-4000-8000-000000000000' },
+};
+
+describe('envelope', () => {
+  it('refuses oversized, malformed, polluted and future files', () => {
+    assert.deepEqual(loadSessionsFile(' '.repeat(STORAGE_LIMITS.maxFileBytes + 1)), { ok: false, reason: 'too_large' });
+    assert.deepEqual(loadSessionsFile('{'), { ok: false, reason: 'not_json' });
+    assert.deepEqual(loadSessionsFile('[]'), { ok: false, reason: 'not_object' });
+    assert.deepEqual(loadSessionsFile('{"sessions":[{"__proto__":{"x":1}}]}'), { ok: false, reason: 'forbidden_key' });
+    assert.deepEqual(loadSessionsFile('{"schemaVersion":2,"sessions":[]}'), { ok: false, reason: 'future_schema' });
+  });
+
+  it('requires an integer schemaVersion, except in hand-written settings', () => {
+    assert.deepEqual(loadSessionsFile('{"sessions":[]}'), { ok: false, reason: 'bad_schema' });
+    assert.deepEqual(loadSessionsFile('{"schemaVersion":"1","sessions":[]}'), { ok: false, reason: 'bad_schema' });
+    assert.deepEqual(loadGroupsFile('{"schemaVersion":0}'), { ok: false, reason: 'bad_schema' });
+    assert.deepEqual(loadInboxFile('{"schemaVersion":1.5,"items":[]}'), { ok: false, reason: 'bad_schema' });
+    assert.deepEqual(loadSettingsFile('{"maxSessions":10}'), { ok: true, value: { schemaVersion: 1, maxSessions: 10 }, dropped: 0 });
+    assert.deepEqual(loadSettingsFile('{"schemaVersion":"x"}'), { ok: false, reason: 'bad_schema' });
+  });
+
+  it('counts multi-byte characters against the limit', () => {
+    const raw = `{"x":"${'é'.repeat(STORAGE_LIMITS.maxFileBytes / 2)}"}`;
+    assert.equal(raw.length < STORAGE_LIMITS.maxFileBytes, true);
+    assert.deepEqual(loadSettingsFile(raw), { ok: false, reason: 'too_large' });
+  });
+});
+
+describe('sessions.json', () => {
+  it('keeps valid records, drops invalid and duplicate ones', () => {
+    const result = loadSessionsFile(JSON.stringify({
+      schemaVersion: 1,
+      sessions: [session, session, { ...session, id: S2, cwd: 'relative/path' }, { ...session, id: 'nope' }, 'x'],
+    }));
+    assert.ok(result.ok);
+    if (!result.ok) return;
+    assert.equal(result.value.sessions.length, 1);
+    assert.equal(result.dropped, 4);
+  });
+
+  it('reads a running session back as lost until the host confirms it', () => {
+    assert.equal(sanitizeSessionRecord({ ...session, status: 'running' })?.status, 'lost');
+    assert.equal(sanitizeSessionRecord({ ...session, status: 'crashed' })?.status, 'crashed');
+    assert.equal(sanitizeSessionRecord({ ...session, status: 'zombie' })?.status, 'lost');
+  });
+
+  it('drops unsafe optional fields', () => {
+    const record = sanitizeSessionRecord({
+      ...session,
+      name: '\u001b]0;pwned\u0007',
+      colour: 'chartreuse',
+      groupId: 'g_x',
+      conversationRef: { kind: 'claude', value: '--dangerously-skip-permissions' },
+      hostTarget: { backend: 'tmux', socket: '/tmp/x' },
+      exit: { code: 1.5, signal: 'SIGTERM; rm' },
+      hookToken: 'secret',
+    });
+    assert.ok(record);
+    assert.equal(record.name, ']0;pwned');
+    for (const key of ['colour', 'groupId', 'conversationRef', 'hostTarget', 'exit', 'hookToken']) assert.ok(!(key in record), key);
+  });
+
+  it('accepts Windows and UNC cwd paths', () => {
+    assert.ok(sanitizeSessionRecord({ ...session, cwd: 'C:\\work\\app' }));
+    assert.ok(sanitizeSessionRecord({ ...session, cwd: '\\\\server\\share\\app' }));
+  });
+
+  it('round-trips through serializeStoredFile', () => {
+    const first = loadSessionsFile(JSON.stringify({ schemaVersion: 1, sessions: [session] }));
+    assert.ok(first.ok);
+    if (!first.ok) return;
+    const again = loadSessionsFile(serializeStoredFile(first.value));
+    assert.deepEqual(again, { ok: true, value: first.value, dropped: 0 });
+  });
+});
+
+describe('fitInboxFile', () => {
+  const item = (n: number, resolved: boolean) => ({
+    id: `i_01JH${String(n).padStart(22, '0')}`,
+    sessionId: S1,
+    kind: 'question' as const,
+    title: `q${n}`,
+    detail: { text: 'x'.repeat(4000) },
+    risk: 'unknown' as const,
+    confidence: 'hook' as const,
+    createdAt: new Date(Date.UTC(2026, 11, 30) + n * 1000).toISOString(),
+    stale: false,
+    ...(resolved && { resolution: { outcome: 'dismissed' as const, resolvedBy: { principal: 'local-owner', via: 'desktop' as const }, at: new Date(Date.UTC(2026, 11, 30) + n * 1000).toISOString() } }),
+  });
+
+  it('computes the serialised size exactly', () => {
+    for (const items of [[], [item(1, false)], [item(1, false), item(2, true), { ...item(3, false), title: 'zażółć 🙂' }]]) {
+      const file = { schemaVersion: 1 as const, lifecycle: { [S1]: 'idle' as const }, items };
+      assert.equal(inboxFileBytes(file), Buffer.byteLength(serializeStoredFile(file)));
+    }
+  });
+
+  it('keeps a file that fits as it is', () => {
+    const file = { schemaVersion: 1 as const, lifecycle: {}, items: [item(1, false)] };
+    assert.deepEqual(fitInboxFile(file), { file, droppedResolved: 0, shortened: 0, droppedOpen: 0, fits: true });
+  });
+
+  it('drops the oldest resolved items first, so the file always loads back', () => {
+    const items = [...Array.from({ length: 1500 }, (_, n) => item(n, true)), item(9999, false)];
+    const { file, droppedResolved, droppedOpen } = fitInboxFile({ schemaVersion: 1, lifecycle: {}, items });
+    assert.ok(droppedResolved > 0);
+    assert.equal(droppedOpen, 0);
+    assert.ok(file.items.some((i) => i.title === 'q9999'), 'the open item survives');
+    assert.ok(!file.items.some((i) => i.title === 'q0'), 'the oldest resolved item went first');
+    const loaded = loadInboxFile(serializeStoredFile(file));
+    assert.ok(loaded.ok);
+  });
+
+  it('shortens open details and marks them truncated before dropping any open item', () => {
+    const items = Array.from({ length: 200 }, (_, n) => item(n, false));
+    const { file, shortened, droppedOpen, fits } = fitInboxFile({ schemaVersion: 1, lifecycle: {}, items }, 200 * 1024);
+    assert.equal(shortened, 200);
+    assert.equal(droppedOpen, 0);
+    assert.ok(fits);
+    assert.ok(file.items.every((i) => i.detail?.truncated === true && i.detail.text?.length === 512));
+    const loaded = loadInboxFile(serializeStoredFile(file));
+    assert.ok(loaded.ok && loaded.value.items.every((i) => i.detail?.truncated === true), 'the flag survives a reload');
+  });
+
+  it('drops open items from the fullest session first, never a session\'s only open permission', () => {
+    const S2 = 's_01JH000000000000000000000B';
+    const S3 = 's_01JH000000000000000000000C';
+    const items = [
+      ...Array.from({ length: 300 }, (_, n) => ({ ...item(n, false), sessionId: S1 })),
+      ...Array.from({ length: 20 }, (_, n) => ({ ...item(1000 + n, false), sessionId: S2 })),
+      { ...item(5000, false), sessionId: S3, kind: 'permission' as const },
+    ];
+    const { file, droppedOpen, fits } = fitInboxFile({ schemaVersion: 1, lifecycle: {}, items }, 100 * 1024);
+    assert.ok(fits);
+    assert.ok(droppedOpen > 0);
+    const count = (sid: string) => file.items.filter((i) => i.sessionId === sid).length;
+    assert.equal(count(S2), 20, 'the smaller session keeps everything');
+    assert.equal(count(S3), 1, 'the only permission stays');
+    assert.ok(count(S1) < 300);
+  });
+
+  it('fits 200 sessions × 50 open items in well under a second', () => {
+    const items = [];
+    for (let s = 0; s < 200; s++) {
+      for (let n = 0; n < 50; n++) {
+        items.push({ ...item(s * 50 + n, false), sessionId: `s_01JH${String(s).padStart(22, '0')}`, kind: n === 0 ? ('permission' as const) : ('question' as const) });
+      }
+    }
+    const started = performance.now();
+    const { file, fits, droppedOpen } = fitInboxFile({ schemaVersion: 1, lifecycle: {}, items });
+    const elapsed = performance.now() - started;
+    assert.ok(fits);
+    assert.ok(droppedOpen > 0);
+    assert.ok(serializeStoredFile(file).length <= STORAGE_LIMITS.maxInboxWriteBytes);
+    const perSession = new Map<string, number>();
+    for (const i of file.items) perSession.set(i.sessionId, (perSession.get(i.sessionId) ?? 0) + 1);
+    assert.equal(perSession.size, 200, 'every session keeps its permission');
+    assert.ok(file.items.filter((i) => i.kind === 'permission').length === 200);
+    assert.ok(elapsed < 1000, `took ${Math.round(elapsed)} ms`);
+  });
+
+  it('reports fits: false when only protected items are left', () => {
+    const items = Array.from({ length: 30 }, (_, n) => ({ ...item(n, false), sessionId: `s_01JH${String(n).padStart(22, '0')}`, kind: 'permission' as const }));
+    const result = fitInboxFile({ schemaVersion: 1, lifecycle: {}, items }, 1024);
+    assert.equal(result.fits, false);
+    assert.equal(result.file.items.length, 30);
+  });
+});
+
+describe('other files', () => {
+  it('groups.json uses the group sanitiser', () => {
+    const result = loadGroupsFile(JSON.stringify({ schemaVersion: 1, revision: 4, groups: [{ id: 'bad', name: 'x' }] }));
+    assert.deepEqual(result, { ok: true, value: { schemaVersion: 1, revision: 4, groups: [], collapsedBuckets: [] }, dropped: 1 });
+  });
+
+  it('settings.json keeps only known valid keys', () => {
+    assert.deepEqual(loadSettingsFile('{"schemaVersion":1,"bind":{"host":"0.0.0.0","port":5000},"auth":false}'), {
+      ok: true,
+      value: { schemaVersion: 1, bind: { port: 5000 } },
+      dropped: 0,
+    });
+  });
+
+  it('inbox.json keeps valid items and does not trust a persisted running state', () => {
+    const item = { id: 'i_01JH0000000000000000000000', sessionId: S1, kind: 'question', title: 'q', risk: 'unknown', confidence: 'hook', createdAt: '2026-12-30T10:00:00.000Z', stale: false };
+    const result = loadInboxFile(JSON.stringify({ schemaVersion: 1, lifecycle: { [S1]: 'running', [S2]: 'idle', bogus: 'idle' }, items: [item, item, { id: 'x' }] }));
+    assert.ok(result.ok);
+    if (!result.ok) return;
+    assert.equal(result.value.items.length, 1);
+    assert.equal(result.dropped, 2);
+    assert.deepEqual(result.value.lifecycle, { [S1]: 'unknown', [S2]: 'idle' });
+  });
+});
