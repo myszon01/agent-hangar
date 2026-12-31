@@ -202,8 +202,9 @@ collect this for you, comes in step 10.)
 - After a session ends you see its last 64 KiB of output; a full log and **Open full log** come in step 8. If the
   session host itself stopped (a crash, or the computer restarted), the session shows as lost and its output is
   gone.
-- Each running session keeps the last 2 MiB of output for a tab that reconnects or reloads. Past that, the tab
-  shows "[Earlier output is no longer available]" and Hangar asks the program to redraw its screen.
+- Each running session keeps the last 2 MiB of output for a tab that reconnects or reloads. Past that, a strip
+  above the terminal says earlier output is no longer available, and Hangar asks the program to redraw its
+  screen.
 - Every command has `--help`. `agent-hangar status` and `doctor` aren't in this build (step 10).
 - On Windows, Claude Code's hooks have been tested only with recorded payloads, not with a live login. If the
   session shows **Status unknown: no Hangar hooks heard from this agent** on Windows, that is the likely cause; please report it. Paths containing `$` or a
@@ -213,13 +214,17 @@ collect this for you, comes in step 10.)
 
 To try this without filling 2 MiB, make the buffer small: put `{"ringBufferBytes": 65536}` in `settings.json` in
 the settings folder (section 5; create the folder if it doesn't exist), stop every session and the session host
-(section 5, uninstall steps 1 and 2), then `agent-hangar start`. In a session run something
-full-screen with more than 64 KiB behind it, for example `seq 1 30000 | less` in Claude Code's shell mode
-(`!seq 1 30000 | less`), and press `G` to go to the end (or ask Claude Code for a long answer). Then reload the
-tab and run `agent-hangar open`. You should see the program's screen redrawn as it was (`less` redraws its page;
-Claude Code redraws its prompt). The "[Earlier output is no longer available]" note is written to the normal
-screen, so a full-screen program covers it: you see it only for normal-screen output (for example
-`!seq 1 30000` on its own) and at the top of an ended session's last output. Delete `settings.json` afterwards (it takes effect on the next host start).
+(section 5, uninstall steps 1 and 2), then `agent-hangar start` and start a session.
+
+1. **Normal screen**: in Claude Code, type `!seq 1 30000` and Enter (about 170 KiB of numbers). Reload the tab
+   and run `agent-hangar open`. You should see a strip above the terminal: **Earlier output is no longer
+   available: this shows the most recent output Hangar keeps.** with **Dismiss**. The terminal shows Claude Code
+   as it was, with the last numbers in its scrollback (scroll up) but not the first ones. The strip stays until you
+   dismiss it or select another session.
+2. **Ended session**: type `/exit` (or click **Stop**), reload the tab and run `agent-hangar open`, then select
+   the session. Its last 64 KiB of output is shown, with the same strip.
+
+Delete `settings.json` afterwards (it takes effect on the next host start).
 
 ## Optional: recording real hook payloads
 

@@ -44,6 +44,12 @@ type Phase = 'signing-in' | 'signed-out' | 'ready';
 /** A command with a Copy button that says whether it worked (a denied clipboard permission says so too). */
 function CopyCommand({ command }: { command: string }) {
   const [result, setResult] = useState<'idle' | 'copied' | 'failed'>('idle');
+  // "Copied" goes back to "Copy" after a moment, so a second copy shows again.
+  useEffect(() => {
+    if (result !== 'copied') return;
+    const timer = setTimeout(() => setResult('idle'), 2000);
+    return () => clearTimeout(timer);
+  }, [result]);
   const copy = async () => {
     try {
       if (navigator.clipboard === undefined) throw new Error('no clipboard');

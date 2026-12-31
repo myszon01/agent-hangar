@@ -7,7 +7,7 @@
  * `npx playwright-core install chromium` installed.
  */
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -191,6 +191,8 @@ describe('dashboard (browser)', () => {
     // Copy says whether it worked: Copied, or (clipboard denied) how to copy by hand. Never silent.
     await second.getByRole('button', { name: 'Copy' }).click();
     await second.getByText(/^Copied$|Couldn't copy; select the command/).first().waitFor();
+    // "Copied" goes back to "Copy" after a moment.
+    if ((await second.getByRole('button', { name: 'Copied' }).count()) > 0) await second.getByRole('button', { name: 'Copy', exact: true }).waitFor({ timeout: 5000 });
     await second.close();
 
     // A reload signs the tab out (nothing survives it); a fresh `open` link signs it in, and the terminal replays.
@@ -388,6 +390,7 @@ describe('dashboard (browser)', () => {
       // Stopped, the session keeps its last output: after a reload (a new sign-in), selecting it shows it.
       await page.getByRole('button', { name: 'Stop' }).click();
       await page.getByText(/This session has ended/).waitFor();
+      await page.reload();
       await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
       await page.locator('.sidebar').getByRole('button').filter({ hasText: path.basename(work) }).first().click();
       await shows('got after');
@@ -395,6 +398,56 @@ describe('dashboard (browser)', () => {
     } finally {
       await context.close();
       await second.close();
+    }
+  });
+
+  it('says in a strip that stays, not in terminal text, when earlier output is gone: live, and in an ended session', async () => {
+    const dir = { state: path.join(root, 's4'), runtime: path.join(root, 'r4'), config: path.join(root, 'c4') };
+    mkdirSync(dir.config, { recursive: true });
+    writeFileSync(path.join(dir.config, 'settings.json'), JSON.stringify({ ringBufferBytes: 64 * 1024 }));
+    const coordinator = await ownCoordinator(dir);
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+      await page.getByRole('button', { name: 'New session' }).click();
+      await page.getByLabel(/^Folder/).fill(work);
+      await page.getByRole('button', { name: 'Start session' }).click();
+      await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      const note = page.getByRole('note').filter({ hasText: 'Earlier output is no longer available' });
+      assert.equal(await note.count(), 0, 'no strip while nothing is trimmed');
+      await page.locator('[data-testid="terminal"]').click();
+      await page.keyboard.type('flood 200'); // about 200 KiB, past the 64 KiB buffer
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got flood 200'), undefined, { timeout: 30_000 });
+
+      // A reload (a new sign-in) replays what is kept: the strip says the rest is gone, and stays after the replay.
+      // A real reload (the sign-in link alone only changes the hash), then a new sign-in.
+      const signIn = async () => {
+        await page.reload();
+        await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+      };
+      await signIn();
+      await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      await note.waitFor();
+      await page.waitForTimeout(500);
+      assert.equal(await note.count(), 1, 'still there once the replay is drawn');
+      await note.getByRole('button', { name: 'Dismiss' }).click();
+      assert.equal(await note.count(), 0);
+
+      // Ended, its last 64 KiB are kept: shown again, with the strip.
+      await page.locator('[data-testid="terminal"]').click();
+      await page.keyboard.type('quit');
+      await page.keyboard.press('Enter');
+      await page.getByText(/This session has ended/).waitFor();
+      await signIn();
+      await page.locator('.sidebar').getByRole('button').filter({ hasText: path.basename(work) }).first().click();
+      await page.getByRole('status').filter({ hasText: /Exited/ }).waitFor();
+      await note.waitFor();
+      assert.ok((await terminalText(page)).includes('flood'), 'the kept output is shown');
+    } finally {
+      await context.close();
+      await coordinator.close();
     }
   });
 

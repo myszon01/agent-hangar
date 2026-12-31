@@ -53,6 +53,8 @@ export function Terminal({ sessionId }: { sessionId: string }) {
   const [exit, setExit] = useState<string | undefined>();
   /** Keystrokes typed while not connected were dropped (never queued: section 7); shown until connected again. */
   const [dropped, setDropped] = useState(false);
+  /** Output before the replay was trimmed from Hangar's buffer: said in a strip that stays until dismissed. */
+  const [trimmed, setTrimmed] = useState(false);
   /** When the next reconnect attempt starts (for the countdown), and how to start it now. */
   const [retryAt, setRetryAt] = useState<number | undefined>();
   const retryNow = useRef<() => void>(() => {});
@@ -193,8 +195,9 @@ export function Terminal({ sessionId }: { sessionId: string }) {
           case 'gap':
             // What this screen showed (or would have) is gone: start clean, say so, and take the modes in force
             // where the replay starts (section 7). The program repaints once the replay ends.
+            // (A strip over the terminal says so: text written here would scroll away under the replay.)
             term.reset();
-            term.write('\x1b[2m[Earlier output is no longer available]\x1b[0m\r\n');
+            setTrimmed(true);
             if (typeof message.preamble === 'string' && PREAMBLE_PATTERN.test(message.preamble)) term.write(message.preamble);
             offset = message.to;
             break;
@@ -284,6 +287,14 @@ export function Terminal({ sessionId }: { sessionId: string }) {
         {status === 'signed-out' && 'Signed out'}
         {status === 'exited' && `Exited (${exit ?? ''})`}
       </div>
+      {trimmed && (
+        <div className="terminal-trimmed" role="note">
+          <span>Earlier output is no longer available: this shows the most recent output Hangar keeps.</span>
+          <button type="button" onClick={() => setTrimmed(false)}>
+            Dismiss
+          </button>
+        </div>
+      )}
       <div className="terminal-frame">
         <div className="terminal" ref={host} data-testid="terminal" />
         {status === 'reconnecting' && (
