@@ -30,7 +30,8 @@ export function isSessionColour(value: unknown): value is SessionColour {
 
 export const SESSION_LIMITS = { maxNameChars: 80, maxPathChars: 4096 } as const;
 
-export type HostTarget = { backend: 'pty'; hostId: string; ptyId: string };
+/** Where a session runs: the host's own ID for it, and the host protocol major it runs under (section 5.1). */
+export type HostTarget = { backend: 'pty'; hostId: string; hostMajor: number };
 
 /** An agent's own conversation handle, used only by the coordinator to resume (section 6.11). */
 export interface ConversationRef {

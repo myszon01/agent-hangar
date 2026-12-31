@@ -5,9 +5,9 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { runCoordinator } from '../coordinator/main.ts';
+import { CoordinatorRunningError, runCoordinator } from '../coordinator/main.ts';
 import { runHost } from '../host/main.ts';
-import { DashboardOpenError, findCoordinator, openDashboard } from './dashboard.ts';
+import { CoordinatorUnreachableError, DashboardOpenError, findCoordinator, openDashboard, stopCoordinator } from './dashboard.ts';
 import { HangarPathError, resolveHangarPaths, type HangarPaths } from '../platform/paths.ts';
 
 export const HELP = `Usage: agent-hangar [command]
@@ -18,12 +18,14 @@ Commands:
                 --print       print a one-time dashboard link (valid 60 s) instead of opening a browser
                 --port <n>    listen on this port (default 4317, or config/settings.json)
   open        Open the dashboard of the running coordinator (--print as above)
+  stop        Stop the coordinator; sessions keep running in the session host
+                --logout      also sign out every dashboard (revokes all credentials)
   paths       Print the state, runtime and config directories
   host        Run the session host in the foreground (normally started by the coordinator)
   --version   Print the version
   --help      Print this help
 
-The dashboard itself, sessions and notify are not built yet.
+The dashboard itself, agent support and notify are not built yet.
 See docs/architecture.md.
 `;
 
@@ -101,16 +103,42 @@ async function start(paths: HangarPaths, io: Io, flags: DashboardFlags): Promise
     io.out(`A coordinator is already running (pid ${running.discovery.pid}).\n`);
     return flags.open ? showDashboard(paths, io, flags) : 0;
   }
-  return runCoordinator(paths, {
-    version: readVersion(),
-    log: (line) => io.err(`${new Date().toISOString()} coordinator: ${line}\n`),
-    ...(flags.port !== undefined && { flags: { bind: { port: flags.port } } }),
-    ...(process.env['AGENT_HANGAR_DEV'] === '1' && { dev: true }),
-    onReady: async (coordinator) => {
-      io.out(`Agent Hangar is running at http://${coordinator.host === '::1' ? '[::1]' : coordinator.host}:${coordinator.port}/ (Ctrl+C to stop)\n`);
-      if (flags.open) await showDashboard(paths, io, flags);
-    },
-  });
+  try {
+    return await runCoordinator(paths, {
+      version: readVersion(),
+      log: (line) => io.err(`${new Date().toISOString()} coordinator: ${line}\n`),
+      ...(flags.port !== undefined && { flags: { bind: { port: flags.port } } }),
+      ...(process.env['AGENT_HANGAR_DEV'] === '1' && { dev: true }),
+      onReady: async (coordinator) => {
+        io.out(`Agent Hangar is running at http://${coordinator.host === '::1' ? '[::1]' : coordinator.host}:${coordinator.port}/ (Ctrl+C to stop)\n`);
+        if (flags.open) await showDashboard(paths, io, flags);
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof CoordinatorRunningError)) throw error;
+    // Another `start` won the lock just now: report it once it answers, as when it was already running.
+    for (let i = 0; i < 25; i++) {
+      const other = await findCoordinator(paths);
+      if (other !== undefined) {
+        io.out(`A coordinator is already running (pid ${other.discovery.pid}).\n`);
+        return flags.open ? showDashboard(paths, io, flags) : 0;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    io.err(`agent-hangar: ${error.message}\n`);
+    return 1;
+  }
+}
+
+async function stop(paths: HangarPaths, io: Io, logout: boolean): Promise<number> {
+  const running = await findCoordinator(paths);
+  if (running === undefined) {
+    io.out('No coordinator is running.\n');
+    return 0;
+  }
+  await stopCoordinator(paths, running, { logout });
+  io.out(`Stopped the coordinator (pid ${running.discovery.pid})${logout ? ' and signed out every dashboard' : ''}. Sessions keep running; \`agent-hangar start\` picks them up again.\n`);
+  return 0;
 }
 
 /** Commands that run until stopped. Everything else is synchronous (`run`). */
@@ -123,7 +151,29 @@ export async function runAsync(argv: readonly string[], io: Io): Promise<number>
     }
     const resolved = paths(io);
     if (resolved === undefined) return 1;
-    return argv[0] === 'start' ? start(resolved, io, flags) : showDashboard(resolved, io, flags);
+    try {
+      return await (argv[0] === 'start' ? start(resolved, io, flags) : showDashboard(resolved, io, flags));
+    } catch (error) {
+      if (!(error instanceof CoordinatorUnreachableError)) throw error;
+      io.err(`agent-hangar: ${error.message}\n`);
+      return 1;
+    }
+  }
+  if (argv[0] === 'stop') {
+    const extra = argv.slice(1).filter((a) => a !== '--logout');
+    if (extra.length > 0) {
+      io.err(`agent-hangar stop: unknown option "${extra[0]}"\n`);
+      return 2;
+    }
+    const resolved = paths(io);
+    if (resolved === undefined) return 1;
+    try {
+      return await stop(resolved, io, argv.includes('--logout'));
+    } catch (error) {
+      if (!(error instanceof CoordinatorUnreachableError || error instanceof DashboardOpenError)) throw error;
+      io.err(`agent-hangar: ${error.message}\n`);
+      return 1;
+    }
   }
   if (argv[0] === 'host') {
     if (argv.length > 1) {

@@ -1,19 +1,24 @@
 /**
- * Starting the coordinator (docs/architecture.md, section 4.1). This slice (step 4a) brings up the HTTP server,
- * authentication, discovery and the event log; the session registry, launch and adoption come in step 4b.
+ * Starting the coordinator (docs/architecture.md, section 4.1).
  *
  * 1. Settings: defaults → `config/settings.json` → flags.
  * 2. The control secret (`tokens/control`) and the persisted credential hashes are loaded.
- * 3. Leftover launcher pages are swept.
+ * 3. Leftover launcher pages are swept; `sessions.json` and `groups.json` are loaded.
  * 4. It binds the configured loopback address and port (4317), falling back to an OS-chosen port if taken.
  * 5. It writes `coordinator.json`, and removes it again on close if it is still ours.
+ * 6. In the background it connects to the session host (starting it from this package's installed copy if
+ *    nothing answers), adopts what the host still runs, then tidies unused copies. A coordinator that can't reach
+ *    the host still serves; launches answer `host_unavailable` and the link keeps retrying.
+ *
+ * Stopping the coordinator (`agent-hangar stop`, SIGINT, SIGTERM) never stops sessions: they keep running in
+ * the host and the next coordinator adopts them.
  */
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { readFileBounded } from '../platform/files.ts';
 import { ensurePrivateDir } from '../platform/ipc.ts';
 import type { HangarPaths } from '../platform/paths.ts';
-import { processIdentity } from '../platform/lock.ts';
+import { LockTimeoutError, acquireLock, processIdentity, type LockHandle } from '../platform/lock.ts';
 import { loadOrCreateSecret } from '../platform/secret.ts';
 import { DISCOVERY_SCHEMA_VERSION, HTTP_API_VERSION, HTTP_CAPABILITIES } from '../protocol/http.ts';
 import { resolveSettings, type Settings, type SettingsLayer } from '../protocol/settings.ts';
@@ -23,13 +28,26 @@ import { removeDiscovery, writeDiscovery } from './discovery.ts';
 import { EventLog } from './events.ts';
 import { removeLauncherPage, sweepLauncherPages } from './launcher.ts';
 import { CoordinatorServer } from './server.ts';
+import type { AgentAdapters } from '../agents/adapter.ts';
+import { HostLink, HostNotRunningError, defaultHostConnector, tidyCopies, type HostConnector } from './hosts.ts';
+import { SessionManager } from './sessions.ts';
 
 export interface CoordinatorOptions {
   version: string;
   log: (line: string) => void;
+  /** How long to wait for the coordinator lock (COORDINATOR_LOCK_WAIT_MS). */
+  lockWaitMs?: number;
   /** CLI flags, the last settings layer. */
   flags?: SettingsLayer;
   dev?: boolean;
+  /** Agent adapters (none until step 5; tests register a fake). */
+  adapters?: AgentAdapters;
+  /** How to reach the session host (default: this package's installed copy). */
+  hostConnector?: HostConnector;
+  /** Where the installed copy's files come from, for the default connector (tests: the checkout's src/). */
+  distRoot?: string;
+  /** The environment agents inherit. */
+  agentEnv?: NodeJS.ProcessEnv;
 }
 
 export interface RunningCoordinator {
@@ -37,6 +55,10 @@ export interface RunningCoordinator {
   host: Settings['bind']['host'];
   port: number;
   settings: Settings;
+  sessions: SessionManager;
+  hosts: HostLink;
+  /** Resolves when `agent-hangar stop` asked this coordinator to stop. */
+  stopRequested: Promise<{ logout: boolean }>;
   close(): Promise<void>;
 }
 
@@ -55,9 +77,38 @@ function readUserSettings(paths: HangarPaths, log: (line: string) => void): unkn
   return loaded.value;
 }
 
+/** Another coordinator holds this state directory's lock. */
+export class CoordinatorRunningError extends Error {
+  override name = 'CoordinatorRunningError';
+}
+
+/** How long a start waits for the coordinator lock: long enough for a coordinator that is stopping to let go. */
+export const COORDINATOR_LOCK_WAIT_MS = 3000;
+
+/**
+ * Starts a coordinator. It first takes `<state>/coordinator.lock` and holds it until it closes, so two
+ * coordinators never share one state directory (sessions.json and credentials.json would overwrite each
+ * other). The lock records the PID and process identity, so a coordinator that was killed doesn't block the next.
+ */
 export async function startCoordinator(paths: HangarPaths, options: CoordinatorOptions): Promise<RunningCoordinator> {
-  const log = options.log;
   ensurePrivateDir(paths.state);
+  let lock: LockHandle;
+  try {
+    lock = await acquireLock(path.join(paths.state, 'coordinator.lock'), options.lockWaitMs ?? COORDINATOR_LOCK_WAIT_MS);
+  } catch (error) {
+    if (error instanceof LockTimeoutError) throw new CoordinatorRunningError(`another coordinator is using ${paths.state}: ${error.message}`);
+    throw error;
+  }
+  try {
+    return await startLocked(paths, options, lock);
+  } catch (error) {
+    await lock.release();
+    throw error;
+  }
+}
+
+async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock: LockHandle): Promise<RunningCoordinator> {
+  const log = options.log;
   ensurePrivateDir(paths.runtime);
   const settings = resolveSettings(readUserSettings(paths, log), options.flags ?? {});
   const instanceId = randomBytes(9).toString('base64url');
@@ -69,7 +120,25 @@ export async function startCoordinator(paths: HangarPaths, options: CoordinatorO
 
   const events = new EventLog(instanceId);
   const codes = new LaunchCodes();
+  const hosts = new HostLink({
+    connect: options.hostConnector ?? defaultHostConnector(paths, { version: options.version, log, ...(options.distRoot !== undefined && { distRoot: options.distRoot }) }),
+    log,
+  });
+  const sessions = new SessionManager({
+    paths,
+    events,
+    hosts,
+    adapters: options.adapters ?? new Map(),
+    maxSessions: settings.maxSessions,
+    log,
+    ...(options.agentEnv !== undefined && { env: options.agentEnv }),
+  });
+  sessions.load();
+  let requestStop!: (value: { logout: boolean }) => void;
+  const stopRequested = new Promise<{ logout: boolean }>((resolve) => (requestStop = resolve));
   const server = new CoordinatorServer({
+    sessions,
+    onStop: (value) => requestStop(value),
     version: options.version,
     events,
     codes,
@@ -81,6 +150,11 @@ export async function startCoordinator(paths: HangarPaths, options: CoordinatorO
       instanceId,
       capabilities: [...HTTP_CAPABILITIES],
       settings: { terminal: { ...settings.terminal }, maxSessions: settings.maxSessions },
+      sessions: sessions.views(),
+      groups: sessions.groups,
+      sidebar: sessions.sidebar(),
+      unknownSessions: sessions.unknownSessions.length,
+      host: hosts.current === undefined ? { connected: false } : { connected: true, versionId: hosts.current.info.versionId },
       eventsSeq: events.seq,
     }),
     ...(options.dev === true && { dev: true }),
@@ -110,36 +184,70 @@ export async function startCoordinator(paths: HangarPaths, options: CoordinatorO
   });
   log(`listening on ${settings.bind.host === '::1' ? '[::1]' : settings.bind.host}:${port} (instance ${instanceId}, pid ${process.pid})`);
 
+  let tidied = false;
+  hosts.on('connected', (host) => {
+    if (tidied) return;
+    tidied = true;
+    void tidyCopies(paths, host.info.instanceId, log);
+  });
+  // Adopt the sessions of a host that is already running; one is started only when a session needs it.
+  hosts.ensure(false).catch((error: unknown) => {
+    if (!(error instanceof HostNotRunningError)) log(error instanceof Error ? error.message : String(error));
+  });
+
   let closed = false;
   return {
     instanceId,
     host: settings.bind.host,
     port,
     settings,
+    sessions,
+    hosts,
+    stopRequested,
     async close() {
       if (closed) return;
       closed = true;
       codes.clear();
       await server.close();
+      hosts.close();
+      await sessions.flush();
       await credentials.flush();
       removeDiscovery(paths, instanceId);
+      await lock.release();
       log('stopped');
     },
   };
 }
 
-/** Runs the coordinator until SIGINT or SIGTERM. Returns the exit code. */
+/** Runs the coordinator until SIGINT, SIGTERM or `agent-hangar stop`. Returns the exit code. */
 export async function runCoordinator(paths: HangarPaths, options: CoordinatorOptions & { onReady?: (c: RunningCoordinator) => void | Promise<void> }): Promise<number> {
-  const coordinator = await startCoordinator(paths, options);
-  await options.onReady?.(coordinator);
-  await new Promise<void>((resolve) => {
-    const stop = (signal: NodeJS.Signals) => {
-      options.log(`${signal}: stopping`);
-      resolve();
-    };
-    process.once('SIGINT', stop);
-    process.once('SIGTERM', stop);
-  });
-  await coordinator.close();
-  return 0;
+  // The signal handlers go in before anything starts: a signal during startup is kept until the coordinator
+  // can close cleanly, and one sent as soon as the "running at" line appears still stops it cleanly.
+  let signalled = false;
+  let onSignal: (() => void) | undefined;
+  const handler = (signal: NodeJS.Signals) => {
+    options.log(`${signal}: stopping`);
+    signalled = true;
+    onSignal?.();
+  };
+  process.once('SIGINT', handler);
+  process.once('SIGTERM', handler);
+  try {
+    const coordinator = await startCoordinator(paths, options);
+    const stopped = new Promise<void>((resolve) => {
+      onSignal = resolve;
+      if (signalled) resolve();
+      void coordinator.stopRequested.then(({ logout }) => {
+        options.log(`stop requested${logout ? ' (all dashboard credentials revoked)' : ''}; sessions keep running in the host`);
+        resolve();
+      });
+    });
+    if (!signalled) await options.onReady?.(coordinator);
+    await stopped;
+    await coordinator.close();
+    return 0;
+  } finally {
+    process.removeListener('SIGINT', handler);
+    process.removeListener('SIGTERM', handler);
+  }
 }

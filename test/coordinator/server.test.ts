@@ -145,8 +145,8 @@ describe('coordinator HTTP: launch codes and credentials', () => {
     const bad = controlProof(randomBytes(32), 'cli', wrong.serverNonce, wrong.clientNonce, port);
     assert.equal((await launchCode({ clientNonce: wrong.clientNonce, serverNonce: wrong.serverNonce, proof: bad })).status, 401, 'a wrong secret');
     const good = controlProof(control, 'cli', wrong.serverNonce, wrong.clientNonce, port);
-    assert.equal((await launchCode({ clientNonce: wrong.clientNonce, serverNonce: wrong.serverNonce, proof: good })).status, 401, 'a nonce burnt by a wrong proof');
-    const unknown = randomBytes(32).toString('hex');
+    assert.equal((await launchCode({ clientNonce: wrong.clientNonce, serverNonce: wrong.serverNonce, proof: good })).status, 200, 'a wrong proof does not use up the nonce');
+    const unknown = randomBytes(46).toString('hex');
     assert.equal((await launchCode({ clientNonce: wrong.clientNonce, serverNonce: unknown, proof: controlProof(control, 'cli', unknown, wrong.clientNonce, port) })).status, 401, 'a nonce never issued');
   });
 

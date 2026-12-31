@@ -27,12 +27,16 @@ import {
   parseChallengeRequest,
   parseExchangeRequest,
   parseLaunchCodeRequest,
+  parseStopRequest,
   type HealthResponse,
 } from '../protocol/http.ts';
 import { parseJsonStrict } from '../protocol/json.ts';
 import { CREDENTIAL_PATTERN } from '../protocol/terminal.ts';
 import { ControlChallenges, type CredentialStore, type LaunchCodes } from './auth.ts';
 import type { EventLog } from './events.ts';
+import { SessionError, type SessionManager } from './sessions.ts';
+import { SESSION_ERRORS, parseLaunchRequest, parseSessionPatch, sessionIdFromPath } from '../protocol/api.ts';
+import { revisionTag } from '../protocol/groups.ts';
 
 export const SERVER_LIMITS = {
   maxEventStreams: 32,
@@ -64,6 +68,10 @@ export interface CoordinatorServerOptions {
   /** Shorter limits, for tests. */
   timings?: ServerTimings;
   now?: () => number;
+  /** The session registry; without it the session and group routes answer 503. */
+  sessions?: SessionManager;
+  /** `POST /api/control/stop` succeeded: the coordinator should stop (after the answer is sent). */
+  onStop?: (options: { logout: boolean }) => void;
 }
 
 class HttpError extends Error {
@@ -82,9 +90,9 @@ const BASE_HEADERS = {
   'Referrer-Policy': 'no-referrer',
 } as const;
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   const text = JSON.stringify(body);
-  res.writeHead(status, { ...BASE_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(text) });
+  res.writeHead(status, { ...BASE_HEADERS, ...headers, 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(text) });
   res.end(text);
 }
 
@@ -223,9 +231,70 @@ export class CoordinatorServer {
         return sendJson(res, 200, this.#options.state());
       case 'GET /api/events':
         return this.#eventStream(req, res, this.#requireCredential(req));
+      case 'POST /api/control/stop':
+        return this.#stop(req, res);
       default:
-        throw new HttpError(404, 'not_found', `no route ${method} ${url.pathname.slice(0, 100)}`);
+        return this.#sessionRoutes(req, res, method, url.pathname);
     }
+  }
+
+  /** `/api/sessions…` and `/api/groups` (section 5.2). */
+  async #sessionRoutes(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
+    const notFound = () => new HttpError(404, 'not_found', `no route ${method} ${pathname.slice(0, 100)}`);
+    const parts = pathname.split('/'); // ['', 'api', 'sessions', id?, action?]
+    if (parts[2] !== 'sessions' && parts[2] !== 'groups') throw notFound();
+    if (parts.length > 5 || (parts[2] === 'groups' && parts.length !== 3)) throw notFound();
+    this.#requireCredential(req);
+    if (method !== 'GET') this.#requireOwnOrigin(req);
+    const sessions = this.#options.sessions;
+    if (sessions === undefined) throw new HttpError(503, 'host_unavailable', 'sessions are not available');
+    try {
+      if (parts[2] === 'groups') {
+        if (method === 'GET') return sendJson(res, 200, { groups: sessions.groups }, { ETag: revisionTag(sessions.groups) });
+        if (method !== 'PUT') throw notFound();
+        const ifMatch = req.headers['if-match'];
+        const groups = sessions.putGroups(typeof ifMatch === 'string' ? ifMatch : undefined, await readJsonBody(req));
+        return sendJson(res, 200, { groups }, { ETag: revisionTag(groups) });
+      }
+      if (parts.length === 3) {
+        if (method === 'GET') return sendJson(res, 200, { sessions: sessions.views() });
+        if (method !== 'POST') throw notFound();
+        const request = parseLaunchRequest(await readJsonBody(req));
+        if (request === undefined) throw new HttpError(400, 'bad_request', 'expected {kind, cwd, name?, groupId?, cols?, rows?}');
+        return sendJson(res, 201, { session: await sessions.launch(request) });
+      }
+      const id = sessionIdFromPath(parts[3]);
+      if (id === undefined) throw notFound();
+      const action = parts[4];
+      if (action === undefined) {
+        if (method === 'GET') return sendJson(res, 200, { session: sessions.view(id) });
+        if (method === 'DELETE') {
+          await sessions.remove(id);
+          return sendJson(res, 200, { removed: id });
+        }
+        if (method !== 'PATCH') throw notFound();
+        const patch = parseSessionPatch(await readJsonBody(req));
+        if (patch === undefined) throw new HttpError(400, 'bad_request', 'expected one or more of {name, colour, groupId}');
+        return sendJson(res, 200, { session: sessions.patch(id, patch) });
+      }
+      if (method !== 'POST' || (action !== 'stop' && action !== 'resume')) throw notFound();
+      await readJsonBody(req);
+      return sendJson(res, 200, { session: action === 'stop' ? await sessions.stop(id) : await sessions.resume(id) });
+    } catch (error) {
+      if (error instanceof SessionError) throw new HttpError(SESSION_ERRORS[error.code], error.code, error.message);
+      throw error;
+    }
+  }
+
+  /** `agent-hangar stop [--logout]`: the control handshake with its own proof role, so a launch-code proof can't stop it. */
+  async #stop(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.headers.origin !== undefined) throw new HttpError(403, 'bad_origin', 'the coordinator is stopped from the CLI, never a browser');
+    const body = parseStopRequest(await readJsonBody(req));
+    if (body === undefined) throw new HttpError(400, 'bad_request', 'expected the control handshake: {clientNonce, serverNonce, proof, logout?}');
+    if (!this.#challenges.accept(body, this.#port, 'cli-stop')) throw new HttpError(401, 'unauthorized', 'the control proof is wrong, or its challenge expired or was used');
+    if (body.logout) await this.#options.credentials.revokeAll();
+    sendJson(res, 200, { stopping: true, loggedOut: body.logout });
+    res.once('finish', () => this.#options.onStop?.({ logout: body.logout }));
   }
 
   #requireCredential(req: IncomingMessage): string {
@@ -249,7 +318,7 @@ export class CoordinatorServer {
     if (req.headers.origin !== undefined) throw new HttpError(403, 'bad_origin', 'launch codes are minted by the CLI, never from a browser');
     const body = parseLaunchCodeRequest(await readJsonBody(req));
     if (body === undefined) throw new HttpError(400, 'bad_request', 'expected the control handshake: {clientNonce, serverNonce, proof, launcher?}');
-    // The server nonce is consumed here, right or wrong (single use).
+    // A valid proof redeems the server nonce (single use).
     if (!this.#challenges.accept(body, this.#port)) throw new HttpError(401, 'unauthorized', 'the control proof is wrong, or its challenge expired or was used');
     const launcher = body.launcher;
     const remove = this.#options.removeLauncher;

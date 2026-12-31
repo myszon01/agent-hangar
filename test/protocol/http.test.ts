@@ -49,7 +49,7 @@ describe('HTTP checks', () => {
     assert.deepEqual(parseExchangeRequest({ code: 'A'.repeat(22) }), { code: 'A'.repeat(22) });
     assert.equal(parseExchangeRequest({ code: 'A'.repeat(22), extra: 1 }), undefined);
     assert.equal(parseExchangeRequest({ code: 'A'.repeat(21) }), undefined);
-    const handshake = { clientNonce: 'a'.repeat(64), serverNonce: 'b'.repeat(64), proof: 'c'.repeat(64) };
+    const handshake = { clientNonce: 'a'.repeat(64), serverNonce: 'b'.repeat(92), proof: 'c'.repeat(64) };
     assert.deepEqual(parseLaunchCodeRequest(handshake), handshake);
     assert.deepEqual(parseLaunchCodeRequest({ ...handshake, launcher: `open-${'0'.repeat(32)}.html` }), { ...handshake, launcher: `open-${'0'.repeat(32)}.html` });
     assert.equal(parseLaunchCodeRequest({}), undefined, 'the handshake is required');
@@ -59,8 +59,8 @@ describe('HTTP checks', () => {
     assert.equal(parseLaunchCodeRequest([]), undefined);
     assert.deepEqual(parseChallengeRequest({ clientNonce: 'a'.repeat(64) }), { clientNonce: 'a'.repeat(64) });
     assert.equal(parseChallengeRequest({ clientNonce: 'a'.repeat(63) }), undefined);
-    assert.deepEqual(parseChallengeResponse({ serverNonce: 'a'.repeat(64), proof: 'b'.repeat(64) }), { serverNonce: 'a'.repeat(64), proof: 'b'.repeat(64) });
-    assert.equal(parseChallengeResponse({ serverNonce: 'a'.repeat(64), proof: 'b'.repeat(64), x: 1 }), undefined);
+    assert.deepEqual(parseChallengeResponse({ serverNonce: 'a'.repeat(92), proof: 'b'.repeat(64) }), { serverNonce: 'a'.repeat(92), proof: 'b'.repeat(64) });
+    assert.equal(parseChallengeResponse({ serverNonce: 'a'.repeat(92), proof: 'b'.repeat(64), x: 1 }), undefined);
     assert.notEqual(controlProofInput('cli', 'x', 'y', 1), controlProofInput('coordinator', 'x', 'y', 1));
   });
 

@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   STORAGE_LIMITS,
   fitInboxFile,
+  fitSessionRecords,
   inboxFileBytes,
   loadGroupsFile,
   loadInboxFile,
@@ -95,6 +96,48 @@ describe('sessions.json', () => {
     if (!first.ok) return;
     const again = loadSessionsFile(serializeStoredFile(first.value));
     assert.deepEqual(again, { ok: true, value: first.value, dropped: 0 });
+  });
+});
+
+describe('fitSessionRecords', () => {
+  const at = (i: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString();
+  const rec = (i: number, extra: Record<string, unknown> = {}) => sanitizeSessionRecord({ ...session, id: `s_01JH${String(i).padStart(22, '0')}`, createdAt: at(i), ...extra })!;
+
+  it('keeps records that fit as they are', () => {
+    const records = [rec(1), rec(2)];
+    assert.deepEqual(fitSessionRecords(records), { kept: records, evicted: [] });
+  });
+
+  it('forgets the oldest ended sessions first, by count', () => {
+    const records = [rec(5), rec(1), rec(3), rec(2), rec(4)];
+    const { kept, evicted } = fitSessionRecords(records, { maxCount: 3, maxBytes: 1e9 });
+    assert.deepEqual(evicted.map((r) => r.createdAt), [at(1), at(2)]);
+    assert.deepEqual(kept.map((r) => r.createdAt), [at(5), at(3), at(4)], 'file order is kept');
+  });
+
+  it('never forgets a running, starting or reconnectable session, even over the limits', () => {
+    const target = { backend: 'pty', hostId: 'h_01JH0000000000000000000000', hostMajor: 1 };
+    const live = [rec(1, { status: 'running', hostTarget: target }), { ...rec(2), status: 'starting' as const }, { ...rec(3, { hostTarget: target }), status: 'running' as const }];
+    const lostForGood = { ...rec(4), status: 'lost' as const };
+    const crashed = { ...rec(5), status: 'crashed' as const };
+    const { kept, evicted } = fitSessionRecords([...live, lostForGood, crashed], { maxCount: 1, maxBytes: 1e9 });
+    assert.deepEqual(evicted, [lostForGood, crashed]);
+    assert.deepEqual(kept, live);
+  });
+
+  it('fits by bytes too, so the file always loads back', () => {
+    const records = Array.from({ length: 50 }, (_, i) => rec(i, { name: 'x'.repeat(200) }));
+    const { kept } = fitSessionRecords(records, { maxCount: 1000, maxBytes: 4000 });
+    assert.ok(kept.length > 0 && kept.length < 50);
+    assert.ok(Buffer.byteLength(serializeStoredFile({ schemaVersion: 1, sessions: kept })) <= 4000);
+    assert.equal(STORAGE_LIMITS.maxSessionsWriteBytes < STORAGE_LIMITS.maxFileBytes, true);
+  });
+
+  it('loading reads every entry, so a session late in a long file is not dropped', () => {
+    const many = Array.from({ length: STORAGE_LIMITS.maxSessions + 5 }, (_, i) => ({ ...session, id: `s_01JH${String(i).padStart(22, '0')}` }));
+    const result = loadSessionsFile(JSON.stringify({ schemaVersion: 1, sessions: many }));
+    assert.ok(result.ok);
+    if (result.ok) assert.equal(result.value.sessions.length, STORAGE_LIMITS.maxSessions + 5);
   });
 });
 

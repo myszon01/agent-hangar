@@ -102,19 +102,67 @@ describe('agent-hangar start and open', () => {
       assert.equal(second.code, 0);
       assert.match(second.out, /already running/);
 
+      // `stop` works the same on every OS (it doesn't rely on a signal handler).
       const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
-      child.kill('SIGTERM');
-      const code = await exited;
-      if (process.platform !== 'win32') {
-        // Windows has no SIGTERM handler to run: the process is just ended.
-        assert.equal(code, 0);
-        assert.ok(!existsSync(join(home, 'state', 'coordinator.json')));
-      }
+      const stopped = await open(['stop', '--logout']);
+      assert.equal(stopped.code, 0, stopped.err);
+      assert.match(stopped.out, /Stopped the coordinator .* signed out every dashboard\. Sessions keep running/);
+      assert.equal(await exited, 0);
+      assert.ok(!existsSync(join(home, 'state', 'coordinator.json')));
+      assert.match((await open(['stop'])).out, /No coordinator is running/);
+      assert.equal((await open(['stop', '--bogus'])).code, 2);
       const after = await open(['open', '--print']);
       assert.equal(after.code, 1);
       assert.match(after.err, /no coordinator is running/);
+
+      // A signal stops it cleanly too (Windows has no SIGTERM handler to run: the process is just ended).
+      const again = spawn(process.execPath, [main, 'start', '--no-open', '--port', '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let againOut = '';
+      again.stdout.on('data', (d) => (againOut += d));
+      again.stderr.resume();
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`no start line: ${againOut}`)), 20_000);
+        again.stdout.on('data', () => /running at/.test(againOut) && (clearTimeout(timer), resolve()));
+      });
+      const againExited = new Promise<number | null>((resolve) => again.once('exit', resolve));
+      again.kill('SIGTERM');
+      const code = await againExited;
+      if (process.platform !== 'win32') {
+        assert.equal(code, 0);
+        assert.ok(!existsSync(join(home, 'state', 'coordinator.json')));
+      }
     } finally {
       child.kill('SIGKILL');
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('two starts at once give one coordinator; the other reports it', { timeout: 60_000 }, async () => {
+    const { spawn } = await import('node:child_process');
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const home = mkdtempSync(join(tmpdir(), 'ah-cli-twice-'));
+    const main = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
+    const env = { ...process.env, AGENT_HANGAR_HOME: home };
+    const children = [0, 1].map(() => {
+      const c = spawn(process.execPath, [main, 'start', '--no-open', '--port', '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      const state = { out: '', err: '', exit: new Promise<number | null>((resolve) => c.once('exit', resolve)) };
+      c.stdout.on('data', (d) => (state.out += d));
+      c.stderr.on('data', (d) => (state.err += d));
+      return { c, state };
+    });
+    try {
+      // One of them exits, saying another is running; the other keeps running.
+      const loser = await Promise.race(children.map(async (x) => (await x.state.exit, x)));
+      assert.equal(await loser.state.exit, 0, loser.state.err);
+      assert.match(loser.state.out, /already running/);
+      const winner = children.find((x) => x !== loser)!;
+      for (let i = 0; i < 200 && !/running at/.test(winner.state.out); i++) await new Promise((r) => setTimeout(r, 50));
+      assert.match(winner.state.out, /running at/);
+      const stop = spawn(process.execPath, [main, 'stop'], { env, stdio: 'ignore' });
+      await new Promise((resolve) => stop.once('exit', resolve));
+      assert.equal(await winner.state.exit, 0);
+    } finally {
+      for (const x of children) x.c.kill('SIGKILL');
       rmSync(home, { recursive: true, force: true });
     }
   });

@@ -108,14 +108,16 @@ describe('the control handshake', () => {
     assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce, proof: cli }, 4317), false, 'replayed');
   });
 
-  it('refuses a wrong secret, a swapped role, another port, another client nonce, and burns the nonce', () => {
+  it('refuses a wrong secret, a swapped role, another port, another client nonce, and a wrong attempt does not redeem the nonce', () => {
     const challenges = new ControlChallenges(secret);
     const attempt = (make: (serverNonce: string) => { clientNonce: string; proof: string }, port = 4317) => {
       const { serverNonce } = challenges.answer(nonce('a'), 4317);
+      const redeemed = challenges.size;
       const { clientNonce, proof } = make(serverNonce);
       const result = challenges.accept({ clientNonce, serverNonce, proof }, port);
-      // Whatever happened, the nonce is gone: the right proof no longer works either.
-      assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce, proof: controlProof(secret, 'cli', serverNonce, nonce('a'), 4317) }, 4317), false);
+      // Only a valid proof redeems a nonce (so a flood of wrong ones holds no state); the right one still works.
+      assert.equal(challenges.size, redeemed);
+      assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce, proof: controlProof(secret, 'cli', serverNonce, nonce('a'), 4317) }, 4317), true);
       return result;
     };
     assert.equal(attempt((s) => ({ clientNonce: nonce('a'), proof: controlProof(Buffer.alloc(32, 8), 'cli', s, nonce('a'), 4317) })), false);
@@ -124,15 +126,38 @@ describe('the control handshake', () => {
     assert.equal(attempt((s) => ({ clientNonce: nonce('b'), proof: controlProof(secret, 'cli', s, nonce('b'), 4317) })), false);
   });
 
-  it('challenges expire, and at most maxChallenges stay open', () => {
-    let now = 0;
+  it('challenges expire; a flood of them holds no state and does not void an open one', () => {
+    let now = 1_000_000;
+    const challenges = new ControlChallenges(secret, () => now);
+    const late = challenges.answer(nonce('a'), 1);
+    now += CONTROL_LIMITS.challengeTtlMs;
+    assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce: late.serverNonce, proof: controlProof(secret, 'cli', late.serverNonce, nonce('a'), 1) }, 1), false, 'expired');
+
+    const real = challenges.answer(nonce('a'), 1);
+    for (let i = 0; i < 100_000; i++) challenges.answer(nonce('c'), 1);
+    assert.equal(challenges.size, 0, 'answering challenges stores nothing');
+    assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce: real.serverNonce, proof: controlProof(secret, 'cli', real.serverNonce, nonce('a'), 1) }, 1), true);
+    assert.equal(challenges.size, 1, 'only a redeemed nonce is remembered');
+    now += CONTROL_LIMITS.challengeTtlMs;
+    challenges.accept({ clientNonce: nonce('a'), serverNonce: real.serverNonce, proof: '0'.repeat(64) }, 1);
+    challenges.answer(nonce('a'), 1);
+    const again = challenges.answer(nonce('a'), 1);
+    assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce: again.serverNonce, proof: controlProof(secret, 'cli', again.serverNonce, nonce('a'), 1) }, 1), true);
+    assert.equal(challenges.size, 1, 'redeemed nonces are forgotten once expired');
+  });
+
+  it('refuses a server nonce it did not issue, or with its time changed', () => {
+    let now = 1_000_000;
     const challenges = new ControlChallenges(secret, () => now);
     const { serverNonce } = challenges.answer(nonce('a'), 1);
-    now += CONTROL_LIMITS.challengeTtlMs;
-    assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce, proof: controlProof(secret, 'cli', serverNonce, nonce('a'), 1) }, 1), false);
-    for (let i = 0; i < CONTROL_LIMITS.maxChallenges + 10; i++) challenges.answer(nonce('c'), 1);
-    assert.equal(challenges.size, CONTROL_LIMITS.maxChallenges);
+    const forged = (now + 5).toString(16).padStart(12, '0') + serverNonce.slice(12);
+    const other = new ControlChallenges(Buffer.alloc(32, 9), () => now).answer(nonce('a'), 1).serverNonce;
+    for (const candidate of [forged, other, '0'.repeat(92)])
+      assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce: candidate, proof: controlProof(secret, 'cli', candidate, nonce('a'), 1) }, 1), false);
+    now -= 1;
+    assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce, proof: controlProof(secret, 'cli', serverNonce, nonce('a'), 1) }, 1), false, 'issued in the future');
   });
+
 });
 
 describe('the event log', () => {

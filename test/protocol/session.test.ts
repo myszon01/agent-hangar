@@ -10,7 +10,7 @@ const record: SessionRecord = {
   bucketKey: 'git:/home/u/app/.git',
   status: 'exited',
   createdAt: '2026-12-30T10:00:00.000Z',
-  hostTarget: { backend: 'pty', hostId: 'h_01JH0000000000000000000000', ptyId: 'p1' },
+  hostTarget: { backend: 'pty', hostId: 'h_01JH0000000000000000000000', hostMajor: 1 },
   conversationRef: { kind: 'claude', value: '0b1c2d3e-0000-4000-8000-000000000000' },
   exit: { code: 0, signal: 'SIGTERM' },
 };

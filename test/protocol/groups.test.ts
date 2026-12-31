@@ -92,7 +92,7 @@ describe('group moves and revisions', () => {
   it('checks If-Match revisions', () => {
     assert.deepEqual(checkRevision(model, '7'), { ok: true });
     assert.deepEqual(checkRevision(model, '"7"'), { ok: true });
-    assert.deepEqual(checkRevision(model, 'W/"7"'), { ok: true });
+    assert.deepEqual(checkRevision(model, 'W/"7"'), { ok: false, error: 'stale_revision', current: 7 }, 'a weak tag never matches (strong comparison)');
     assert.deepEqual(checkRevision(model, '6'), { ok: false, error: 'stale_revision', current: 7 });
     assert.deepEqual(checkRevision(model, '07'), { ok: false, error: 'stale_revision', current: 7 });
     assert.deepEqual(checkRevision(model, '*'), { ok: false, error: 'stale_revision', current: 7 });

@@ -139,9 +139,15 @@ export function resolveMoveTarget(session: GroupedSession, target: unknown, mode
 export type RevisionCheck = { ok: true } | { ok: false; error: 'missing_revision' | 'stale_revision'; current: number };
 
 /** `If-Match: <revision>` on `PUT /api/groups`: a stale revision gets 409 instead of overwriting another window. */
+/** The strong ETag of a group model's revision, as `GET`/`PUT /api/groups` send it. */
+export function revisionTag(model: GroupModel): string {
+  return `"${model.revision}"`;
+}
+
 export function checkRevision(current: GroupModel, ifMatch: string | undefined): RevisionCheck {
   if (ifMatch === undefined) return { ok: false, error: 'missing_revision', current: current.revision };
-  const value = ifMatch.trim().replace(/^W\//, '').replace(/^"(.*)"$/, '$1');
+  // Strong comparison (RFC 9110 13.1.1): a weak tag (W/"n") never matches.
+  const value = ifMatch.trim().replace(/^"(.*)"$/, '$1');
   if (!/^(0|[1-9][0-9]{0,15})$/.test(value) || Number(value) !== current.revision) {
     return { ok: false, error: 'stale_revision', current: current.revision };
   }
