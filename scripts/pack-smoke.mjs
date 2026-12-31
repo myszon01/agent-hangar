@@ -62,7 +62,7 @@ try {
     const { join } = await import('node:path');
     const home = ${JSON.stringify(home)};
     const paths = { state: join(home, 'state'), runtime: join(home, 'run'), config: join(home, 'config') };
-    const copy = installVersion(paths, ${JSON.stringify(version)}, packageCopyFiles());
+    const copy = await installVersion(paths, ${JSON.stringify(version)}, packageCopyFiles());
     if (copy.hostEntry.includes('node_modules')) throw new Error('host entry still in node_modules: ' + copy.hostEntry);
     const host = await startHost(paths, { hostEntry: copy.hostEntry, versionId: copy.id });
     const info = await host.client.info();

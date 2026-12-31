@@ -59,3 +59,73 @@ describe('agent-hangar CLI', () => {
     assert.deepEqual(Object.keys(paths), ['state', 'runtime', 'config']);
   });
 });
+
+describe('agent-hangar start and open', () => {
+  it('start runs the coordinator; open --print gives a one-time link; a signal stops it cleanly', { timeout: 60_000 }, async () => {
+    const { spawn } = await import('node:child_process');
+    const { mkdtempSync, existsSync, rmSync } = await import('node:fs');
+    const home = mkdtempSync(join(tmpdir(), 'ah-cli-start-'));
+    const main = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
+    const env = { ...process.env, AGENT_HANGAR_HOME: home };
+    const child = spawn(process.execPath, [main, 'start', '--no-open', '--port', '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+      let out = '';
+      child.stdout.on('data', (d) => (out += d));
+      child.stderr.resume();
+      const port = await new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`no start line: ${out}`)), 20_000);
+        child.stdout.on('data', () => {
+          const m = /running at http:\/\/127\.0\.0\.1:(\d+)\//.exec(out);
+          if (m) {
+            clearTimeout(timer);
+            resolve(Number(m[1]));
+          }
+        });
+        child.once('exit', (code) => reject(new Error(`exited ${code}: ${out}`)));
+      });
+
+      const open = (args: string[]) =>
+        new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+          const c = spawn(process.execPath, [main, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+          let o = '';
+          let e = '';
+          c.stdout.on('data', (d) => (o += d));
+          c.stderr.on('data', (d) => (e += d));
+          c.on('exit', (code) => resolve({ code, out: o, err: e }));
+        });
+      const printed = await open(['open', '--print']);
+      assert.equal(printed.code, 0, printed.err);
+      assert.match(printed.out, new RegExp(`^http://127\\.0\\.0\\.1:${port}/#code=[A-Za-z0-9_-]{22}\\n$`));
+      assert.match(printed.err, /60 seconds/);
+
+      const second = await open(['start', '--no-open']);
+      assert.equal(second.code, 0);
+      assert.match(second.out, /already running/);
+
+      const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
+      child.kill('SIGTERM');
+      const code = await exited;
+      if (process.platform !== 'win32') {
+        // Windows has no SIGTERM handler to run: the process is just ended.
+        assert.equal(code, 0);
+        assert.ok(!existsSync(join(home, 'state', 'coordinator.json')));
+      }
+      const after = await open(['open', '--print']);
+      assert.equal(after.code, 1);
+      assert.match(after.err, /no coordinator is running/);
+    } finally {
+      child.kill('SIGKILL');
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects bad options', async () => {
+    const { runAsync } = await import('../../src/cli/main.ts');
+    let err = '';
+    const io = { out: () => {}, err: (t: string) => (err += t) };
+    assert.equal(await runAsync(['start', '--port', '80'], io), 2);
+    assert.equal(await runAsync(['open', '--no-open'], io), 2);
+    assert.equal(await runAsync(['start', '--bogus'], io), 2);
+    assert.match(err, /--port needs/);
+  });
+});

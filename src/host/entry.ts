@@ -7,6 +7,7 @@
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { openLog } from '../platform/log.ts';
 import { runHost } from './main.ts';
 
 const USAGE = 'usage: entry.js --state <dir> --runtime <dir> --config <dir> --version-id <id>';
@@ -51,10 +52,14 @@ if (invokedDirectly()) {
     process.stderr.write(`agent-hangar host: ${args.error}\n`);
     process.exit(2);
   }
-  const code = await runHost(args.paths, { log: (line) => process.stderr.write(`${line}\n`), versionId: args.versionId }).catch((error: unknown) => {
-    process.stderr.write(`agent-hangar host: ${error instanceof Error ? error.message : String(error)}\n`);
+  // The host writes its own log, so it can rotate it while it runs (src/platform/log.ts); stderr, which the
+  // starter points at the same file, only gets what Node prints when it dies.
+  const log = openLog(path.join(args.paths.state, 'logs', 'host-v1.log'));
+  const code = await runHost(args.paths, { log: (line) => log.line(line), versionId: args.versionId }).catch((error: unknown) => {
+    log.line(`agent-hangar host: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
   });
+  await log.flush();
   // Exit even if a PTY's native handle still holds the loop; the sessions are shut down by now.
   process.exit(code);
 }

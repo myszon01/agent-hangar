@@ -52,7 +52,7 @@ const files: CopyFile[] = [
 const unix = process.platform !== 'win32';
 
 describe('hashCopy', () => {
-  it('depends on paths and bytes, not on order', () => {
+  it('depends on paths and bytes, not on order', async () => {
     const a = { relative: 'a', bytes: new Uint8Array([1]) };
     const b = { relative: 'b', bytes: new Uint8Array([2]) };
     assert.equal(hashCopy([a, b]), hashCopy([b, a]));
@@ -64,9 +64,9 @@ describe('hashCopy', () => {
 });
 
 describe('installVersion', () => {
-  it('copies the files with a module marker, read-only, under <version>-<hash>, and verifies them', () => {
+  it('copies the files with a module marker, read-only, under <version>-<hash>, and verifies them', async () => {
     const paths = fresh();
-    const v = installVersion(paths, '1.2.3', files);
+    const v = await installVersion(paths, '1.2.3', files);
     assert.match(v.id, /^1\.2\.3-[0-9a-f]{16}$/);
     assert.equal(v.dir, path.join(versionsDirectory(paths), v.id));
     assert.equal(v.hostEntry, path.join(v.dir, 'host', 'entry.js'));
@@ -80,39 +80,39 @@ describe('installVersion', () => {
     assert.deepEqual(readdirSync(versionsDirectory(paths)).filter((f) => f.startsWith('.')), [], 'no temporary directory left');
   });
 
-  it('is idempotent, and a change in the files is a new id', () => {
+  it('is idempotent, and a change in the files is a new id', async () => {
     const paths = fresh();
-    const a = installVersion(paths, '1.0.0', files);
-    assert.deepEqual(installVersion(paths, '1.0.0', files), a);
+    const a = await installVersion(paths, '1.0.0', files);
+    assert.deepEqual(await installVersion(paths, '1.0.0', files), a);
     const other = path.join(root, 'other.js');
     writeFileSync(other, 'export const y = 2;\n');
-    const b = installVersion(paths, '1.0.0', [...files, { relative: 'other.js', source: other }]);
+    const b = await installVersion(paths, '1.0.0', [...files, { relative: 'other.js', source: other }]);
     assert.notEqual(b.id, a.id);
   });
 
-  it('replaces a damaged copy instead of using it', { skip: !unix }, () => {
+  it('replaces a damaged copy instead of using it', { skip: !unix }, async () => {
     const paths = fresh();
-    const a = installVersion(paths, '1.0.0', files);
+    const a = await installVersion(paths, '1.0.0', files);
     const lib = path.join(a.dir, 'lib.js');
     chmodSync(lib, 0o644);
     writeFileSync(lib, 'export const x = "tampered";\n');
     assert.equal(verifyVersion(paths, a.id), undefined);
-    const b = installVersion(paths, '1.0.0', files);
+    const b = await installVersion(paths, '1.0.0', files);
     assert.equal(b.id, a.id);
     assert.equal(readFileSync(lib, 'utf8'), 'export const x = 1;\n');
     assert.ok(verifyVersion(paths, a.id));
   });
 
-  it('refuses bad versions, paths and symlinks', () => {
+  it('refuses bad versions, paths and symlinks', async () => {
     const paths = fresh();
-    assert.throws(() => installVersion(paths, '../x', files), VersionInstallError);
-    assert.throws(() => installVersion(paths, '1.0.0', [{ relative: '../escape.js', source: files[1]!.source }]), VersionInstallError);
+    await assert.rejects(() => installVersion(paths, '../x', files), VersionInstallError);
+    await assert.rejects(() => installVersion(paths, '1.0.0', [{ relative: '../escape.js', source: files[1]!.source }]), VersionInstallError);
     assert.equal(verifyVersion(paths, '../../etc'), undefined);
   });
 });
 
 describe('packageCopyFiles', () => {
-  it('takes host, platform and protocol, and the PTY module with only this platform binary', () => {
+  it('takes host, platform and protocol, and the PTY module with only this platform binary', async () => {
     const list = packageCopyFiles({ distRoot: SRC });
     const rel = list.map((f) => f.relative);
     assert.ok(rel.includes('host/entry.ts'));
@@ -128,45 +128,45 @@ describe('packageCopyFiles', () => {
 });
 
 describe('references and collection', () => {
-  it('keeps referenced copies and the one in use, deletes the rest, and survives restarts', () => {
+  it('keeps referenced copies and the one in use, deletes the rest, and survives restarts', async () => {
     const paths = fresh();
-    const a = installVersion(paths, '1.0.0', files);
+    const a = await installVersion(paths, '1.0.0', files);
     const other = path.join(root, 'b.js');
     writeFileSync(other, 'export const b = 1;\n');
-    const b = installVersion(paths, '1.1.0', [...files, { relative: 'b.js', source: other }]);
+    const b = await installVersion(paths, '1.1.0', [...files, { relative: 'b.js', source: other }]);
     const third = path.join(root, 'c.js');
     writeFileSync(third, 'export const c = 1;\n');
-    const c = installVersion(paths, '1.2.0', [...files, { relative: 'c.js', source: third }]);
+    const c = await installVersion(paths, '1.2.0', [...files, { relative: 'c.js', source: third }]);
 
-    addVersionRef(paths, a.id, 'host:v1');
-    addVersionRef(paths, a.id, 'session:s_1');
-    addVersionRef(paths, a.id, 'session:s_1');
+    await addVersionRef(paths, a.id, 'host:v1');
+    await addVersionRef(paths, a.id, 'session:s_1');
+    await addVersionRef(paths, a.id, 'session:s_1');
     assert.deepEqual(readRefs(paths), { [a.id]: ['host:v1', 'session:s_1'] });
 
-    assert.deepEqual(collectVersions(paths, { keep: [c.id], minAgeMs: 0 }), [b.id]);
+    assert.deepEqual(await collectVersions(paths, [], { keep: [c.id], minAgeMs: 0 }), [b.id]);
     assert.ok(existsSync(a.dir) && existsSync(c.dir) && !existsSync(b.dir));
     assert.ok(!existsSync(path.join(versionsDirectory(paths), `${b.id}.json`)));
 
-    removeVersionRef(paths, 'host:v1');
-    assert.deepEqual(collectVersions(paths, { keep: [c.id], minAgeMs: 0 }), [], 'still used by a session');
-    removeVersionRef(paths, 'session:s_1');
-    assert.deepEqual(collectVersions(paths, { keep: [c.id], minAgeMs: 0 }), [a.id]);
+    await removeVersionRef(paths, 'host:v1');
+    assert.deepEqual(await collectVersions(paths, [], { keep: [c.id], minAgeMs: 0 }), [], 'still used by a session');
+    await removeVersionRef(paths, 'session:s_1');
+    assert.deepEqual(await collectVersions(paths, [], { keep: [c.id], minAgeMs: 0 }), [a.id]);
   });
 
-  it('a damaged refs.json collects nothing', () => {
+  it('a damaged refs.json collects nothing', async () => {
     const paths = fresh();
-    installVersion(paths, '1.0.0', files);
+    await installVersion(paths, '1.0.0', files);
     writeFileSync(path.join(versionsDirectory(paths), 'refs.json'), '{"schema":1,"refs":[');
-    assert.throws(() => collectVersions(paths), VersionInstallError);
+    await assert.rejects(() => collectVersions(paths, []), VersionInstallError);
     assert.equal(readdirSync(versionsDirectory(paths)).filter((f) => !f.endsWith('.json')).length, 1);
   });
 
-  const withCopies = () => {
+  const withCopies = async () => {
     const paths = fresh();
-    const a = installVersion(paths, '1.0.0', files);
+    const a = await installVersion(paths, '1.0.0', files);
     const other = path.join(root, `extra-${n}.js`);
     writeFileSync(other, `export const e = ${n};\n`);
-    const b = installVersion(paths, '1.1.0', [...files, { relative: 'extra.js', source: other }]);
+    const b = await installVersion(paths, '1.1.0', [...files, { relative: 'extra.js', source: other }]);
     return { paths, a, b, refs: path.join(versionsDirectory(paths), 'refs.json') };
   };
 
@@ -181,43 +181,43 @@ describe('references and collection', () => {
     ['an array', '[]'],
     ['truncated JSON', '{"schema":1,"refs":{'],
   ] as const) {
-    it(`refs.json with ${what} is damage: nothing is collected`, () => {
-      const { paths, a, b, refs } = withCopies();
+    it(`refs.json with ${what} is damage: nothing is collected`, async () => {
+      const { paths, a, b, refs } = await withCopies();
       writeFileSync(refs, text.replaceAll('ID', a.id));
-      assert.throws(() => collectVersions(paths, { minAgeMs: 0 }), VersionInstallError);
-      assert.throws(() => addVersionRef(paths, b.id, 'host:v1'), VersionInstallError, 'and is not overwritten by a write either');
+      await assert.rejects(() => collectVersions(paths, [], { minAgeMs: 0 }), VersionInstallError);
+      await assert.rejects(() => addVersionRef(paths, b.id, 'host:v1'), VersionInstallError, 'and is not overwritten by a write either');
       assert.ok(existsSync(a.dir) && existsSync(b.dir));
     });
   }
 
-  it('a missing refs.json while copies exist collects nothing', () => {
-    const { paths, a, b } = withCopies();
+  it('a missing refs.json while copies exist collects nothing', async () => {
+    const { paths, a, b } = await withCopies();
     const lines: string[] = [];
-    assert.deepEqual(collectVersions(paths, { minAgeMs: 0, log: (l) => lines.push(l) }), []);
+    assert.deepEqual(await collectVersions(paths, [], { minAgeMs: 0, log: (l) => lines.push(l) }), []);
     assert.ok(existsSync(a.dir) && existsSync(b.dir));
     assert.match(lines.join('\n'), /missing/);
   });
 
-  it('never deletes a kept copy (the live host reports it) or a young one, and logs every deletion', () => {
-    const { paths, a, b } = withCopies();
-    addVersionRef(paths, b.id, 'host:v1');
-    removeVersionRef(paths, 'host:v1');
-    assert.deepEqual(collectVersions(paths), [], 'both were installed or used just now');
+  it('never deletes a copy a live host runs, or a young one, and logs every deletion', async () => {
+    const { paths, a, b } = await withCopies();
+    await addVersionRef(paths, b.id, 'host:v1');
+    await removeVersionRef(paths, 'host:v1');
+    assert.deepEqual(await collectVersions(paths, []), [], 'both were installed or used just now');
     const later = Date.now() + VERSIONS_LIMITS.minAgeMs + 60_000;
     const lines: string[] = [];
-    assert.deepEqual(collectVersions(paths, { keep: [a.id], now: () => later, log: (l) => lines.push(l) }), [b.id]);
+    assert.deepEqual(await collectVersions(paths, [a.id], { now: () => later, log: (l) => lines.push(l) }), [b.id]);
     assert.ok(existsSync(a.dir) && !existsSync(b.dir));
     assert.equal(lines.length, 1);
     assert.match(lines[0]!, new RegExp(`removing unused copy ${b.id}`));
   });
 
-  it('concurrent writers keep every reference (refs.lock)', { timeout: 60_000 }, () => {
-    const { paths, a } = withCopies();
+  it('concurrent writers keep every reference (refs.lock)', { timeout: 60_000 }, async () => {
+    const { paths, a } = await withCopies();
     const script = `
       import { addVersionRef } from ${JSON.stringify(new URL('../../src/platform/versions.ts', import.meta.url).href)};
       const [state, id, tag] = process.argv.slice(1);
       const paths = { state, runtime: state, config: state };
-      for (let i = 0; i < 150; i++) addVersionRef(paths, id, tag + ':' + i);
+      for (let i = 0; i < 150; i++) await addVersionRef(paths, id, tag + ':' + i);
     `;
     const writers = ['x', 'y', 'z'].map((tag) =>
       import('node:child_process').then(({ spawn }) =>
@@ -231,16 +231,16 @@ describe('references and collection', () => {
     });
   });
 
-  it('a lock left by a dead process is taken over', () => {
-    const { paths, a } = withCopies();
+  it('a lock left by a dead process is taken over', async () => {
+    const { paths, a } = await withCopies();
     const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
     writeFileSync(path.join(versionsDirectory(paths), 'refs.lock'), JSON.stringify({ pid: Number(dead), startedAt: 0, nonce: 'x' }));
-    addVersionRef(paths, a.id, 'host:v1');
+    await addVersionRef(paths, a.id, 'host:v1');
     assert.deepEqual(readRefs(paths)[a.id], ['host:v1']);
   });
 
-  it('removal never follows a planted symlink', { skip: !unix }, () => {
-    const { paths } = withCopies();
+  it('removal never follows a planted symlink', { skip: !unix }, async () => {
+    const { paths } = await withCopies();
     const dir = versionsDirectory(paths);
     const outside = path.join(root, `outside-${n}`);
     mkdirSync(outside);
@@ -256,20 +256,20 @@ describe('references and collection', () => {
     symlinkSync(precious, path.join(broken, 'file-link'));
     utimesSync(broken, twoHoursAgo, twoHoursAgo);
     lutimesSync(path.join(dir, '.tmp-link'), twoHoursAgo, twoHoursAgo);
-    addVersionRef(paths, 'unused-0000000000000000', 'x'); // so refs.json exists
-    collectVersions(paths, { minAgeMs: 0 });
+    await addVersionRef(paths, 'unused-0000000000000000', 'x'); // so refs.json exists
+    await collectVersions(paths, [], { minAgeMs: 0 });
     assert.ok(!existsSync(path.join(dir, '.tmp-link')) && !existsSync(broken), 'the leftovers are gone');
     assert.equal(readFileSync(precious, 'utf8'), 'keep me');
     assert.equal(statSync(precious).mode & 0o777, 0o444, 'and the outside file kept its mode');
     assert.ok(lstatSync(outside).isDirectory());
   });
 
-  it('copies are read-only, directories included, and a lost executable bit fails verification', { skip: !unix }, () => {
+  it('copies are read-only, directories included, and a lost executable bit fails verification', { skip: !unix }, async () => {
     const paths = fresh();
     const tool = path.join(root, `tool-${n}`);
     writeFileSync(tool, '#!/bin/sh\n');
     chmodSync(tool, 0o755);
-    const copy = installVersion(paths, '1.0.0', [...files, { relative: 'bin/spawn-helper', source: tool }]);
+    const copy = await installVersion(paths, '1.0.0', [...files, { relative: 'bin/spawn-helper', source: tool }]);
     assert.equal(statSync(copy.dir).mode & 0o777, 0o555);
     assert.equal(statSync(path.join(copy.dir, 'host')).mode & 0o777, 0o555);
     const helper = path.join(copy.dir, 'bin', 'spawn-helper');
@@ -277,13 +277,13 @@ describe('references and collection', () => {
     assert.ok(verifyVersion(paths, copy.id));
     chmodSync(helper, 0o444);
     assert.equal(verifyVersion(paths, copy.id), undefined);
-    assert.equal(installVersion(paths, '1.0.0', [...files, { relative: 'bin/spawn-helper', source: tool }]).id, copy.id, 'reinstalling repairs it');
+    assert.equal((await installVersion(paths, '1.0.0', [...files, { relative: 'bin/spawn-helper', source: tool }])).id, copy.id, 'reinstalling repairs it');
     assert.equal(statSync(helper).mode & 0o777, 0o555);
   });
 
-  it('removes old temporary directories but not fresh ones', () => {
+  it('removes old temporary directories but not fresh ones', async () => {
     const paths = fresh();
-    installVersion(paths, '1.0.0', files);
+    await installVersion(paths, '1.0.0', files);
     const dir = versionsDirectory(paths);
     const old = path.join(dir, '.tmp-old');
     const young = path.join(dir, '.tmp-young');
@@ -291,7 +291,7 @@ describe('references and collection', () => {
     mkdirSync(young);
     const twoHoursAgo = new Date(Date.now() - 2 * 3600_000);
     utimesSync(old, twoHoursAgo, twoHoursAgo);
-    collectVersions(paths);
+    await collectVersions(paths, []);
     assert.ok(!existsSync(old));
     assert.ok(existsSync(young));
   });

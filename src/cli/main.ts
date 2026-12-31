@@ -5,18 +5,25 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
+import { runCoordinator } from '../coordinator/main.ts';
 import { runHost } from '../host/main.ts';
+import { DashboardOpenError, findCoordinator, openDashboard } from './dashboard.ts';
 import { HangarPathError, resolveHangarPaths, type HangarPaths } from '../platform/paths.ts';
 
 export const HELP = `Usage: agent-hangar [command]
 
 Commands:
+  start       Start the coordinator (or find the running one) and open the dashboard
+                --no-open     don't open a browser
+                --print       print a one-time dashboard link (valid 60 s) instead of opening a browser
+                --port <n>    listen on this port (default 4317, or config/settings.json)
+  open        Open the dashboard of the running coordinator (--print as above)
   paths       Print the state, runtime and config directories
   host        Run the session host in the foreground (normally started by the coordinator)
   --version   Print the version
   --help      Print this help
 
-The coordinator and notify commands are not built yet.
+The dashboard itself, sessions and notify are not built yet.
 See docs/architecture.md.
 `;
 
@@ -41,8 +48,83 @@ function paths(io: Io): HangarPaths | undefined {
   }
 }
 
+interface DashboardFlags {
+  open: boolean;
+  print: boolean;
+  port?: number;
+}
+
+function parseDashboardFlags(args: readonly string[], allowStartFlags: boolean): DashboardFlags | string {
+  const flags: DashboardFlags = { open: true, print: false };
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--print') flags.print = true;
+    else if (arg === '--no-open' && allowStartFlags) flags.open = false;
+    else if (arg === '--port' && allowStartFlags) {
+      const value = args[++i];
+      const port = Number(value);
+      if (value === undefined || !/^\d{1,5}$/.test(value) || !(port === 0 || (port >= 1024 && port <= 65535))) return '--port needs 0 or a number from 1024 to 65535';
+      flags.port = port;
+    } else return `unknown option "${arg}"`;
+  }
+  return flags;
+}
+
+async function showDashboard(paths: HangarPaths, io: Io, flags: DashboardFlags): Promise<number> {
+  const running = await findCoordinator(paths);
+  if (running === undefined) {
+    io.err('agent-hangar: no coordinator is running; start one with `agent-hangar start`\n');
+    return 1;
+  }
+  try {
+    const result = await openDashboard(paths, running, { print: flags.print });
+    if (result.codeUrl !== undefined) {
+      io.out(`${result.codeUrl}\n`);
+      io.err('This link works once, for 60 seconds, and is now in your terminal scrollback.\n');
+    } else if (result.opened === true) {
+      io.out(`Opening the dashboard at ${result.url}\nIf no browser tab opens (some sandboxed browsers can't open local files), run \`agent-hangar open --print\`.\n`);
+    } else {
+      io.err(`agent-hangar: couldn't start a browser; run \`agent-hangar open --print\` and open the link yourself\n`);
+      return 1;
+    }
+    return 0;
+  } catch (error) {
+    if (!(error instanceof DashboardOpenError)) throw error;
+    io.err(`agent-hangar: ${error.message}\n`);
+    return 1;
+  }
+}
+
+async function start(paths: HangarPaths, io: Io, flags: DashboardFlags): Promise<number> {
+  const running = await findCoordinator(paths);
+  if (running !== undefined) {
+    io.out(`A coordinator is already running (pid ${running.discovery.pid}).\n`);
+    return flags.open ? showDashboard(paths, io, flags) : 0;
+  }
+  return runCoordinator(paths, {
+    version: readVersion(),
+    log: (line) => io.err(`${new Date().toISOString()} coordinator: ${line}\n`),
+    ...(flags.port !== undefined && { flags: { bind: { port: flags.port } } }),
+    ...(process.env['AGENT_HANGAR_DEV'] === '1' && { dev: true }),
+    onReady: async (coordinator) => {
+      io.out(`Agent Hangar is running at http://${coordinator.host === '::1' ? '[::1]' : coordinator.host}:${coordinator.port}/ (Ctrl+C to stop)\n`);
+      if (flags.open) await showDashboard(paths, io, flags);
+    },
+  });
+}
+
 /** Commands that run until stopped. Everything else is synchronous (`run`). */
 export async function runAsync(argv: readonly string[], io: Io): Promise<number> {
+  if (argv[0] === 'start' || argv[0] === 'open') {
+    const flags = parseDashboardFlags(argv.slice(1), argv[0] === 'start');
+    if (typeof flags === 'string') {
+      io.err(`agent-hangar ${argv[0]}: ${flags}\n`);
+      return 2;
+    }
+    const resolved = paths(io);
+    if (resolved === undefined) return 1;
+    return argv[0] === 'start' ? start(resolved, io, flags) : showDashboard(resolved, io, flags);
+  }
   if (argv[0] === 'host') {
     if (argv.length > 1) {
       io.err('agent-hangar: host takes no arguments\n');

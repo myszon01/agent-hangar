@@ -1,6 +1,8 @@
 /**
- * The host secret `<state>/tokens/host` (docs/architecture.md, sections 5.1 and 8.2): 32 random bytes, created
- * once with mode 0600, never logged. Both the coordinator and the host read it; neither sends it.
+ * Secret files under `<state>/tokens/` (docs/architecture.md, sections 5.1, 5.6 and 8.2): 32 random bytes each,
+ * created once with mode 0600, never logged.
+ * - `host`: the host handshake secret. Both the coordinator and the host read it; neither sends it.
+ * - `control`: the control secret. The CLI reads it to mint dashboard launch codes from the coordinator.
  */
 import { randomBytes } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readSync, writeSync } from 'node:fs';
@@ -32,12 +34,23 @@ function readSecret(file: string, platform: NodeJS.Platform): Buffer {
   }
 }
 
+export type SecretName = 'host' | 'control';
+
+export function secretFile(paths: HangarPaths, name: SecretName): string {
+  return path.join(paths.state, 'tokens', name);
+}
+
 /** Reads the host secret, creating it if it doesn't exist yet. Refuses a file others can read. */
 export function loadOrCreateHostSecret(paths: HangarPaths, platform: NodeJS.Platform = process.platform): Buffer {
+  return loadOrCreateSecret(paths, 'host', platform);
+}
+
+/** Reads a secret, creating it if it doesn't exist yet. Refuses a file others can read. */
+export function loadOrCreateSecret(paths: HangarPaths, name: SecretName, platform: NodeJS.Platform = process.platform): Buffer {
   const dir = path.join(paths.state, 'tokens');
   ensurePrivateDir(paths.state, platform);
   ensurePrivateDir(dir, platform);
-  const file = path.join(dir, 'host');
+  const file = secretFile(paths, name);
   try {
     // 'wx' fails if the file exists, so two processes starting at once can't both write a different secret.
     const fd = openSync(file, 'wx', 0o600);
