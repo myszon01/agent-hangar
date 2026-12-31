@@ -147,7 +147,14 @@ describe('dashboard (browser)', () => {
     assert.deepEqual(await page.getByLabel('Agent').locator('option').allTextContents(), ['Claude Code']);
     await page.getByLabel(/^Folder/).fill(work);
     await page.getByLabel('Name (optional)').fill('ui-test');
+    // A model the coordinator would refuse is named at the field, with the rule, and nothing is launched.
+    await page.getByLabel('Model (optional)').fill('bad model');
+    await page.getByRole('alert').filter({ hasText: /^Model: letters, digits/ }).waitFor();
+    assert.equal(await page.getByLabel('Model (optional)').getAttribute('aria-invalid'), 'true');
+    await page.getByRole('button', { name: 'Start session' }).click();
+    assert.equal(coordinator.sessions.views().length, 0, 'an invalid model launches nothing');
     await page.getByLabel('Model (optional)').fill('opus');
+    assert.equal(await page.getByRole('alert').filter({ hasText: /^Model:/ }).count(), 0);
     await page.getByRole('button', { name: 'Start session' }).click();
     await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
     assert.ok(coordinator.sessions.views().some((v) => v.name === 'ui-test' && coordinator.sessions.record(v.id)?.model === 'opus'), 'the model reached the session');

@@ -81,6 +81,13 @@ export interface AgentAdapter {
   label: string;
   model: ModelHint;
   spend: SpendSource;
+  /**
+   * Whether the agent reports its start through a hook. When it doesn't (Codex: its only hook is a finished turn),
+   * the session is Idle from launch and a quiet start is not taken for broken hooks.
+   */
+  startHook: boolean;
+  /** Why a session of this agent has nothing to resume yet, for the UI. */
+  noResumeReason: string;
   detect(env: NodeJS.ProcessEnv): Promise<AgentInstall | undefined>;
   /** Writes any hook config into `sessionDir`. Throws LaunchRefusedError if the launch can't be made safely. */
   buildLaunch(input: LaunchInput): LaunchSpec;

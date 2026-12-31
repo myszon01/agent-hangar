@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { AgentInfo } from '../../src/protocol/api.ts';
-import { isAgentKind, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
+import { MODEL_RULE, isAgentKind, isModelName, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
 
@@ -79,6 +79,15 @@ function CopyCommand({ command }: { command: string }) {
 export function App() {
   const [phase, setPhase] = useState<Phase>('signing-in');
   const [state, setState] = useState<DashboardState | undefined>();
+  // The agents, for what the session controls say per agent (e.g. why there is no Resume); loaded once signed in.
+  const [agents, setAgents] = useState<AgentInfo[] | undefined>();
+  const signedIn = state !== undefined;
+  useEffect(() => {
+    if (!signedIn || agents !== undefined) return;
+    void api<{ agents: AgentInfo[] }>('GET', '/api/agents')
+      .then((r) => setAgents(r.agents))
+      .catch(() => {});
+  }, [signedIn, agents]);
   // The selection is kept per origin (localStorage), so a new tab opens where you were. It is only a session ID,
   // used as a lookup key and never rendered or trusted: an unknown one selects nothing.
   const [selected, setSelectedState] = useState<string | undefined>(() => localStorage.getItem(SELECTED_KEY) ?? undefined);
@@ -260,6 +269,9 @@ export function App() {
                 launchedHere.current.add(current.id);
                 await api('POST', `/api/sessions/${current.id}/resume`, {});
               })}>Resume</button>}
+              {!running && !current.resumable && (
+                <p className="note no-resume">{agents?.find((a) => a.kind === current.kind)?.noResumeReason ?? 'Nothing to resume: the agent hadn\'t reported a conversation.'}</p>
+              )}
               {!running && !confirmRemove && (
                 <button type="button" onClick={() => setConfirmRemove(true)}>
                   Close &amp; remove
@@ -316,6 +328,14 @@ function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView
         <li key={item.id} className={`item item-${item.kind}`}>
           <button type="button" className="item-open" onClick={() => props.onOpen(item.sessionId)}>
             <span className="item-title">{item.title}</span>
+            {item.detail?.text !== undefined && item.detail.text !== item.title && (
+              // The agent's own words (e.g. Codex's last message), shown as text, never as markup.
+              <span className="item-detail">
+                <span className="item-detail-label">{item.kind === 'review' ? 'Agent\'s last message: ' : 'From the agent: '}</span>
+                {item.detail.text}
+                {item.detail.truncated === true && '…'}
+              </span>
+            )}
             <span className="item-session">{props.sessions.get(item.sessionId)?.name ?? 'removed session'}</span>
           </button>
           <button type="button" onClick={() => props.onResolve(item)}>
@@ -344,6 +364,8 @@ function Launcher(props: { onCancel: () => void; onLaunch: (body: LaunchBody) =>
       .catch(() => setAgents([]));
   }, []);
   const agent = agents?.find((a) => a.kind === kind);
+  // Checked as the user types, with the same rule the coordinator applies, so the field says what's wrong.
+  const modelInvalid = model.trim() !== '' && agent?.model.supported !== false && !isModelName(model.trim());
   // A modal <dialog> in the top layer: above every pane on any screen size, with focus kept inside it.
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -365,8 +387,9 @@ function Launcher(props: { onCancel: () => void; onLaunch: (body: LaunchBody) =>
       aria-label="New session"
       onSubmit={(e) => {
         e.preventDefault();
-        localStorage.setItem('agent-hangar:last-kind', kind);
         const m = model.trim();
+        if (modelInvalid) return;
+        localStorage.setItem('agent-hangar:last-kind', kind);
         props.onLaunch({ kind, cwd: cwd.trim(), ...(name.trim() !== '' && { name: name.trim() }), ...(m !== '' && agent?.model.supported !== false && { model: m }) });
       }}
     >
@@ -405,9 +428,15 @@ function Launcher(props: { onCancel: () => void; onLaunch: (body: LaunchBody) =>
           spellCheck={false}
           disabled={agent?.model.supported === false}
           placeholder={agent?.model.placeholder ?? ''}
-          aria-describedby="model-note"
+          aria-describedby={modelInvalid ? 'model-error model-note' : 'model-note'}
+          aria-invalid={modelInvalid}
         />
       </label>
+      {modelInvalid && (
+        <p id="model-error" className="note warn" role="alert">
+          Model: {MODEL_RULE}.
+        </p>
+      )}
       <p id="model-note" className="note">
         {agent?.model.note ?? 'Empty uses the agent\'s default.'}
       </p>

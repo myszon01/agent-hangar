@@ -23,6 +23,8 @@ export function fakeAdapters(): { adapters: AgentAdapters; control: FakeAgentCon
     label: 'Claude Code',
     model: { placeholder: 'sonnet', note: 'fake', supported: true },
     spend: { reported: false, source: 'fake' },
+    startHook: true,
+    noResumeReason: 'Nothing to resume: the fake agent hadn\'t started a conversation yet.',
     detect: async () => (control.installed ? { executable: process.execPath, version: 'fake' } : undefined),
     buildLaunch: ({ install, sessionDir, resume, notifyCommand, model }) => ({
       argv: [

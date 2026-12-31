@@ -1185,13 +1185,13 @@ describe('sessions: reported spend', () => {
       const report = (spendUsd: unknown) => h.coordinator.sessions.hook(s.id, token, { v: 1, agent: 'claude', event: 'spend', payload: { spendUsd } });
       const spend = () => h.coordinator.sessions.record(s.id)?.spend;
       report(0.5);
-      assert.deepEqual(spend(), { usd: 0.5, earlierRunsUsd: 0 });
+      assert.deepEqual(spend(), { microUsd: 500_000, earlierRunsMicroUsd: 0 });
       for (const forged of [0, 0.2, -5, Number.NaN, 1e7, '9']) report(forged);
-      assert.deepEqual(spend(), { usd: 0.5, earlierRunsUsd: 0 }, 'a lower, negative, NaN, huge or non-number report changes nothing');
+      assert.deepEqual(spend(), { microUsd: 500_000, earlierRunsMicroUsd: 0 }, 'a lower, negative, NaN, huge or non-number report changes nothing');
       report(1e6);
-      assert.equal(spend()?.usd, 1e6, 'the sanity bound itself is accepted');
+      assert.equal(spend()?.microUsd, 1e12, 'the sanity bound itself is accepted');
       report(0.75);
-      assert.equal(spend()?.usd, 1e6);
+      assert.equal(spend()?.microUsd, 1e12);
 
       assert.equal((await h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 200);
       await eventually(async () => (await statusOf(h, s.id)) === 'exited');
@@ -1202,10 +1202,10 @@ describe('sessions: reported spend', () => {
       token = tokens().find((t) => t !== first)!;
       assert.equal(report(0.1), true, 'the new run\'s token is accepted');
       report(0.25);
-      assert.deepEqual(spend(), { usd: 1e6 + 0.25, earlierRunsUsd: 1e6 }, 'the new run reports from zero and is added');
+      assert.deepEqual(spend(), { microUsd: 1e12 + 250_000, earlierRunsMicroUsd: 1e12 }, 'the new run reports from zero and is added');
       report(0.1);
       assert.equal(h.coordinator.sessions.hook(s.id, first, { v: 1, agent: 'claude', event: 'spend', payload: { spendUsd: 5 } }), false, 'the old run\'s token no longer works');
-      assert.equal(spend()?.usd, 1e6 + 0.25);
+      assert.equal(spend()?.microUsd, 1e12 + 250_000);
     } finally {
       await h.close();
     }
@@ -1227,7 +1227,7 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
     ['opencode', opencodeAdapter()],
     ['pi', piAdapter()],
   ]);
-  type Item = { kind: string; title: string };
+  type Item = { kind: string; title: string; detail?: { text?: string } };
   const kinds: { kind: string; model: string; waits: string[]; answer?: string; spends: boolean; skip?: boolean }[] = [
     // Claude Code's hook commands run through a POSIX shell (Git Bash on Windows, not on every machine).
     { kind: 'claude', model: 'opus', waits: ['permission', 'idle'], spends: false, skip: process.platform === 'win32' },
@@ -1236,9 +1236,16 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
     { kind: 'opencode', model: 'anthropic/claude-sonnet-4-5', waits: ['permission'], answer: 'allow', spends: true },
     { kind: 'pi', model: 'anthropic/claude-sonnet-4-5:high', waits: ['question'], answer: 'answer', spends: true },
   ];
+  it('every stand-in answers --version and exits (try-it checks PATH that way)', { skip: process.platform === 'win32' }, () => {
+    for (const k of kinds) {
+      const out = execFileSync(path.join(bin, k.kind), ['--version'], { encoding: 'utf8', timeout: 10_000 });
+      assert.match(out, new RegExp(`stand-in \\(fake ${k.kind}\\)`));
+    }
+  });
   for (const k of kinds) {
     it(`${k.kind}: launches with its model, reports waits and finished turns, its spend, and resumes its conversation`, { skip: k.skip }, async () => {
-      const h = await harness(fresh(), { adapters, agentEnv });
+      // A short silence window: an agent without a start hook (Codex) must not be reported as having broken hooks.
+      const h = await harness(fresh(), { adapters, agentEnv, hookSilenceMs: 300 });
       try {
         const agents = (await h.api('GET', '/api/agents')).body['agents'] as { kind: string; installed: boolean }[];
         assert.ok(agents.find((a) => a.kind === k.kind)?.installed, 'the stand-in is found on PATH');
@@ -1251,6 +1258,11 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
         const inbox = async () => (await h.api('GET', '/api/inbox')).body as { inbox: Item[]; review: Item[] };
         // Each hook is its own process, so they can arrive out of order: wait for each word's effect before the next.
         const attention = async () => sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention;
+        if (k.kind === 'codex') {
+          assert.equal(await attention(), 'idle', 'Codex has no start hook: Idle from launch, not unknown');
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).hooksSilent, false, 'and its quiet start is no hooks_silent');
+        }
         if (k.kind !== 'codex') await eventually(() => h.coordinator.sessions.record(s.id)?.conversationRef);
         if (k.kind !== 'codex') {
           await type('prompt');
@@ -1264,10 +1276,16 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
           await eventually(async () => (await inbox()).inbox.length === 0 && (await attention()) === 'running');
         }
         await type('stop');
-        await eventually(async () => (await inbox()).review.length === 1);
+        const review = await eventually(async () => ((await inbox()).review.length === 1 ? (await inbox()).review : undefined));
+        if (k.kind === 'codex') assert.equal(review[0]!.detail?.text, 'Fake Codex finished.', 'the last message is on the review item');
+        if (k.kind === 'opencode' || k.kind === 'pi') {
+          // Client A's repro: an error in the run, then Stop and Resume, used to keep the old run's attention.
+          await type('error');
+          await eventually(async () => (await inbox()).inbox.some((i) => i.kind === 'error'));
+        }
         const record = await eventually(() => h.coordinator.sessions.record(s.id)?.conversationRef);
         assert.equal(record.kind, k.kind);
-        if (k.spends) assert.equal((await eventually(() => h.coordinator.sessions.record(s.id)?.spend)).usd, 0.0125);
+        if (k.spends) assert.equal((await eventually(() => h.coordinator.sessions.record(s.id)?.spend)).microUsd, 12_500);
         else assert.equal(h.coordinator.sessions.record(s.id)?.spend, undefined, 'no spend: this agent reports none');
 
         assert.equal((await h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 200);
@@ -1275,9 +1293,11 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
         const resumed = await h.api('POST', `/api/sessions/${s.id}/resume`, {});
         assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
         await eventually(async () => (await statusOf(h, s.id)) === 'running');
-        if (k.kind !== 'codex') await eventually(async () => ['idle', 'review'].includes(await attention()));
+        // A new run starts afresh, for every kind: the old run's review and error are no longer open.
+        await eventually(async () => (await attention()) === 'idle');
+        assert.deepEqual(await inbox(), { inbox: [], review: [] });
         await type('stop');
-        if (k.spends) assert.equal((await eventually(() => (h.coordinator.sessions.record(s.id)?.spend?.usd ?? 0) > 0.02 && h.coordinator.sessions.record(s.id)!.spend)).usd, 0.025, 'the earlier run is added');
+        if (k.spends) assert.equal((await eventually(() => (h.coordinator.sessions.record(s.id)?.spend?.microUsd ?? 0) > 20_000 && h.coordinator.sessions.record(s.id)!.spend)).microUsd, 25_000, 'the earlier run is added, exactly');
         // pi's session file comes back canonical (macOS /var is /private/var): the same file.
         const same = (ref: { value: string } | undefined) => (k.kind === 'pi' && ref !== undefined ? realpathSync.native(ref.value) : ref?.value);
         assert.equal(same(h.coordinator.sessions.record(s.id)?.conversationRef), same(record), 'the same conversation');

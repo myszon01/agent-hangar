@@ -35,6 +35,8 @@ export interface AgentInfo {
   model: { placeholder: string; note: string; supported: boolean };
   /** Short notes for the launcher (at most a few, each a sentence). */
   notes: string[];
+  /** Why an ended session of this agent has no Resume, shown next to its controls. */
+  noResumeReason: string;
 }
 
 export function isPlausiblePath(value: unknown): value is string {

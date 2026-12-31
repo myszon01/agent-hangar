@@ -145,6 +145,8 @@ export function piAdapter(options: { platform?: NodeJS.Platform } = {}): AgentAd
   return {
     kind: 'pi',
     label: 'pi',
+    startHook: true,
+    noResumeReason: 'Nothing to resume: pi hadn\'t started a session yet.',
     spend: { reported: true, source: 'The cost pi puts on each answer (from its model prices), added up when a turn ends.' },
     model: { placeholder: 'anthropic/claude-sonnet-4-5, or provider/id:thinking', note: 'Passed as --model; empty uses your pi default.', supported: true },
     async detect(env) {

@@ -37,6 +37,9 @@ export const SESSION_LIMITS = { maxNameChars: 80, maxPathChars: 4096, maxModelCh
  */
 export const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+=[\]-]{0,127}$/;
 
+/** The rule MODEL_PATTERN enforces, in words, for the launcher's field. */
+export const MODEL_RULE = 'letters, digits and . _ : / @ + = [ ] - only, starting with a letter or digit, at most 128 characters';
+
 export function isModelName(value: unknown): value is string {
   return typeof value === 'string' && MODEL_PATTERN.test(value);
 }
@@ -71,10 +74,11 @@ export interface SessionRecord {
   /** The model asked for at launch, passed again on resume; the agent's default when absent. */
   model?: string;
   /**
-   * Spend as the agent reported it (US dollars, never estimated by Hangar): `usd` over every run of the session,
-   * `earlierRunsUsd` the part from runs before the current one. Absent until the agent reports any.
+   * Spend as the agent reported it, never estimated by Hangar, in integer micro-dollars (so sums and the cap
+   * comparison don't drift): `microUsd` over every run of the session, `earlierRunsMicroUsd` the part from runs
+   * before the current one. Absent until the agent reports any.
    */
-  spend?: { usd: number; earlierRunsUsd: number };
+  spend?: { microUsd: number; earlierRunsMicroUsd: number };
   status: SessionStatus;
   createdAt: string;
   recreatedFromId?: string;

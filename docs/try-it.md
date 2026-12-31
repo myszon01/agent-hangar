@@ -165,15 +165,17 @@ different trial folder per agent if you like; the same one is fine.
    when Codex finishes a turn. It doesn't show Codex's approval requests yet: those arrive with step 7b…". If your
    Codex `config.toml` sets its own `notify` program, a second note says Hangar's takes its place in sessions
    Hangar starts. Leave **Model** empty (or type one, e.g. `gpt-5-codex`), fill in **Folder**, and click
-   **Start session**. You should see Codex start in the terminal.
+   **Start session**. You should see Codex start in the terminal, and the session shows **○ Idle** (Codex
+   reports nothing until its first turn ends, so Hangar doesn't treat its quiet start as broken hooks).
 2. **Ask for a change**: type `Create a file called hello.txt containing hi` and Enter. If Codex asks for
    approval in the terminal, **nothing appears in the Inbox: that is expected in this build** (step 7b). Approve
    it in the terminal.
 3. **Turn finished**: when Codex finishes, **Ready for review** shows "Codex finished its turn" with Codex's last
-   message.
+   message under it, labelled "Agent's last message".
 4. **Stop and resume**: click **Stop**, then **Resume**. You should see Codex continue the same conversation (it
-   shows the earlier messages). A session stopped before its first turn finished can't be resumed: Hangar only
-   learns the conversation's ID when a turn ends.
+   shows the earlier messages), and the session goes back to **○ Idle**: the previous run's review is accepted.
+   A session stopped before its first turn finished can't be resumed: Hangar only learns the conversation's ID
+   when a turn ends, and the session says "Nothing to resume: Codex hadn't finished a turn…".
 
 ### OpenCode
 
@@ -205,8 +207,9 @@ different trial folder per agent if you like; the same one is fine.
 
 **Spend**: for OpenCode and pi, Hangar now records the spend they report for each session, in the session's
 entry in `sessions.json` (state folder, section 5) as `"spend"`. It isn't shown in the dashboard yet, and there
-is no cap yet: both come in step 8. Claude Code and Codex don't report spend Hangar can read, so they have
-none.
+is no cap yet: both come in step 8. The figure is in integer micro-dollars (`12500` is $0.0125). Claude Code and
+Codex don't report spend Hangar can read, so they have none; Codex doesn't report token counts to Hangar either
+(only to its own log files), so nothing is recorded for it.
 
 ## 4c. Without the real agents: stand-ins
 
@@ -251,8 +254,8 @@ type.
    | `error` | | | Error | Error |
    | `stop` | Ready for review | Ready for review | Ready for review | Ready for review |
 
-   For OpenCode and pi, each `stop` adds $0.0125 to the session's `"spend"` in `sessions.json`, and the total
-   carries on across **Resume**.
+   For OpenCode and pi, each `stop` adds $0.0125 to the session's `"spend"` in `sessions.json` (`"microUsd":
+   12500`), and the total carries on across **Resume**.
 5. **Afterwards**: `agent-hangar stop`, close the terminal (the PATH change was for it only) and delete the
    stand-ins folder.
 
@@ -315,7 +318,7 @@ collect this for you, comes in step 10.)
 - Codex: Hangar shows finished turns, not approval requests; those arrive with step 7b. Hangar's `notify`
   replaces your own Codex `notify` in sessions Hangar starts.
 - Spend is recorded for OpenCode and pi but not shown, and there is no spend cap yet (step 8). Claude Code and
-  Codex report no spend Hangar can read.
+  Codex report no spend Hangar can read, and Codex no token counts.
 - Codex, OpenCode and pi were checked against their sources at the versions in section 1 and tested with
   stand-ins, not yet with live logins; please report anything that differs.
 - You answer permission prompts in the terminal, not in the Inbox (deciding from Hangar is planned for v0.2).

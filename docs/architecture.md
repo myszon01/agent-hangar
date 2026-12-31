@@ -645,6 +645,12 @@ items** (one record per thing that wants a person, for the inbox and later the p
 | `idle` | Nothing pending | ○ Idle |
 | `unknown` | No hook seen (adopted session, unsupported version, hooks broken) | ? Status unknown |
 
+An agent without a start hook (`startHook: false` on its adapter: Codex, whose only hook is a finished turn) is
+`idle` once spawned, and its silence before the first turn is not reported as `hooks_silent`. Every new run
+of the agent (each spawn: Resume; a coordinator restart that re-adopts a running agent is not one) starts afresh: the previous run's open `review` items are
+acknowledged and its waits and errors superseded, since the process they came from is gone; the lifecycle is
+`unknown` until the new run's first hook (or `idle` at once, without a start hook).
+
 **Inbox items** are first-class records in the coordinator:
 
 ```ts
@@ -791,8 +797,11 @@ escape. A test reads the value back with a real TOML parser.
 - `-c notify=…` replaces a user's own `notify`: arrays from config layers replace each other, they aren't merged.
   v0.1 doesn't chain to the user's notifier, and the launcher says so when the user's `config.toml`
   (`$CODEX_HOME/config.toml`, else `~/.codex/config.toml`) sets a top-level `notify`.
-- **Spend**: none. Locally Codex records token counts only (rollout files, `token_count` events). Dollar figures
-  exist only server-side, in the account's usage, so the spend cap is unavailable for Codex ([6.12](#612-spend-as-reported-by-the-agent)).
+- **Spend**: none, and no tokens either. The `notify` payload carries neither tokens nor cost (its schema,
+  `codex-rs/hooks/src/legacy_notify.rs:16-30`, is the fields above). Codex writes token counts only to its own
+  rollout files (`$CODEX_HOME/sessions/…/rollout-*.jsonl`, `token_count` events: `codex-rs/rollout/src/policy.rs:57,150`),
+  which Hangar doesn't read in v0.1; a token cap could read them later. Dollar figures exist only server-side, in
+  the account's usage (ChatGPT login only), so the spend cap is unavailable for Codex ([6.12](#612-spend-as-reported-by-the-agent)).
 - **Windows**: the npm package's `bin/codex.js` starts the native `codex.exe` from the platform package. Hangar
   resolves the npm `.cmd` shim to `node bin/codex.js` and spawns that.
 
@@ -808,7 +817,7 @@ up. If the user has set `OPENCODE_CONFIG` themselves, it is kept and the plugin 
 instead (merged later; it holds only `plugin`). If both are set, the launch is refused rather than replace either.
 `OPENCODE_PURE` turns off every external plugin, and the launcher warns when it is set.
 
-**Hook variables stay out of tools.** When the plugin loads, it takes `AGENT_HANGAR_SESSION_ID`, `_URL`,
+**Hook variables stay out of tools** (accepted in the step-7a security review). When the plugin loads, it takes `AGENT_HANGAR_SESSION_ID`, `_URL`,
 `_DISCOVERY` and `_HOOK_TOKEN` out of `process.env`, keeping them for its own `notify` calls. The TUI runs
 OpenCode's server in a Worker whose environment is a copy of `process.env` at start (`cli/cmd/tui.ts:249-253`).
 Plugins load there, and the shell tool builds each command's environment from that Worker's `process.env` when
@@ -1027,12 +1036,13 @@ agent with none gets a disabled field with the reason. Sources verified at the p
 | Agent | Source | When it arrives |
 |---|---|---|
 | Claude Code 2.1.358 | **None from hooks.** No hook payload carries cost (Stop and SessionEnd included). The status line's input has `cost.total_cost_usd`, but Claude keeps one `statusLine`, so a `--settings` status line would replace the user's. OpenTelemetry has cost too, but would redirect the user's own telemetry setup. | — |
-| Codex 0.180.0 | **None.** Token counts only; dollars exist only in the server-side account usage. | — |
+| Codex 0.180.0 | **None.** `notify` carries no tokens and no cost (`legacy_notify.rs:16-30`). Token counts are only in Codex's rollout files, not read in v0.1; dollars only in the server-side account usage. | — |
 | OpenCode 1.19.6 | Each assistant message's `cost` | at `session.idle` (end of turn) |
 | pi 0.73.1 | Each assistant message's `usage.cost.total` | at `agent_end` (end of turn) |
 
-The hook reports this run's spend, cumulative. The coordinator keeps `spend.usd` on the session record for
-every run, with `earlierRunsUsd` covering the runs before a resume, because an agent reports each run from zero.
+The hook reports this run's spend, cumulative, in dollars. The coordinator keeps it on the session record in
+integer micro-dollars (`spend.microUsd` over every run, `earlierRunsMicroUsd` for the runs before a resume, because
+an agent reports each run from zero), so sums and the step-8 cap comparison don't drift.
 A run's spend never goes down: both sources are cumulative within a run, so a lower report (out of order, or
 forged) is ignored, as are negative, non-finite and implausible (over $1,000,000) values. The cap is a
 convenience against runaway sessions, not a security control: an agent or project can misreport it.

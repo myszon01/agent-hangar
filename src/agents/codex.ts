@@ -10,8 +10,9 @@
  *   coordinator's fallback detector, in step 7b; until then the launcher says Hangar shows finished turns only.
  * - Resume: `codex resume <thread-id>`; the ID is a UUID, checked again here.
  * - Model: `--model=<name>`.
- * - Spend: none. Codex reports token counts, not dollars (only the server-side account usage has dollars), and
- *   Hangar never estimates (Founder decision 2026-12-31), so the spend cap is unavailable for Codex.
+ * - Spend: none. The notify payload has no tokens and no cost (legacy_notify.rs:16-30); token counts are only in
+ *   Codex's rollout files, not read in v0.1, and dollars only in the server-side account usage. Hangar never
+ *   estimates (Founder decision 2026-12-31), so the spend cap is unavailable for Codex.
  */
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -56,7 +57,9 @@ export function codexAdapter(options: { platform?: NodeJS.Platform } = {}): Agen
   return {
     kind: 'codex',
     label: 'Codex',
-    spend: { reported: false, source: 'Codex reports tokens, not dollars, and Hangar doesn\'t estimate.' },
+    startHook: false,
+    noResumeReason: 'Nothing to resume: Codex hadn\'t finished a turn, and it reports its conversation only then.',
+    spend: { reported: false, source: 'Codex\'s notify reports no cost and no tokens (its token counts are only in its own log files), and Hangar doesn\'t estimate.' },
     model: { placeholder: 'gpt-5-codex, or a model from codex debug models', note: 'Passed as --model; empty uses your Codex default.', supported: true },
     async detect(env) {
       return detectAgent('codex', env, platform);

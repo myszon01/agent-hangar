@@ -307,7 +307,7 @@ export class SessionManager {
       } catch (error) {
         this.#o.log(`could not check for ${adapter.kind}: ${error instanceof Error ? error.message : String(error)}`);
       }
-      list.push({ kind: adapter.kind, label: adapter.label, installed, model: { ...adapter.model }, notes });
+      list.push({ kind: adapter.kind, label: adapter.label, installed, model: { ...adapter.model }, notes, noResumeReason: adapter.noResumeReason });
     }
     return list;
   }
@@ -398,7 +398,7 @@ export class SessionManager {
     this.#o.inbox.restarted(record.id);
     delete record.hooksSilent;
     // A new run of the agent reports its spend from zero again.
-    if (record.spend !== undefined) record.spend = { usd: record.spend.usd, earlierRunsUsd: record.spend.usd };
+    if (record.spend !== undefined) record.spend = { microUsd: record.spend.microUsd, earlierRunsMicroUsd: record.spend.microUsd };
     let info: HostSessionInfo;
     try {
       info = await host.client.spawn({ argv: spec.argv, cwd: record.cwd, env, cols, rows });
@@ -407,6 +407,8 @@ export class SessionManager {
     }
     record.hostTarget = { backend: 'pty', hostId: info.hostId, hostMajor: CURRENT_HOST_MAJOR };
     record.status = 'running';
+    // An agent with no start hook (Codex) is Idle once started: its silence until the first turn is expected.
+    if (adapter.startHook === false) this.#o.inbox.apply(record.id, [{ type: 'session-started' }]);
     this.#watchHooks(record.id, info.hostId);
     delete record.exit;
     this.#byHostId.set(info.hostId, record.id);
@@ -434,6 +436,7 @@ export class SessionManager {
     const timer = setTimeout(() => {
       const record = this.#records.get(id);
       if (record?.status !== 'running' || record.hostTarget?.hostId !== hostId || this.#o.inbox.hasLifecycle(id)) return;
+      if (this.#o.adapters.get(record.kind)?.startHook === false) return;
       this.#o.log(`session ${id} sent no hook within ${Math.round(this.#silenceMs / 1000)} s; its hooks may be broken, so its status is unknown`);
       record.hooksSilent = true;
       this.#persistSessions();
@@ -470,10 +473,11 @@ export class SessionManager {
     if (result.spendUsd !== undefined) {
       // The agent reports this run's spend, cumulative; earlier runs of the session (before a resume) are added
       // (6.12). A run's spend never goes down: a lower report (forged, or out of order) is ignored.
-      const earlier = record.spend?.earlierRunsUsd ?? 0;
-      const spent = earlier + result.spendUsd;
-      if (spent > (record.spend?.usd ?? 0)) {
-        record.spend = { usd: spent, earlierRunsUsd: record.spend?.earlierRunsUsd ?? 0 };
+      // In integer micro-dollars, so sums and the step-8 cap comparison don't drift.
+      const earlier = record.spend?.earlierRunsMicroUsd ?? 0;
+      const spent = earlier + Math.round(result.spendUsd * 1e6);
+      if (spent > (record.spend?.microUsd ?? 0)) {
+        record.spend = { microUsd: spent, earlierRunsMicroUsd: earlier };
         this.#persistSessions();
       }
     }
