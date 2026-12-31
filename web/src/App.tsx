@@ -138,8 +138,16 @@ export function App() {
     return (
       <main className="center">
         <h1>Agent Hangar</h1>
+        <p>This tab is not signed in. To sign in, run this in a terminal:</p>
         <p>
-          This tab is not signed in. Run <code>agent-hangar open</code> in a terminal to open the dashboard.
+          <code className="command">agent-hangar open</code>{' '}
+          <button type="button" onClick={() => void navigator.clipboard?.writeText('agent-hangar open')}>
+            Copy
+          </button>
+        </p>
+        <p className="note">
+          For your safety, Hangar keeps your sign-in only in this tab, so a reload or a new tab asks again. Use{' '}
+          <code>agent-hangar open --print</code> to get a link you can paste here.
         </p>
       </main>
     );

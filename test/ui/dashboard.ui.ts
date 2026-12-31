@@ -1,7 +1,7 @@
 /**
  * The dashboard end to end in a real browser (docs/architecture.md, section 14, step 5): the launcher page's
  * code, the exchange, a session from the launcher, its terminal, the agent's hooks reaching the inbox, Ready for
- * review, a reload (sessionStorage and replay), and the CSP. Runs against the built SPA (npm run build).
+ * review, a reload (signs out: the credential is in memory only) and replay, and the CSP. Runs against the built SPA (npm run build).
  *
  * Run with `npm run test:ui`. It needs Chromium: AGENT_HANGAR_CHROMIUM names a binary, otherwise the one
  * `npx playwright-core install chromium` installed.
@@ -68,6 +68,23 @@ after(async () => {
   unlock(root);
   rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 });
+
+/** Every web storage entry of the page (session, local, IndexedDB names) that looks like a credential. */
+async function webStorage(page: Page): Promise<string[]> {
+  return page.evaluate(async () => {
+    const found: string[] = [];
+    const looks = (v: string | null) => v !== null && /[A-Za-z0-9_-]{43}/.test(v);
+    for (const [name, store] of [['session', sessionStorage], ['local', localStorage]] as const) {
+      for (let i = 0; i < store.length; i++) {
+        const key = store.key(i)!;
+        if (looks(store.getItem(key))) found.push(`${name}:${key}`);
+      }
+    }
+    const dbs = (await indexedDB.databases?.()) ?? [];
+    for (const db of dbs) found.push(`indexedDB:${db.name ?? ''}`);
+    return found;
+  });
+}
 
 /** Records CSP violations and page errors from the first script on. */
 async function watch(page: Page): Promise<{ violations: () => Promise<string[]>; errors: string[] }> {
@@ -152,16 +169,34 @@ describe('dashboard (browser)', () => {
     assert.match(await terminalText(page), /got permission[\s\S]*got stop/);
     if (process.env['AGENT_HANGAR_SCREENSHOT'] !== undefined) await page.screenshot({ path: process.env['AGENT_HANGAR_SCREENSHOT'] });
 
-    // A reload keeps the credential (this tab's sessionStorage) and replays the terminal.
-    await page.reload();
-    await page.getByRole('button', { name: /ui-test/ }).click();
-    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got stop'));
-
-    // A second tab of the dashboard gets the credential from this one (BroadcastChannel), not from a URL.
+    // The credential is in this tab's memory only: no web storage holds it, and another tab of the same origin
+    // can't get it, over the old channel or otherwise.
+    const credential = await page.evaluate(() => (window as unknown as { __credential?: string }).__credential ?? null);
+    assert.equal(credential, null, 'not exposed on window either');
+    assert.deepEqual(await webStorage(page), [], 'no web storage holds a credential');
     const second = await context.newPage();
     await second.goto(new URL('/', link.codeUrl!).href);
-    await second.getByRole('button', { name: /ui-test/ }).waitFor();
+    const overChannel = await second.evaluate(
+      () =>
+        new Promise<string[]>((resolve) => {
+          const got: string[] = [];
+          const channel = new BroadcastChannel('agent-hangar.auth');
+          channel.onmessage = (event) => got.push(JSON.stringify(event.data));
+          channel.postMessage({ type: 'request' });
+          setTimeout(() => resolve(got), 800);
+        }),
+    );
+    assert.deepEqual(overChannel, [], 'no tab answers a request for the credential');
+    await second.getByText('This tab is not signed in').waitFor();
+    await second.getByRole('button', { name: 'Copy' }).waitFor();
     await second.close();
+
+    // A reload signs the tab out (nothing survives it); a fresh `open` link signs it in, and the terminal replays.
+    await page.reload();
+    await page.getByText('This tab is not signed in').waitFor();
+    await page.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
+    await page.getByRole('button', { name: /ui-test/ }).click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got stop'));
 
     // try-it step 6: every tab closed, then a sign-in link (`agent-hangar open`) in a new tab of the same browser
     // shows the same session, still selected.
@@ -246,8 +281,9 @@ describe('dashboard (browser)', () => {
     assert.equal(b, a, 'the new shown session follows the window too');
     assert.equal(await ptySize('wide-a'), a, 'the session left keeps its size');
 
-    // Reload, select A from the sidebar: A follows the window (it was already this size), B keeps its own.
-    await page.reload();
+    // A new sign-in in this tab (a reload signs out), select A from the sidebar: A follows the window (it was
+    // already this size), B keeps its own.
+    await page.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
     await page.getByRole('button', { name: /wide-a/ }).click();
     await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
     await page.locator('[data-testid="terminal"]').click();
@@ -294,10 +330,12 @@ describe('dashboard (browser)', () => {
     const link = await openDashboard(dir, (await findCoordinator(dir))!, { print: true });
     const context = await browser.newContext();
     const page = await context.newPage();
+    const exchanged = page.waitForResponse((r) => r.url().endsWith('/api/auth/exchange'));
     await page.goto(link.codeUrl!);
+    const credential = ((await (await exchanged).json()) as { credential: string }).credential;
     await page.getByRole('button', { name: 'New session' }).waitFor();
-    const credential = await page.evaluate(() => sessionStorage.getItem('agent-hangar.credential'));
-    assert.ok(credential !== null && credential.length === 43);
+    assert.ok(credential.length === 43);
+    assert.deepEqual(await webStorage(page), [], 'nothing for a later program on this port to read');
     const oldPort = first.port;
     await first.close();
 
@@ -354,7 +392,7 @@ describe('dashboard (browser)', () => {
       );
       assert.ok(!overChannel.some((m) => m.includes(credential)), `the channel gave nothing away: ${overChannel.join(', ')}`);
       await page.reload();
-      assert.equal(await page.evaluate(() => sessionStorage.getItem('agent-hangar.credential')), null, 'storage was cleared');
+      assert.deepEqual(await webStorage(page), [], 'the reloaded tab (now the squatter\'s page) finds nothing');
 
       // And the credential would be useless anyway: it was issued for the old port, so the coordinator now on
       // another one refuses it.

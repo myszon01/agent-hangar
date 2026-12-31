@@ -1,7 +1,6 @@
 /**
  * The dashboard's connection to its coordinator (docs/architecture.md, section 5.6). The credential lives in
- * sessionStorage only (this tab, this exact origin); other tabs of the dashboard get it over a BroadcastChannel.
- * It is sent as a bearer on every request and as the first terminal frame, never in a URL, and only to a server
+ * this tab's memory only (see below). It is sent as a bearer on every request and as the first terminal frame, never in a URL, and only to a server
  * that has just proven it is our coordinator (`POST /api/auth/verify`, section 5.6): whatever answers on this
  * origin may be something else, if Hangar moved to another port and another program took this one.
  */
@@ -10,8 +9,6 @@ import type { SessionView } from '../../src/protocol/session.ts';
 import type { SidebarGroup } from '../../src/protocol/groups.ts';
 import { SPA_ID_PATTERN, spaProofInput } from '../../src/protocol/http.ts';
 
-const STORAGE_KEY = 'agent-hangar.credential';
-const CHANNEL = 'agent-hangar.auth';
 const CREDENTIAL = /^[A-Za-z0-9_-]{43}$/;
 
 export interface DashboardState {
@@ -33,45 +30,39 @@ export class ApiError extends Error {
   }
 }
 
-let credential: string | undefined;
 /**
- * True only while this tab's server has proven it is Hangar. Storage and the channel belong to the origin, and
- * whatever serves this port next owns the origin: a page from it could ask the channel, so the credential is
- * handed over only while the server here is the one it was issued by.
+ * The credential is kept in this tab's memory only: never in sessionStorage, localStorage or IndexedDB, and never
+ * handed to another tab. Whatever serves this port while Hangar is down owns the origin and can read anything the
+ * browser keeps for it, or open a page that is same-origin with Hangar once it returns (section 5.6, threat
+ * model). So a reload or a new tab signs in again with `agent-hangar open`.
  */
-let trusted = false;
+let credential: string | undefined;
 /** Set once an impostor answered here: the credential is gone, and the tab says why rather than "signed out". */
 let impostorSeen = false;
-const channel = typeof BroadcastChannel === 'undefined' ? undefined : new BroadcastChannel(CHANNEL);
-channel?.addEventListener('message', (event: MessageEvent<unknown>) => {
-  const data = event.data as { type?: string; credential?: string } | null;
-  if (data?.type === 'request' && credential !== undefined && trusted) channel.postMessage({ type: 'credential', credential });
-  if (data?.type === 'signed-out') forget();
-});
+
+// Builds before this one kept the credential in sessionStorage: remove it.
+try {
+  sessionStorage.removeItem('agent-hangar.credential');
+} catch {
+  // Storage may be unavailable; nothing to remove then.
+}
 
 function keep(value: string): void {
   credential = value;
   impostorSeen = false;
-  sessionStorage.setItem(STORAGE_KEY, value);
 }
 
 function forget(): void {
   credential = undefined;
-  trusted = false;
-  sessionStorage.removeItem(STORAGE_KEY);
 }
 
-/**
- * Something other than Hangar answers here: drop the credential (memory and this origin's storage, which the
- * other program can read) and tell the other tabs of this origin to do the same.
- */
+/** Something other than Hangar answers here: drop the credential, and say why. */
 function forgetForImpostor(): void {
   impostorSeen = true;
   forget();
-  channel?.postMessage({ type: 'signed-out' });
 }
 
-/** Exchanges a `#code=` from the launcher page, or finds a credential in this tab or another one. */
+/** Exchanges a `#code=` from the launcher page (`agent-hangar open`); there is no other way in. */
 export async function signIn(): Promise<boolean> {
   const code = /^#code=([A-Za-z0-9_-]{1,64})$/.exec(location.hash)?.[1];
   if (code !== undefined) {
@@ -86,27 +77,7 @@ export async function signIn(): Promise<boolean> {
       }
     }
   }
-  const stored = sessionStorage.getItem(STORAGE_KEY);
-  if (stored !== null && CREDENTIAL.test(stored)) {
-    credential = stored;
-    return true;
-  }
-  if (channel === undefined) return false;
-  return new Promise((resolve) => {
-    const onMessage = (event: MessageEvent<unknown>) => {
-      const data = event.data as { type?: string; credential?: string } | null;
-      if (data?.type !== 'credential' || typeof data.credential !== 'string' || !CREDENTIAL.test(data.credential)) return;
-      channel.removeEventListener('message', onMessage);
-      keep(data.credential);
-      resolve(true);
-    };
-    channel.addEventListener('message', onMessage);
-    channel.postMessage({ type: 'request' });
-    setTimeout(() => {
-      channel.removeEventListener('message', onMessage);
-      resolve(credential !== undefined);
-    }, 400);
-  });
+  return credential !== undefined;
 }
 
 export function currentCredential(): string | undefined {
@@ -162,17 +133,14 @@ export async function ensureServer(): Promise<void> {
   const check = await verified;
   if (check !== 'ok') {
     verified = undefined;
-    trusted = false;
     if (check === 'impostor') forgetForImpostor();
     throw new ServerNotVerifiedError(check);
   }
-  trusted = true;
 }
 
 /** Called when the connection to the coordinator drops: the next request checks the server again. */
 export function resetServerCheck(): void {
   verified = undefined;
-  trusted = false;
 }
 
 export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {

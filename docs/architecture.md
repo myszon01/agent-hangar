@@ -526,16 +526,26 @@ the answer is keyed by a per-process secret, as stable as a real one, so the rou
 exist. The hook challenge ([5.5](#55-hook-ingress)) is the same idea. Each route is rate limited per key (10
 answers a second per credential id or session id, 1000 in all, then 429), so a flood about one key doesn't starve
 the real tab or the hooks; notify asks once more after a short pause on 429. A tab that meets an impostor sends it
-nothing, forgets its credential (memory and `sessionStorage`), tells the origin's other tabs to do the same, and
-says Hangar has probably moved (`agent-hangar open`).
+nothing, forgets its credential, and says Hangar has probably moved (`agent-hangar open`).
 
-**A credential works only on the port it was issued on.** The proof keeps a tab from sending to a squatter, but
-it can't protect what the browser keeps per origin: whatever serves the port next owns the origin, its storage
-and its `BroadcastChannel`, and its own page can read them. So each stored credential records its port; the
+**A credential works only on the port it was issued on.** The proof keeps a tab from sending to a squatter, and
+the browser keeps nothing for the origin (below), but a credential could still leak some other way. So each
+stored credential records its port; the
 coordinator refuses one presented on another port, and when it starts listening it revokes every credential
 issued for a different port (a new origin needs `agent-hangar open` anyway). That also covers a squatter that
-replays later, once Hangar is back on the old port: those credentials were revoked at the hop. And a tab hands its
-credential to another tab only while its own server has just proven itself.
+replays later, once Hangar is back on the old port: those credentials were revoked at the hop. 
+
+**Threat model: the loopback origin can't be trusted across Hangar's downtime.** While Hangar is stopped (or has
+moved), any local program can bind its port and serve its own page at the very origin the dashboard uses. It can
+reset every `/api` connection, so an open tab sees only "unreachable" and has no impostor to react to; once the
+user reloads, the program's page runs at the origin and reads whatever the browser keeps for it (`sessionStorage`
+survives a reload; `localStorage` and IndexedDB survive everything). A page it leaves open becomes same-origin with
+the real Hangar when Hangar returns, so a same-origin request for the credential can't be authenticated either.
+Hence: the credential never sits in origin storage and is never handed to a page, only to the verified server, as
+a header or the first terminal frame. The proof above covers the live tab; port binding covers a credential that
+leaked anyway. What's left is denial of service (a squatter can keep the dashboard from working while it holds
+the port, and a flood of challenges about random ids above the total limit makes verify answer 429), which fails
+closed.
 
 There is **no ambient credential**. Browsers don't isolate cookies by port, and `SameSite` ignores ports, so a
 cookie set by `127.0.0.1:4317` would also be sent to every other server on `127.0.0.1:*`: another user's server,
@@ -588,20 +598,17 @@ or an agent's own dev server. Any of them could replay it with a forged `Origin`
    credential** (256 random bits, base64url; stored hashed in the coordinator; idle expiry 12 h, absolute
    expiry 7 days) and removes the fragment from the address bar with `history.replaceState`. The code was
    already spent, so the fragment left in history is useless.
-4. **Storage**: the credential is kept in `sessionStorage`, which is scoped to the exact origin (port included)
-   and to one tab. Other tabs of the same dashboard origin get it over a `BroadcastChannel` from a tab that has
-   it, and whose server has just proven itself (above): a page from whatever took the port gets no answer.
-   - **UX cost**: once every dashboard tab is closed, the user runs `agent-hangar open` (or clicks the tray/CLI
-     link) to get in again. This is deliberate: nothing survives the tab that another local server could pick
-     up. The coordinator keeps running.
-   - **Development**: the Vite dev server runs on its own origin (`127.0.0.1:5173`). In dev mode only
-     (`AGENT_HANGAR_DEV=1`, never in a packaged build), the coordinator adds exactly that origin to its Origin
-     allowlist, and `agent-hangar open --dev` writes a launcher page that points at the Vite origin.
+4. **Storage**: the credential is kept **in the tab's memory only**: never in `sessionStorage`, `localStorage`
+   or IndexedDB, and never handed to another tab (no `BroadcastChannel`). A reload or a new tab shows "This tab
+   is not signed in" with `agent-hangar open` to copy; the session selection is kept in `localStorage` (it isn't
+   a secret). See the threat-model note below for why.
+   - **UX cost**: every reload or new tab needs `agent-hangar open` (or a pasted `open --print` link). This is
+     deliberate: nothing survives the tab that another local server could pick up. The coordinator keeps running.
 5. **Use**: sent as `Authorization: Bearer …` on every fetch (SSE included, since we read SSE with `fetch`)
    and as the first WebSocket message (5.4). It is never put in a URL, cookie or log.
 6. **Restart**: credential hashes are persisted (`tokens/credentials.json`, `0600`), so a coordinator restart
    doesn't log the dashboard out; `agent-hangar stop --logout` revokes them all.
-7. **Installed PWA and phone (v0.2)**: `sessionStorage` is lost when an installed PWA is killed, and a
+7. **Installed PWA and phone (v0.2)**: a credential in memory is lost when an installed PWA is killed, and a
    service worker can't read it. Paired devices (R3) therefore get **device credentials** stored in IndexedDB,
    with their own lifetime and revocation, sent only by the PWA's own code. The phone/overlay listener has its own
    `Host`/`Origin` allowlist (the overlay hostname only), separate from the loopback one, and never accepts
@@ -942,7 +949,7 @@ The rule: **never replay human keystrokes**. Output can be replayed; input canno
   repainting. The spike measures both with the four agents and picks one.
 - **SSE**: `Last-Event-ID` resume or `reset` → refetch `/api/state` (see [5.3](#53-sse-apievents)).
 - **Coordinator restart**: the SPA sees both streams drop, polls `/api/health`, re-authenticates with its
-  credential from `sessionStorage`, refetches state, and reattaches terminals with their offsets. Host offsets are per host target, so
+  credential (still in the open tab's memory), refetches state, and reattaches terminals with their offsets. Host offsets are per host target, so
   they survive a coordinator restart.
 - **Host restart** (crash or upgrade): processes die with it (the PTY master closes). Metadata remains;
   sessions show as exited and resumable where a conversation reference exists.
@@ -997,7 +1004,7 @@ any other value is dropped (remote access is v0.2).
 | Setting | Default |
 |---|---|
 | Bind | `127.0.0.1`, port 4317 (fallback to a free port) |
-| Auth | On (launch code → dashboard credential in `sessionStorage`, no cookies; see [5.6](#56-dashboard-authentication)) |
+| Auth | On (launch code → dashboard credential in the tab's memory only, no cookies; see [5.6](#56-dashboard-authentication)) |
 | Terminal writable | On (read-only switch per session and global) |
 | Ring buffer | 2 MiB per session |
 | Max sessions | 50 |
@@ -1175,12 +1182,12 @@ ingress) · terminal output ⇄ dashboard rendering · pack content ⇄ agents �
 
 | # | Threat | Mitigation |
 |---|---|---|
-| L1 | A malicious website sends requests to the coordinator (CSRF) or opens the terminal WebSocket (cross-site WebSocket hijacking) | No ambient credentials: the browser never sends anything automatically (no cookies, no HTTP auth), so a cross-site request carries no credential. Dashboard routes need the `Authorization` header (only our own origin's script has the credential, in `sessionStorage`); state-changing routes also require `Content-Type: application/json` (forces a CORS preflight, which we never approve) and our own `Origin`. WS upgrades need our `Origin`, the subprotocol and the credential as the first message. The hook route refuses any request with an `Origin`. No CORS headers are ever sent. |
-| L2 | DNS rebinding: `evil.example` resolves to `127.0.0.1` and becomes same-origin | `Host` header must be `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`; anything else gets `421`. A rebound origin also has no credential, since nothing is ambient and `sessionStorage` is per origin. |
-| L3 | **Another local user** (or another server on `127.0.0.1:*`) connects to the loopback port and types into a terminal | Auth is **on by default**, also on loopback. This departs from the brief's original default (auth off): loopback TCP is reachable by every user on the machine. Credentials are never ambient (cookies would leak to every localhost port, [5.6](#56-dashboard-authentication)). No credential or launch code ever appears on a command line (`ps` and `/proc/*/cmdline` are readable by other users): the browser is opened on a `0600` launcher file that holds a one-time, 60-second code, consumed atomically on exchange. Launch codes are minted only with the `0600` control secret. Persistent credentials stay in coordinator memory, `0600` files and the tab's `sessionStorage`. |
+| L1 | A malicious website sends requests to the coordinator (CSRF) or opens the terminal WebSocket (cross-site WebSocket hijacking) | No ambient credentials: the browser never sends anything automatically (no cookies, no HTTP auth), so a cross-site request carries no credential. Dashboard routes need the `Authorization` header (only our own tab's script has the credential, in memory); state-changing routes also require `Content-Type: application/json` (forces a CORS preflight, which we never approve) and our own `Origin`. WS upgrades need our `Origin`, the subprotocol and the credential as the first message. The hook route refuses any request with an `Origin`. No CORS headers are ever sent. |
+| L2 | DNS rebinding: `evil.example` resolves to `127.0.0.1` and becomes same-origin | `Host` header must be `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`; anything else gets `421`. A rebound origin also has no credential, since nothing is ambient or stored. |
+| L3 | **Another local user** (or another server on `127.0.0.1:*`) connects to the loopback port and types into a terminal | Auth is **on by default**, also on loopback. This departs from the brief's original default (auth off): loopback TCP is reachable by every user on the machine. Credentials are never ambient (cookies would leak to every localhost port, [5.6](#56-dashboard-authentication)). No credential or launch code ever appears on a command line (`ps` and `/proc/*/cmdline` are readable by other users): the browser is opened on a `0600` launcher file that holds a one-time, 60-second code, consumed atomically on exchange. Launch codes are minted only with the `0600` control secret. Persistent credentials stay in coordinator memory and `0600` files (hashed); the browser keeps them only in the open tab's memory. |
 | L4 | Another local user connects to the host IPC endpoint | Unix socket in a `0700` directory (the `mkdtemp` fallback is checked for owner, mode and symlinks before each use, [8.1](#81-directories)), socket `0600`, and the first exchange must be the challenge-response handshake ([5.1](#51-host-protocol-v1-coordinator--session-host)) from a client that can read the `0600` host secret file in the state directory (Node has no portable peer-credential API, so we rely on file permissions); on Windows, Node can't set a named pipe's DACL, so the same handshake secret is the control there, and the pipe name carries a random suffix stored in the user's state directory. Pipe names can be listed by any user, so the suffix doesn't stop another user from creating the pipe first; that is a denial of service only, because the coordinator refuses a host that can't prove it holds the secret. |
 | L5 | Forged hook events (from another session or user) mark a session "done" or "needs permission" | Per-session hook token, compared in constant time; the session ID in the URL must match the token's session. Tokens live in the agent's environment only, never on disk or in the hook config files. Hook payloads never trigger actions, only attention state. The agent itself can forge events for *its own* session; that is an accepted risk with stated limits ([6.11](#611-conversation-references-are-untrusted)), and conversation references from payloads are strictly validated before any resume. |
-| L6 | Terminal output attacks the dashboard: escape sequences that write the clipboard (OSC 52), set misleading titles, or produce links to dangerous schemes; HTML in titles or hook text | xterm.js renders into canvas/DOM text, never HTML. OSC 52 clipboard read disabled; clipboard write needs a user gesture setting (off by default). Links open only for `http(s):` with `noopener`, after showing the target. Titles and hook text are plain text, bounded and stripped of control characters. Because the credential sits in `sessionStorage`, script injection would expose it, so the SPA is served with a strict CSP (`default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`, no inline script; Vite `assetsInlineLimit: 0`). xterm.js does inject `<style>` elements (checked in step 5), so `index.html` is served with a fresh nonce in `style-src` and a `<meta name="csp-nonce">`, and the terminal sets it on the `<style>` elements xterm creates while opening; the browser test checks there are no violations. A nonce for those styles only, never `'unsafe-inline'` for scripts and never renders HTML from any source. |
+| L6 | Terminal output attacks the dashboard: escape sequences that write the clipboard (OSC 52), set misleading titles, or produce links to dangerous schemes; HTML in titles or hook text | xterm.js renders into canvas/DOM text, never HTML. OSC 52 clipboard read disabled; clipboard write needs a user gesture setting (off by default). Links open only for `http(s):` with `noopener`, after showing the target. Titles and hook text are plain text, bounded and stripped of control characters. Because the credential sits in the page's memory, script injection would expose it, so the SPA is served with a strict CSP (`default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`, no inline script; Vite `assetsInlineLimit: 0`). xterm.js does inject `<style>` elements (checked in step 5), so `index.html` is served with a fresh nonce in `style-src` and a `<meta name="csp-nonce">`, and the terminal sets it on the `<style>` elements xterm creates while opening; the browser test checks there are no violations. A nonce for those styles only, never `'unsafe-inline'` for scripts and never renders HTML from any source. |
 | L7 | Path tricks in the launcher (`..`, symlinks, UNC paths, device names) | cwd canonicalised with `realpath.native`; must be an existing directory; on Windows only a drive-letter path (`C:\…`, `C:/…`) is accepted, checked before any file system call (an allowlist, so UNC, `\\?\`, `\\.\`, `\??\` and drive-relative `C:foo` paths are all refused, and nothing contacts a network host); directory listing returns names only. |
 | L8 | Command injection through names, cwd, args or hook-supplied IDs | Argument arrays only; IDs from hook payloads validated strictly and passed as `--resume=<id>` or after `--`; the one Windows `cmd.exe` fallback refuses metacharacters instead of escaping them; hook command strings use per-shell encoders ([10](#10-platform-notes)); session names are never put in argv. |
 | L9 | Resource exhaustion (huge output, many sessions, big payloads, idle connections) | The coordinator's HTTP server holds at most 256 connections, closes one after 10 s without a request, gives 10 s for headers and 30 s for a request, and holds at most 32 event streams, each re-checked on every heartbeat and closed when its credential expires or is revoked. The control handshake holds no state per challenge, so a flood of challenges doesn't stop `agent-hangar open` ([5.6](#56-dashboard-authentication)). **Accepted:** any local user can hold the 256 connections and so lock the user out of their own dashboard until they stop (the tool is local; the OS limits a user's sockets anyway). The CLI then says so plainly: "the coordinator (pid N) is running but refusing connections; another process may be flooding it". Ring buffer cap (one circular array per session, O(1) appends), frame and body limits (`ws` `maxPayload` 64 KiB so oversized messages are refused before buffering), max sessions and at most 32 kept exited sessions, a 128 KiB spawn cap, small pre-handshake frames and at most 8 handshakes at once, PTY pause/backpressure, slow-consumer drop, an 8 MiB per-connection send cap, log rotation ([5.1](#51-host-protocol-v1-coordinator--session-host)). |
