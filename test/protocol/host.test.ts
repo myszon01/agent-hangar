@@ -186,7 +186,9 @@ describe('limits from the security review of PR #4', () => {
 
     const big = new FrameDecoder();
     const frame = encodeFrame(HOST_FRAME.output, new Uint8Array(512 * 1024).fill(7));
-    const started = performance.now();
+    // CPU time, not wall time: on a shared runner, time spent waiting for the CPU isn't the decoder's. A quadratic
+    // decoder copies ~10^11 bytes here, far past the limit either way.
+    const started = process.cpuUsage();
     let frames = 0;
     for (let i = 0; i < frame.length; i++) {
       const r = big.push(frame.subarray(i, i + 1));
@@ -195,7 +197,9 @@ describe('limits from the security review of PR #4', () => {
     }
     assert.equal(frames, 1);
     assert.equal(big.bufferedBytes, 0);
-    assert.ok(performance.now() - started < 2000, `${performance.now() - started} ms`);
+    const cpu = process.cpuUsage(started);
+    const ms = (cpu.user + cpu.system) / 1000;
+    assert.ok(ms < 2000, `${ms} ms of CPU`);
   });
 
   it('decodes frames split across and packed into chunks', () => {

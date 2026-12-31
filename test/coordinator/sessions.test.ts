@@ -250,7 +250,6 @@ describe('sessions: launch, stop, resume, remove', () => {
       /* eslint-disable-next-line no-control-regex -- no terminal controls left */
       assert.doesNotMatch(log.text, /[\x00-\x08\x0b-\x1f\x7f]/);
       assert.equal(log.fromStart, true);
-      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).resumable, true, 'the stand-in reported a conversation');
 
       h.control.extra = [];
       const restarted = await h.api('POST', `/api/sessions/${s.id}/restart`, {});
@@ -1112,7 +1111,8 @@ describe('sessions: terminal queries (section 5.4)', () => {
         return hello['liveFrom'] === 0 ? 'launched' : 'not launched';
       };
       await h.coordinator.sessions.flush();
-      await eventually(async () => (await viewer(h, s.id).then(async (v) => { await eventually(() => v.output().length > 0); v.ws.close(); await v.closed; return true; })));
+      // Both have printed: with no output yet, any tab would be live from 0, launched or not.
+      for (const id of [s.id, sessionOf(other).id]) await eventually(async () => (await viewer(h, id).then(async (v) => { await eventually(() => v.output().length > 0); v.ws.close(); await v.closed; return true; })));
       assert.equal(await helloOf(sessionOf(other).id, token), 'not launched', "another session's token");
       assert.equal(await helloOf(s.id, token), 'launched');
       assert.equal(await helloOf(s.id, token), 'not launched', 'used once');

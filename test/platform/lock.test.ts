@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
-import { LockTimeoutError, acquireLock, processIdentity, withLock } from '../../src/platform/lock.ts';
+import { LockTimeoutError, acquireLock, holderIsGone, processIdentity, statSaysExited, withLock } from '../../src/platform/lock.ts';
 import { openLog, rotateLogIfLarge } from '../../src/platform/log.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'ah-lock-'));
@@ -77,6 +77,23 @@ describe('the file lock', () => {
       await handle.release();
     } finally {
       holder.stop();
+    }
+  });
+
+  it('a zombie (exited, not yet reaped, as just after a kill -9) is gone, not alive', { skip: process.platform === 'win32' }, async () => {
+    assert.equal(statSaysExited('123 (node x) Z 1 2 3'), true);
+    assert.equal(statSaysExited('123 (a) b) S 1 2 3'), false, 'the command name can hold ") "');
+    // sh starts a child, then becomes sleep, which never reaps it: the child stays a zombie while sleep runs.
+    const parent = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 5'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      const pid = Number(await new Promise<string>((resolve) => parent.stdout.once('data', (d: Buffer) => resolve(String(d).trim()))));
+      assert.ok(Number.isInteger(pid) && pid > 0);
+      const end = Date.now() + 5000;
+      while (!holderIsGone({ pid, nonce: '' }) && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+      assert.equal(holderIsGone({ pid, nonce: '' }), true);
+      assert.equal(holderIsGone({ pid: parent.pid!, nonce: '' }), false, 'its live parent is not');
+    } finally {
+      parent.kill('SIGKILL');
     }
   });
 
