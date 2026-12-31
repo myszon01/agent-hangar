@@ -173,6 +173,12 @@ export class SessionManager {
   readonly #live = new Map<string, Live>();
   /** hostId → session id, for the sessions the current host runs. */
   readonly #byHostId = new Map<string, string>();
+  /**
+   * Exits for host IDs no record claims yet. The host can send a spawn's reply and, if the agent quits at once,
+   * its exit in the same socket read; the exit is then handled before the spawn's await resumes. Kept briefly
+   * and replayed once the spawn has claimed the ID.
+   */
+  readonly #earlyExits = new Map<string, { exitCode: number; signal: number | undefined; at: number }>();
   /** Launches between their checks and their record: they count toward the session cap. */
   #launching = 0;
   /** Sessions being resumed right now: adoption leaves them alone, and Stop, Resume and Remove refuse them. */
@@ -359,6 +365,12 @@ export class SessionManager {
     delete record.exit;
     this.#byHostId.set(info.hostId, record.id);
     this.#track(record.id);
+    const early = this.#earlyExits.get(info.hostId);
+    if (early !== undefined) {
+      this.#earlyExits.delete(info.hostId);
+      // After the caller has registered the record (its continuation runs before this).
+      setImmediate(() => this.onExit(info.hostId, early.exitCode, early.signal));
+    }
     // Not awaited: the caller registers the record synchronously after this returns, before any exit event.
     void recordRef(this.#o.paths, host.info.versionId, `session:${record.id}`, this.#o.log);
   }
@@ -544,6 +556,9 @@ export class SessionManager {
     const id = this.#byHostId.get(hostId);
     if (id === undefined) {
       this.#unknown = this.#unknown.map((u) => (u.hostId === hostId ? { ...u, running: false } : u));
+      const now = this.#now();
+      for (const [key, e] of this.#earlyExits) if (now - e.at > 60_000 || this.#earlyExits.size >= 256) this.#earlyExits.delete(key);
+      this.#earlyExits.set(hostId, { exitCode, signal, at: now });
       return;
     }
     const record = this.#records.get(id);

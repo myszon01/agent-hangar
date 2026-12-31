@@ -195,6 +195,31 @@ describe('sessions: launch, stop, resume, remove', () => {
     }
   });
 
+  it('an exit that reaches the coordinator before the spawn reply is applied once the spawn claims it', async () => {
+    // The host can send the spawn reply and an immediate exit in one socket read; the exit is then handled before
+    // the spawn's await resumes. Holding the reply until after the agent has exited makes that order certain.
+    const h = await harness(fresh(), {
+      wrap: (connect) => async (o) => {
+        const host = await connect(o);
+        const spawn = host.client.spawn.bind(host.client);
+        host.client.spawn = async (request) => {
+          const info = await spawn(request);
+          await new Promise<void>((resolve) => host.client.once('exit', () => setTimeout(resolve, 50)));
+          return info;
+        };
+        return host;
+      },
+    });
+    try {
+      h.control.extra = ['--exit', '3'];
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(async () => (await statusOf(h, s.id)) === 'crashed');
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).exitCode, 3);
+    } finally {
+      await h.close();
+    }
+  });
+
   it('renames, colours and moves sessions between groups, with revisions on the group model', async () => {
     const h = await harness();
     try {
