@@ -22,6 +22,12 @@ import type { HostConnector } from '../../src/coordinator/hosts.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { bucketId, bucketKeyFor } from '../../src/protocol/groups.ts';
 import { fakeAdapters, type FakeAgentControl } from './fake-adapter.ts';
+import type { AgentAdapters } from '../../src/agents/adapter.ts';
+import { claudeAdapter } from '../../src/agents/claude.ts';
+import { codexAdapter } from '../../src/agents/codex.ts';
+import { opencodeAdapter } from '../../src/agents/opencode.ts';
+import { piAdapter } from '../../src/agents/pi.ts';
+import { execFileSync } from 'node:child_process';
 import { raw } from './helpers.ts';
 import { WebSocket } from 'ws';
 import { decodeOutputFrame } from '../../src/protocol/terminal.ts';
@@ -73,8 +79,10 @@ interface Harness {
   close: () => Promise<void>;
 }
 
-async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; log?: (line: string) => void } = {}): Promise<Harness> {
-  const { adapters, control } = fakeAdapters();
+async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; log?: (line: string) => void; adapters?: AgentAdapters; agentEnv?: NodeJS.ProcessEnv } = {}): Promise<Harness> {
+  const fake = fakeAdapters();
+  const control = fake.control;
+  const adapters = options.adapters ?? fake.adapters;
   const base = defaultHostConnector(paths, { version: options.version ?? '0.0.0', log: quiet, distRoot: SRC });
   const connect = options.wrap?.(base) ?? base;
   const coordinator = await startCoordinator(paths, {
@@ -82,6 +90,7 @@ async function harness(paths: Paths = fresh(), options: { version?: string; wrap
     log: options.log ?? quiet,
     flags: { bind: { port: 0 } },
     adapters,
+    ...(options.agentEnv !== undefined && { agentEnv: options.agentEnv }),
     ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),
     // Every host a test connects to is killed at the end, even one connected before this function returns.
     hostConnector: async (o) => {
@@ -1159,4 +1168,76 @@ describe('the host link', () => {
     assert.deepEqual(calls, [false, true], 'a probe, then exactly one start');
     link.close();
   });
+});
+
+describe('sessions: every agent kind, through the real adapters and the stand-ins', () => {
+  // scripts/stand-ins.mjs, as the clients use it: claude, codex, opencode and pi on PATH, each reporting
+  // through the hook path its real agent uses, from the flags Hangar's adapter passed.
+  const bin = path.join(root, 'stand-ins');
+  execFileSync(process.execPath, [fileURLToPath(new URL('../../scripts/stand-ins.mjs', import.meta.url)), bin]);
+  const piDir = path.join(root, 'pi-agent');
+  const agentEnv = { ...process.env, PATH: `${bin}${path.delimiter}${process.env['PATH'] ?? ''}`, PI_CODING_AGENT_DIR: piDir, CODEX_HOME: path.join(root, 'no-codex-home') };
+  const adapters: AgentAdapters = new Map([
+    ['claude', claudeAdapter()],
+    ['codex', codexAdapter()],
+    ['opencode', opencodeAdapter()],
+    ['pi', piAdapter()],
+  ]);
+  type Item = { kind: string; title: string };
+  const kinds: { kind: string; model: string; waits: string[]; answer?: string; spends: boolean; skip?: boolean }[] = [
+    // Claude Code's hook commands run through a POSIX shell (Git Bash on Windows, not on every machine).
+    { kind: 'claude', model: 'opus', waits: ['permission', 'idle'], spends: false, skip: process.platform === 'win32' },
+    // Codex: finished turns only until step 7b.
+    { kind: 'codex', model: 'gpt-5-codex', waits: [], spends: false },
+    { kind: 'opencode', model: 'anthropic/claude-sonnet-4-5', waits: ['permission'], answer: 'allow', spends: true },
+    { kind: 'pi', model: 'anthropic/claude-sonnet-4-5:high', waits: ['question'], answer: 'answer', spends: true },
+  ];
+  for (const k of kinds) {
+    it(`${k.kind}: launches with its model, reports waits and finished turns, its spend, and resumes its conversation`, { skip: k.skip }, async () => {
+      const h = await harness(fresh(), { adapters, agentEnv });
+      try {
+        const agents = (await h.api('GET', '/api/agents')).body['agents'] as { kind: string; installed: boolean }[];
+        assert.ok(agents.find((a) => a.kind === k.kind)?.installed, 'the stand-in is found on PATH');
+        const launched = await h.api('POST', '/api/sessions', { kind: k.kind, cwd: work, model: k.model });
+        assert.equal(launched.status, 201, JSON.stringify(launched.body));
+        const s = sessionOf(launched);
+        const hostId = () => (JSON.parse(readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; hostTarget: { hostId: string } }[] }).sessions.find((r) => r.id === s.id)!.hostTarget.hostId;
+        await h.coordinator.sessions.flush();
+        const type = (word: string) => h.coordinator.hosts.current!.client.write(hostId(), `${word}\r`);
+        const inbox = async () => (await h.api('GET', '/api/inbox')).body as { inbox: Item[]; review: Item[] };
+        // Each hook is its own process, so they can arrive out of order: wait for each word's effect before the next.
+        const attention = async () => sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention;
+        if (k.kind !== 'codex') await eventually(() => h.coordinator.sessions.record(s.id)?.conversationRef);
+        if (k.kind !== 'codex') {
+          await type('prompt');
+          await eventually(async () => (await attention()) === 'running');
+        }
+        for (const wait of k.waits) {
+          await type(wait);
+          const items = await eventually(async () => ((await inbox()).inbox.length === 1 ? (await inbox()).inbox : undefined));
+          assert.equal(items[0]!.kind, wait === 'idle' ? 'question' : wait);
+          await type(k.answer ?? 'prompt');
+          await eventually(async () => (await inbox()).inbox.length === 0 && (await attention()) === 'running');
+        }
+        await type('stop');
+        await eventually(async () => (await inbox()).review.length === 1);
+        const record = await eventually(() => h.coordinator.sessions.record(s.id)?.conversationRef);
+        assert.equal(record.kind, k.kind);
+        if (k.spends) assert.equal((await eventually(() => h.coordinator.sessions.record(s.id)?.spend)).usd, 0.0125);
+        else assert.equal(h.coordinator.sessions.record(s.id)?.spend, undefined, 'no spend: this agent reports none');
+
+        assert.equal((await h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 200);
+        await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+        const resumed = await h.api('POST', `/api/sessions/${s.id}/resume`, {});
+        assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+        await eventually(async () => (await statusOf(h, s.id)) === 'running');
+        if (k.kind !== 'codex') await eventually(async () => ['idle', 'review'].includes(await attention()));
+        await type('stop');
+        if (k.spends) assert.equal((await eventually(() => (h.coordinator.sessions.record(s.id)?.spend?.usd ?? 0) > 0.02 && h.coordinator.sessions.record(s.id)!.spend)).usd, 0.025, 'the earlier run is added');
+        assert.deepEqual(h.coordinator.sessions.record(s.id)?.conversationRef, record, 'the same conversation');
+      } finally {
+        await h.close();
+      }
+    });
+  }
 });
