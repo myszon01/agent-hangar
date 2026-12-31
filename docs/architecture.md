@@ -956,8 +956,15 @@ session depends on is therefore copied out of it on start:
   reports it in `info` (`collectUnusedCopies`); and it was neither installed nor last referenced in the past
   24 h. Any doubt deletes nothing: a refs.json entry that doesn't validate, or a missing refs.json while copies
   exist, is damage. Every deletion is logged. Writes to refs.json, installs and collection run under
-  `refs.lock` (created exclusively, holding the PID; a lock whose process is gone, or older than 5 minutes, is
-  taken over), so concurrent coordinators don't lose references. Removal never follows a symlink.
+  `refs.lock`, so concurrent coordinators don't lose references. Removal never follows a symlink.
+- The lock (`src/platform/lock.ts`) is a file created exclusively that holds the holder's PID and process
+  identity (its start time, from `/proc` on Linux and `ps` on macOS; Windows has none). It is taken over only
+  when the holder is gone: the PID is dead, or a live process with that PID has another identity. Never on age,
+  so a suspended holder keeps it. Takeovers are serialized by `<lock>.takeover` and remove only the exact file
+  judged stale. Waiting is asynchronous, so the coordinator keeps serving terminals while it waits; after 10 s
+  the error names the holder.
+- The host writes its own log and rotates it to `.1` past 10 MiB while it runs, under `<log>.lock`, so it and a
+  starting coordinator never rotate twice.
 - On Windows, the host is a process of the user's logon session: logging off ends it and its sessions. (Sleep
   and locking the screen don't.)
 - The coordinator itself may run from the npx cache: restarting it is safe ([7](#7-reconnect-and-resync)).

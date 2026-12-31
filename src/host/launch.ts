@@ -11,9 +11,10 @@
  * - The log is 0600 and rotates to `host-v1.log.1` past 10 MiB.
  */
 import { spawn } from 'node:child_process';
-import { chmodSync, closeSync, openSync, renameSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, openSync } from 'node:fs';
 import path from 'node:path';
 import { ensurePrivateDir, hostEndpoint } from '../platform/ipc.ts';
+import { LOG_MAX_BYTES, rotateLogIfLarge } from '../platform/log.ts';
 import type { HangarPaths } from '../platform/paths.ts';
 import { collectVersions, type CollectOptions } from '../platform/versions.ts';
 import type { HostInfo } from '../protocol/host.ts';
@@ -47,16 +48,16 @@ export interface StartedHost {
   logFile: string;
 }
 
-export const HOST_LOG_MAX_BYTES = 10 * 1024 * 1024;
+export const HOST_LOG_MAX_BYTES = LOG_MAX_BYTES;
 
-/** Opens the host log for appending, 0600 even if it existed with another mode, rotated to `.1` when too big. */
-function openHostLog(logFile: string, maxBytes: number): number {
+/**
+ * Opens the host log for the child's stdout and stderr, 0600 even if it existed with another mode, rotated first
+ * when too big. (The host writes its own lines through openLog, which rotates while it runs; its stdout and
+ * stderr only carry what Node prints when it dies.)
+ */
+async function openHostLog(logFile: string, maxBytes: number): Promise<number> {
   ensurePrivateDir(path.dirname(logFile));
-  try {
-    if (statSync(logFile).size > maxBytes) renameSync(logFile, `${logFile}.1`);
-  } catch {
-    // No log yet.
-  }
+  await rotateLogIfLarge(logFile, maxBytes);
   const fd = openSync(logFile, 'a', 0o600);
   if (process.platform !== 'win32') chmodSync(logFile, 0o600);
   return fd;
@@ -100,7 +101,7 @@ export async function startHost(paths: HangarPaths, options: StartHostOptions): 
     return useHost(endpoint, secret, logFile, false);
   }
 
-  const out = openHostLog(logFile, options.logMaxBytes ?? HOST_LOG_MAX_BYTES);
+  const out = await openHostLog(logFile, options.logMaxBytes ?? HOST_LOG_MAX_BYTES);
   let exited: string | undefined;
   let pid: number | undefined;
   try {
@@ -137,16 +138,22 @@ export async function startHost(paths: HangarPaths, options: StartHostOptions): 
 
 /**
  * Collects unused installed copies, never the one a reachable live host reports running (its `info.versionId`),
- * whatever refs.json says. A host that is listening but can't be asked is a reason to collect nothing.
+ * whatever refs.json says. A host that is listening but can't be asked, or an endpoint that can't be probed, is
+ * a reason to collect nothing.
  */
 export async function collectUnusedCopies(paths: HangarPaths, options: CollectOptions = {}): Promise<string[]> {
   const endpoint = hostEndpoint(paths);
-  const keep = [...(options.keep ?? [])];
-  if ((await isListening(endpoint)) === true) {
+  const live: string[] = [];
+  const listening = await isListening(endpoint);
+  if (listening === undefined) {
+    options.log?.(`not collecting versions: can't tell whether a host is serving ${endpoint}`);
+    return [];
+  }
+  if (listening) {
     let client: HostClient | undefined;
     try {
       client = await HostClient.connect(endpoint, loadOrCreateHostSecret(paths));
-      keep.push((await client.info()).versionId);
+      live.push((await client.info()).versionId);
     } catch (error) {
       options.log?.(`not collecting versions: the live host could not be asked which copy it runs (${error instanceof Error ? error.message : String(error)})`);
       return [];
@@ -154,5 +161,5 @@ export async function collectUnusedCopies(paths: HangarPaths, options: CollectOp
       client?.close();
     }
   }
-  return collectVersions(paths, { ...options, keep });
+  return collectVersions(paths, live, options);
 }

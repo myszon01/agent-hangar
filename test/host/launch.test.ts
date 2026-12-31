@@ -56,7 +56,7 @@ async function eventually(check: () => boolean, ms = 10_000): Promise<boolean> {
 }
 
 describe('parseEntryArgs', () => {
-  it('needs every flag once, absolute paths and a clean version id', () => {
+  it('needs every flag once, absolute paths and a clean version id', async () => {
     const ok = parseEntryArgs(['--state', '/s', '--runtime', '/r', '--config', '/c', '--version-id', '1.0.0-0123456789abcdef'], 'linux');
     assert.deepEqual(ok, { ok: true, paths: { state: '/s', runtime: '/r', config: '/c' }, versionId: '1.0.0-0123456789abcdef' });
     assert.equal(parseEntryArgs(['--state', '/s'], 'linux').ok, false);
@@ -69,7 +69,7 @@ describe('parseEntryArgs', () => {
 
 describe('the session host from an installed copy', () => {
   it('starts detached, is found again, drains and shuts itself down', async () => {
-    const copy = installVersion(paths, '0.0.0', packageCopyFiles({ distRoot: SRC }));
+    const copy = await installVersion(paths, '0.0.0', packageCopyFiles({ distRoot: SRC }));
     // The copy carries the PTY module's package.json, so the ConPTY workaround's version guard reads the
     // copy's own version (src/host/backends/pty.ts).
     const ptyPackage = JSON.parse(readFileSync(path.join(copy.dir, 'node_modules', '@homebridge', 'node-pty-prebuilt-multiarch', 'package.json'), 'utf8'));
@@ -91,7 +91,7 @@ describe('the session host from an installed copy', () => {
     const exit = new Promise<{ exitCode: number }>((resolve) => again.client.on('exit', resolve));
 
     // Collection never deletes the copy the live host runs, even with no reference to it and no minimum age.
-    addVersionRef(paths, 'other-0000000000000000', 'session:s_x'); // so refs.json exists
+    await addVersionRef(paths, 'other-0000000000000000', 'session:s_x'); // so refs.json exists
     assert.deepEqual(await collectUnusedCopies(paths, { minAgeMs: 0 }), []);
     assert.ok(existsSync(copy.dir));
 

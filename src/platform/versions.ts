@@ -31,6 +31,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isRecord, parseJsonStrict } from '../protocol/json.ts';
 import { ensurePrivateDir } from './ipc.ts';
+import { withLock } from './lock.ts';
 import type { HangarPaths } from './paths.ts';
 
 /** The PTY module a copy carries; must match src/host/backends/pty.ts. */
@@ -43,9 +44,6 @@ export const VERSIONS_LIMITS = {
   maxRefLength: 200,
   /** A copy installed or last used more recently than this is never collected. */
   minAgeMs: 24 * 60 * 60 * 1000,
-  /** How long to wait for refs.lock, and the age after which a lock is taken to be left by a crash. */
-  lockWaitMs: 10_000,
-  staleLockMs: 5 * 60 * 1000,
 } as const;
 
 export class VersionInstallError extends Error {
@@ -221,7 +219,7 @@ export function verifyVersion(paths: HangarPaths, id: string): InstalledVersion 
  * verifies is used as is; one that doesn't verify is moved aside and replaced. Runs under refs.lock, so a
  * concurrent collection can't remove the copy while it is being installed.
  */
-export function installVersion(paths: HangarPaths, version: string, files: readonly CopyFile[], now: () => Date = () => new Date()): InstalledVersion {
+export async function installVersion(paths: HangarPaths, version: string, files: readonly CopyFile[], now: () => Date = () => new Date()): Promise<InstalledVersion> {
   if (!/^[0-9A-Za-z.+_-]{1,64}$/.test(version)) throw new VersionInstallError(`unusable version "${version}"`);
   if (files.length + 1 > VERSIONS_LIMITS.maxFiles) throw new VersionInstallError('too many files to copy');
   const sources: HashedFile[] = files.map((f) => ({ relative: f.relative, bytes: readFileSync(f.source), executable: isExecutable(statSync(f.source).mode) }));
@@ -312,90 +310,11 @@ function writeAtomic(file: string, text: string): void {
 
 // --- The lock -------------------------------------------------------------------------------------------------
 
-const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-/**
- * Runs `fn` holding `<versions>/refs.lock`, created with O_EXCL and holding this process's PID and start time.
- * A lock is taken to be left by a crash when its process is gone, or it is older than staleLockMs (a reused PID;
- * the work done under the lock takes milliseconds). Waits up to lockWaitMs, then throws.
- */
-export function withVersionsLock<T>(paths: HangarPaths, fn: () => T, waitMs: number = VERSIONS_LIMITS.lockWaitMs): T {
-  const root = versionsDirectory(paths);
+/** Runs `fn` holding `<versions>/refs.lock` (src/platform/lock.ts). */
+export async function withVersionsLock<T>(paths: HangarPaths, fn: () => T | Promise<T>, waitMs?: number): Promise<T> {
   ensurePrivateDir(paths.state);
-  ensurePrivateDir(root);
-  const lock = path.join(root, 'refs.lock');
-  const token = JSON.stringify({ pid: process.pid, startedAt: Math.round(Date.now() - process.uptime() * 1000), nonce: randomBytes(8).toString('hex') });
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    try {
-      writeFileSync(lock, token, { flag: 'wx', mode: 0o600 });
-      break;
-    } catch (error) {
-      if (!isBusy(error)) throw error;
-    }
-    if (lockIsStale(lock)) {
-      try {
-        unlinkSync(lock);
-      } catch {
-        // Someone else cleared it first.
-      }
-      sleepSync(1);
-      continue;
-    }
-    if (Date.now() > deadline) throw new VersionInstallError(`timed out waiting for ${lock}`);
-    sleepSync(5 + Math.floor(Math.random() * 20));
-  }
-  try {
-    return fn();
-  } finally {
-    releaseLock(lock, token);
-  }
-}
-
-/**
- * EEXIST: someone holds the lock. On Windows a file that another process is deleting, or has open, also refuses
- * to be created or deleted for a moment (EPERM, EACCES, EBUSY).
- */
-function isBusy(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
-  return code === 'EEXIST' || (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'));
-}
-
-function releaseLock(lock: string, token: string): void {
-  for (let attempt = 0; attempt < 100; attempt++) {
-    try {
-      if (readFileSync(lock, 'utf8') !== token) return; // taken over as stale: not ours to delete
-      unlinkSync(lock);
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT' || !isBusy(error)) return;
-      sleepSync(10);
-    }
-  }
-}
-
-function lockIsStale(lock: string): boolean {
-  let text: string;
-  let age: number;
-  try {
-    text = readFileSync(lock, 'utf8');
-    age = Date.now() - lstatSync(lock).mtimeMs;
-  } catch {
-    return false; // gone already: the next attempt creates it
-  }
-  if (age > VERSIONS_LIMITS.staleLockMs) return true;
-  const parsed = parseJsonStrict(text);
-  if (!parsed.ok || !isRecord(parsed.value) || typeof parsed.value['pid'] !== 'number') return age > 2000; // half-written, or garbage
-  return !processAlive(parsed.value['pid']);
+  ensurePrivateDir(versionsDirectory(paths));
+  return withLock(path.join(versionsDirectory(paths), 'refs.lock'), fn, waitMs);
 }
 
 // --- References -------------------------------------------------------------------------------------------------
@@ -464,10 +383,10 @@ const checkRef = (ref: string) => {
 };
 
 /** Records that `ref` (e.g. `host:v1`, `session:<id>`) uses copy `id`. */
-export function addVersionRef(paths: HangarPaths, id: string, ref: string, now: () => Date = () => new Date()): void {
+export async function addVersionRef(paths: HangarPaths, id: string, ref: string, now: () => Date = () => new Date()): Promise<void> {
   checkRef(ref);
   if (!isId(id)) throw new VersionInstallError(`bad version id "${id}"`);
-  withVersionsLock(paths, () => {
+  await withVersionsLock(paths, () => {
     const file = readRefsFile(paths) ?? { refs: {}, used: {} };
     const list = file.refs[id] ?? [];
     if (!list.includes(ref) && list.length >= VERSIONS_LIMITS.maxRefsPerVersion) throw new VersionInstallError(`too many references to ${id}`);
@@ -478,9 +397,9 @@ export function addVersionRef(paths: HangarPaths, id: string, ref: string, now: 
 }
 
 /** Drops `ref` from every copy (a ref names one user, which uses one copy at a time). */
-export function removeVersionRef(paths: HangarPaths, ref: string, now: () => Date = () => new Date()): void {
+export async function removeVersionRef(paths: HangarPaths, ref: string, now: () => Date = () => new Date()): Promise<void> {
   checkRef(ref);
-  withVersionsLock(paths, () => {
+  await withVersionsLock(paths, () => {
     const file = readRefsFile(paths);
     if (file === undefined) return;
     let changed = false;
@@ -497,7 +416,7 @@ export function removeVersionRef(paths: HangarPaths, ref: string, now: () => Dat
 }
 
 export interface CollectOptions {
-  /** Copies never to delete: the one about to be used, and every copy a live host reports in `info`. */
+  /** More copies never to delete (the one about to be used). */
   keep?: readonly string[];
   minAgeMs?: number;
   now?: () => number;
@@ -509,16 +428,19 @@ export interface CollectOptions {
  * minAgeMs, plus leftover temporary directories older than an hour. Returns the ids it deleted.
  *
  * Deletes nothing when in doubt: refs.json damaged (throws), or missing while copies exist (a lost file, not an
- * empty list). A copy whose manifest can't be read is left alone (its age is unknown). Use `collectUnusedCopies`
- * in src/host/launch.ts, which adds the live hosts' copies to `keep`.
+ * empty list). A copy whose manifest can't be read is left alone (its age is unknown).
+ *
+ * `liveVersions` is required: the copies that live hosts report running (`info().versionId`), which are never
+ * deleted whatever refs.json says. Callers get it from `collectUnusedCopies` in src/host/launch.ts, which asks
+ * the host and collects nothing when it can't tell.
  */
-export function collectVersions(paths: HangarPaths, options: CollectOptions = {}): string[] {
+export async function collectVersions(paths: HangarPaths, liveVersions: readonly string[], options: CollectOptions = {}): Promise<string[]> {
   const root = versionsDirectory(paths);
   if (!existsSync(root)) return [];
   const log = options.log ?? (() => {});
   const now = options.now ?? Date.now;
   const minAge = options.minAgeMs ?? VERSIONS_LIMITS.minAgeMs;
-  const keep = new Set(options.keep ?? []);
+  const keep = new Set([...liveVersions, ...(options.keep ?? [])]);
   return withVersionsLock(paths, () => {
     // Leftovers of interrupted installs, old enough that no install is still writing them (installs hold the lock
     // too, so this is belt and braces).
