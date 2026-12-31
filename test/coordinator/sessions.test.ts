@@ -986,6 +986,9 @@ describe('sessions: hooks and the inbox', () => {
       await first.api('POST', `/api/sessions/${s.id}/restart`, {});
       const v = await viewer(first, s.id);
       await eventually(() => v.output().includes('fake agent ready'));
+      // Its start hook first, as an agent sends it before taking a prompt: each of the fake's hooks is a process of
+      // its own, so a start hook still on its way would land after the prompt's and set it back to Idle.
+      await eventually(async () => sessionOf(await first.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
       v.ws.send(JSON.stringify({ type: 'input', data: 'prompt\r' }));
       await eventually(async () => sessionOf(await first.api('GET', `/api/sessions/${s.id}`)).attention === 'running');
       v.ws.close();
