@@ -213,3 +213,25 @@ export function chunkInput(text: string, maxBytes: number = TERMINAL_LIMITS.maxI
   if (current !== '') chunks.push(current);
   return chunks;
 }
+
+/** Close codes beyond the standard ones (section 5.4). */
+export const TERMINAL_CLOSE = {
+  /** A wrong, late or missing auth frame, or any invalid frame. */
+  policy: 1008,
+  /** The host connection went away; reconnect with your offset. */
+  restart: 1012,
+  /** This viewer fell too far behind; reconnect with your offset. */
+  tryAgain: 1013,
+  /** No such session (sent only after a valid credential). */
+  unknownSession: 4404,
+} as const;
+
+/** Server-to-client JSON text frames. */
+export type TerminalServerMessage =
+  | { type: 'hello'; offset: number; cols: number; rows: number; readOnly: boolean; sizeOwner: boolean }
+  | { type: 'replay-start'; from: number }
+  | { type: 'replay-end'; offset: number }
+  | { type: 'gap'; from: number; to: number }
+  | { type: 'mode'; readOnly: boolean }
+  | { type: 'size'; cols: number; rows: number; sizeOwner: boolean }
+  | { type: 'exit'; code: number | null; signal: string | null };

@@ -22,6 +22,8 @@ import type { SessionView } from '../../src/protocol/session.ts';
 import { bucketId, bucketKeyFor } from '../../src/protocol/groups.ts';
 import { fakeAdapters, type FakeAgentControl } from './fake-adapter.ts';
 import { raw } from './helpers.ts';
+import { WebSocket } from 'ws';
+import { decodeOutputFrame } from '../../src/protocol/terminal.ts';
 
 const SRC = fileURLToPath(new URL('../../src', import.meta.url));
 const root = mkdtempSync(path.join(tmpdir(), 'ah-sessions-'));
@@ -65,6 +67,7 @@ interface Harness {
   paths: Paths;
   coordinator: RunningCoordinator;
   control: FakeAgentControl;
+  credential: string;
   api: (method: string, route: string, body?: unknown, headers?: Record<string, string>) => Promise<{ status: number; body: Record<string, unknown>; headers: Record<string, string | string[] | undefined> }>;
   close: () => Promise<void>;
 }
@@ -102,7 +105,7 @@ async function harness(paths: Paths = fresh(), options: { version?: string; wrap
     });
     return { status: res.status, headers: res.headers, body: res.body === '' ? {} : (res.json() as Record<string, unknown>) };
   };
-  return { paths, coordinator, control, api, close: () => coordinator.close() };
+  return { paths, coordinator, control, credential, api, close: () => coordinator.close() };
 }
 
 const sessionOf = (res: { body: Record<string, unknown> }) => res.body['session'] as SessionView;
@@ -646,6 +649,147 @@ describe('sessions: hooks and the inbox', () => {
       const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
       await eventually(() => lines.some((l) => l.includes(`session ${s.id} sent no hook`)));
       assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'unknown');
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+/** A terminal viewer for tests: collects JSON messages and output (checking offsets are contiguous). */
+interface Viewer {
+  ws: WebSocket;
+  messages: Record<string, unknown>[];
+  output: () => string;
+  /** The offset one past the last byte received. */
+  offset: () => number;
+  closed: Promise<{ code: number; reason: string }>;
+}
+
+function viewer(h: Harness, id: string, options: { offset?: number; origin?: string; credential?: string | null; protocol?: string } = {}): Promise<Viewer> {
+  const port = h.coordinator.port;
+  const url = `ws://127.0.0.1:${port}/api/sessions/${id}/terminal${options.offset !== undefined ? `?offset=${options.offset}` : ''}`;
+  const ws = new WebSocket(url, options.protocol ?? 'agent-hangar.terminal.v1', { origin: options.origin ?? `http://127.0.0.1:${port}` });
+  const messages: Record<string, unknown>[] = [];
+  const chunks: Buffer[] = [];
+  let next: number | undefined;
+  const closed = new Promise<{ code: number; reason: string }>((resolve) => ws.on('close', (code, reason) => resolve({ code, reason: String(reason) })));
+  ws.on('message', (data, isBinary) => {
+    if (!isBinary) {
+      const message = JSON.parse(String(data)) as Record<string, unknown>;
+      messages.push(message);
+      if (message['type'] === 'replay-start') next ??= message['from'] as number;
+      if (message['type'] === 'gap') next = message['to'] as number;
+      return;
+    }
+    const frame = decodeOutputFrame(new Uint8Array(data as Buffer));
+    assert.ok(frame !== undefined);
+    assert.equal(frame.offset, next, 'output frames are contiguous, never repeated');
+    next = frame.offset + frame.data.length;
+    chunks.push(Buffer.from(frame.data));
+  });
+  return new Promise((resolve, reject) => {
+    ws.once('open', () => {
+      if (options.credential !== null) ws.send(JSON.stringify({ type: 'auth', credential: options.credential ?? h.credential }));
+      resolve({ ws, messages, output: () => Buffer.concat(chunks).toString('utf8'), offset: () => next ?? 0, closed });
+    });
+    ws.once('unexpected-response', (_req, res) => reject(new Error(`upgrade refused: ${res.statusCode}`)));
+    ws.once('error', reject);
+  });
+}
+
+describe('sessions: terminal WebSocket', () => {
+  it('replays, then streams live output; input reaches the agent; a second viewer and a reconnect get no duplicates', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, cols: 100, rows: 30 }));
+      const a = await viewer(h, s.id);
+      await eventually(() => a.output().includes('fake agent ready'));
+      const types = a.messages.map((m) => m['type']);
+      assert.deepEqual(types.slice(0, 2), ['hello', 'replay-start']);
+      assert.ok(types.includes('replay-end'));
+      assert.deepEqual([a.messages[0]!['cols'], a.messages[0]!['rows'], a.messages[0]!['readOnly']], [100, 30, false]);
+
+      a.ws.send(JSON.stringify({ type: 'input', data: 'one\r' }));
+      await eventually(() => a.output().includes('got one'));
+
+      // A second viewer from the start: the hub attaches again from 0; the first viewer sees nothing twice.
+      const b = await viewer(h, s.id, { offset: 0 });
+      await eventually(() => b.output().includes('got one'));
+      b.ws.send(JSON.stringify({ type: 'input', data: 'two\r' }));
+      await eventually(() => a.output().includes('got two') && b.output().includes('got two'));
+      assert.equal(a.output(), b.output());
+
+      // Reconnect from where it was: only what came after.
+      const at = a.offset();
+      a.ws.close();
+      await a.closed;
+      b.ws.send(JSON.stringify({ type: 'input', data: 'three\r' }));
+      await eventually(() => b.output().includes('got three'));
+      const c = await viewer(h, s.id, { offset: at });
+      await eventually(() => c.output().includes('got three'));
+      assert.ok(!c.output().includes('got two'), 'nothing before its offset');
+      assert.equal(c.messages.find((m) => m['type'] === 'replay-start')!['from'], at);
+
+      // Resize: the viewer that typed last owns the size.
+      c.ws.send(JSON.stringify({ type: 'resize', cols: 90, rows: 20 }));
+      b.ws.send(JSON.stringify({ type: 'resize', cols: 120, rows: 40 }));
+      await eventually(() => c.messages.some((m) => m['type'] === 'size' && m['cols'] === 120 && m['rows'] === 40 && m['sizeOwner'] === false));
+      assert.ok(!c.messages.some((m) => m['type'] === 'size' && m['cols'] === 90), 'a viewer that does not own the size cannot resize');
+
+      // An invalid frame closes that socket only.
+      c.ws.send(JSON.stringify({ type: 'input', data: 'x', extra: 1 }));
+      assert.equal((await c.closed).code, 1008);
+      b.ws.close();
+      await b.closed;
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('refuses a foreign Origin, a missing subprotocol and a bad offset; reveals nothing before a valid credential', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await assert.rejects(viewer(h, s.id, { origin: 'http://evil.example' }), /403/);
+      await assert.rejects(viewer(h, s.id, { protocol: 'other' }), /400/);
+      await assert.rejects(
+        new Promise((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${h.coordinator.port}/api/sessions/${s.id}/terminal?offset=01`, 'agent-hangar.terminal.v1', { origin: `http://127.0.0.1:${h.coordinator.port}` });
+          ws.once('open', resolve);
+          ws.once('unexpected-response', (_q, res) => reject(new Error(`upgrade refused: ${res.statusCode}`)));
+        }),
+        /400/,
+      );
+      // An unknown session upgrades like a real one; only a valid credential learns it doesn't exist.
+      const wrong = await viewer(h, 's_01JH0000000000000000000000', { credential: 'x'.repeat(43) });
+      assert.equal((await wrong.closed).code, 1008);
+      assert.deepEqual(wrong.messages, []);
+      const unknown = await viewer(h, 's_01JH0000000000000000000000');
+      assert.equal((await unknown.closed).code, 4404);
+      // Any first frame but auth closes it.
+      const early = await viewer(h, s.id, { credential: null });
+      early.ws.send(JSON.stringify({ type: 'input', data: 'x' }));
+      assert.equal((await early.closed).code, 1008);
+      assert.deepEqual(early.messages, []);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('tells viewers when the session exits, and a later viewer that it is not running', async () => {
+    const h = await harness();
+    try {
+      h.control.extra = ['--exit', '3'];
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      const a = await viewer(h, s.id);
+      const closed = await a.closed;
+      assert.equal(closed.code, 1000);
+      const exit = a.messages.find((m) => m['type'] === 'exit');
+      assert.equal(exit?.['code'], 3);
+      await eventually(async () => (await statusOf(h, s.id)) === 'crashed');
+      const later = await viewer(h, s.id);
+      await later.closed;
+      assert.deepEqual(later.messages.map((m) => m['type']), ['hello', 'exit']);
     } finally {
       await h.close();
     }

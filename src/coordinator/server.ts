@@ -15,7 +15,8 @@
  * credential expires or is revoked.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { encodeSseEvent, parseHookIngress, parseLastEventId } from '../protocol/events.ts';
 import {
   HTTP_API_VERSION,
@@ -31,7 +32,9 @@ import {
   type HealthResponse,
 } from '../protocol/http.ts';
 import { parseJsonStrict } from '../protocol/json.ts';
-import { CREDENTIAL_PATTERN } from '../protocol/terminal.ts';
+import { TERMINAL_SUBPROTOCOL } from '../protocol/version.ts';
+import { CREDENTIAL_PATTERN, TERMINAL_CLOSE, parseResumeOffset, parseTerminalAuthFrame } from '../protocol/terminal.ts';
+import { TerminalHub } from './terminal.ts';
 import { ControlChallenges, type CredentialStore, type LaunchCodes } from './auth.ts';
 import type { EventLog } from './events.ts';
 import { InboxError, type InboxManager } from './inbox.ts';
@@ -51,9 +54,14 @@ export const SERVER_LIMITS = {
   idleTimeoutMs: 10_000,
   headersTimeoutMs: 10_000,
   requestTimeoutMs: 30_000,
+  /** A terminal socket must authenticate this soon after the upgrade. */
+  terminalAuthMs: 5_000,
 } as const;
 
-export type ServerTimings = Partial<Record<'heartbeatMs' | 'maxConnections' | 'idleTimeoutMs' | 'headersTimeoutMs' | 'requestTimeoutMs', number>>;
+/** Section 5.4. */
+export const TERMINAL_WS_LIMITS = { maxPayloadBytes: 64 * 1024, maxUnauthenticated: 16 } as const;
+
+export type ServerTimings = Partial<Record<'heartbeatMs' | 'maxConnections' | 'idleTimeoutMs' | 'headersTimeoutMs' | 'requestTimeoutMs' | 'terminalAuthMs', number>>;
 
 export interface CoordinatorServerOptions {
   version: string;
@@ -156,12 +164,25 @@ export class CoordinatorServer {
   readonly #limits: Required<ServerTimings>;
   #port = 0;
   #origins: string[] = [];
+  readonly #wss: WebSocketServer;
+  readonly #terminals: TerminalHub | undefined;
+  /** Authenticated terminal sockets and the credential each used, so a revoke closes them. */
+  readonly #sockets = new Map<WebSocket, string>();
+  #unauthenticated = 0;
 
   constructor(options: CoordinatorServerOptions) {
     this.#options = options;
     this.#limits = { ...SERVER_LIMITS, ...options.timings };
     this.#challenges = new ControlChallenges(options.controlSecret, options.now);
     options.credentials.onRevoke(() => this.#recheckStreams());
+    // maxPayload refuses an oversized message while it is still arriving (the ws default is 100 MiB).
+    this.#wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: TERMINAL_WS_LIMITS.maxPayloadBytes,
+      perMessageDeflate: false,
+      handleProtocols: (protocols) => (protocols.has(TERMINAL_SUBPROTOCOL) ? TERMINAL_SUBPROTOCOL : false),
+    });
+    this.#terminals = options.sessions === undefined ? undefined : new TerminalHub({ sessions: options.sessions, log: (l) => this.#log(l) });
     this.#server = createServer({ connectionsCheckingInterval: Math.min(1000, this.#limits.headersTimeoutMs) }, (req, res) => {
       this.#handle(req, res).catch((error: unknown) => {
         if (error instanceof HttpError) return sendError(res, error.status, error.code, error.message);
@@ -179,6 +200,7 @@ export class CoordinatorServer {
     this.#server.on('connection', (socket) => {
       socket.setTimeout(this.#limits.idleTimeoutMs, () => socket.destroy());
     });
+    this.#server.on('upgrade', (req, socket: Socket, head: Buffer) => this.#upgrade(req, socket, head));
   }
 
   get port(): number {
@@ -201,6 +223,8 @@ export class CoordinatorServer {
   }
 
   async close(): Promise<void> {
+    this.#terminals?.closeAll();
+    for (const ws of this.#wss.clients) ws.terminate();
     for (const res of this.#streams.keys()) res.end();
     this.#streams.clear();
     await new Promise<void>((resolve) => {
@@ -307,6 +331,63 @@ export class CoordinatorServer {
     }
   }
 
+  /**
+   * `GET /api/sessions/:id/terminal?offset=<n>` upgrades (section 5.4). Checked before the upgrade: our Host, our
+   * Origin, the subprotocol, the offset and the unauthenticated cap. Nothing about the session is looked at until
+   * the first frame carries a valid credential.
+   */
+  #upgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
+    const refuse = (status: number, reason: string) => {
+      socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      socket.destroy();
+    };
+    socket.on('error', () => socket.destroy());
+    if (!isAllowedHost(req.headers.host, this.#port)) return refuse(421, 'Misdirected Request');
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const parts = url.pathname.split('/'); // ['', 'api', 'sessions', id, 'terminal']
+    const id = parts.length === 5 && parts[1] === 'api' && parts[2] === 'sessions' && parts[4] === 'terminal' ? sessionIdFromPath(parts[3]) : undefined;
+    if (id === undefined || this.#terminals === undefined) return refuse(404, 'Not Found');
+    if (!isOwnOrigin(req.headers.origin, this.#origins)) return refuse(403, 'Forbidden');
+    const protocols = (req.headers['sec-websocket-protocol'] ?? '').split(',').map((p) => p.trim());
+    if (!protocols.includes(TERMINAL_SUBPROTOCOL)) return refuse(400, 'Bad Request');
+    const offset = parseResumeOffset(url.searchParams.get('offset'));
+    if (offset === undefined || [...url.searchParams.keys()].some((k) => k !== 'offset')) return refuse(400, 'Bad Request');
+    if (this.#unauthenticated >= TERMINAL_WS_LIMITS.maxUnauthenticated) {
+      this.#log('terminal: refused an upgrade, too many sockets waiting to authenticate');
+      return refuse(503, 'Service Unavailable');
+    }
+    socket.setTimeout(0);
+    this.#wss.handleUpgrade(req, socket, head, (ws) => this.#authenticate(ws, id, offset.offset));
+  }
+
+  #authenticate(ws: WebSocket, id: string, offset: number | null): void {
+    this.#unauthenticated++;
+    let waiting = true;
+    const done = () => {
+      if (!waiting) return;
+      waiting = false;
+      this.#unauthenticated--;
+      clearTimeout(timer);
+    };
+    const timer = setTimeout(() => {
+      done();
+      ws.close(TERMINAL_CLOSE.policy, 'authenticate first');
+    }, this.#limits.terminalAuthMs);
+    ws.on('close', done);
+    ws.on('error', () => ws.terminate());
+    ws.once('message', (data, isBinary) => {
+      done();
+      const auth = isBinary ? undefined : parseTerminalAuthFrame(String(data));
+      if (auth === undefined || !auth.ok || !this.#options.credentials.verify(auth.credential)) return ws.close(TERMINAL_CLOSE.policy, 'a dashboard credential is required');
+      this.#sockets.set(ws, auth.credential);
+      ws.on('close', () => this.#sockets.delete(ws));
+      this.#terminals!.open(id, ws, offset).catch((error: unknown) => {
+        this.#log(`terminal: ${error instanceof Error ? error.message : String(error)}`);
+        ws.close(TERMINAL_CLOSE.restart, 'internal error');
+      });
+    });
+  }
+
   #inbox(): InboxManager {
     const inbox = this.#options.inbox;
     if (inbox === undefined) throw new HttpError(503, 'host_unavailable', 'the inbox is not available');
@@ -405,6 +486,7 @@ export class CoordinatorServer {
 
   /** Closes event streams whose credential has expired or been revoked. */
   #recheckStreams(): void {
+    for (const [ws, credential] of this.#sockets) if (!this.#options.credentials.isValid(credential)) ws.close(TERMINAL_CLOSE.policy, 'the credential was revoked');
     for (const [res, credential] of this.#streams) if (!this.#options.credentials.isValid(credential)) res.destroy();
   }
 

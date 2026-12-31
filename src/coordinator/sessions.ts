@@ -43,6 +43,10 @@ export class SessionError extends Error {
   }
 }
 
+export type TerminalTarget =
+  | { running: true; hostId: string; host: ConnectedHost }
+  | { running: false; exit: { code: number | null; signal: string | null } };
+
 /** A session the host runs that no record claims (section 4.1): shown, adoptable later, never killed. */
 export interface UnknownSession {
   hostId: string;
@@ -240,6 +244,20 @@ export class SessionManager {
 
   get unknownSessions(): readonly UnknownSession[] {
     return this.#unknown;
+  }
+
+  /**
+   * Where a terminal viewer attaches (section 5.4): the host session of a running session, or how it ended.
+   * Undefined for an unknown session.
+   */
+  terminalTarget(id: string): TerminalTarget | undefined {
+    const record = this.#records.get(id);
+    if (record === undefined) return undefined;
+    const host = this.#o.hosts.current;
+    if ((record.status === 'running' || record.status === 'starting') && record.hostTarget !== undefined && host !== undefined && this.#byHostId.get(record.hostTarget.hostId) === id) {
+      return { running: true, hostId: record.hostTarget.hostId, host };
+    }
+    return { running: false, exit: { code: record.exit?.code ?? null, signal: record.exit?.signal ?? null } };
   }
 
   /** The record, for the coordinator's own use (hook ingress, resume): never sent to the browser. */
