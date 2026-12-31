@@ -330,6 +330,9 @@ collect this for you, comes in step 10.)
 - Bells and terminal notifications (OSC 9 / 777) are hints: anything printed in the session's terminal (a `cat`
   of a file, `ssh`, a test that rings the bell) can raise a **Needs you** item, and what it says is whatever was
   printed. It can't do anything from Hangar: look at the terminal, then dismiss it, or carry on and it goes.
+- A session launched with no dashboard tab open (from the API, or a tab closed right away) gets no answer to a
+  terminal query other than DA1 until a tab is attached. An agent that waits at startup for its cursor position
+  keeps waiting: opening its terminal later doesn't answer the query it already sent.
 - Spend is recorded for OpenCode and pi but not shown, and there is no spend cap yet (step 8). Claude Code and
   Codex report no spend Hangar can read, and Codex no token counts.
 - Codex, OpenCode and pi were checked against their sources at the versions in section 1 and tested with

@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { AgentInfo } from '../../src/protocol/api.ts';
-import { MODEL_RULE, isAgentKind, isModelName, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
+import { MODEL_RULE, isAgentKind, isModelName, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
 
@@ -30,7 +30,7 @@ const STATUS_LABEL: Record<SessionView['status'], string> = {
 
 function statusText(session: SessionView): string {
   if (session.status !== 'running') return STATUS_LABEL[session.status];
-  return session.hooksSilent ? '? Status unknown' : ATTENTION_LABEL[session.attention];
+  return statusUnknown(session) ? '? Status unknown' : ATTENTION_LABEL[session.attention];
 }
 
 function exitText(session: SessionView): string {

@@ -528,7 +528,9 @@ is from another instance or older than the buffer, the server sends a single `re
   host when it was sent, since no tab owned the terminal then. The boundary is the `hello.offset` of the attach,
   and what counts is where a query ends: xterm.js acts on its final byte, so a query that starts before
   `hello.offset` and ends after it is live, and the owner answers it once. On Windows, ConPTY answers or forwards
-  DA1 as it did before 7b; whatever reaches the host follows the rule above.
+  DA1 as it did before 7b; whatever reaches the host follows the rule above. So an agent that waits at startup
+  for its cursor position (`CSI 6 n`) with no tab open gets no answer until it asks again with a tab attached:
+  opening a tab later doesn't answer the query it already sent.
 - **Output can raise "Needs you"**: anything printed in a session's terminal (a `cat` of a file, the output of
   `ssh`, a test that rings the bell) can raise a fallback inbox item with any text up to 200 characters
   ([6.7](#67-fallback-bell-and-osc)). That is accepted: the item can't be answered or acted on from Hangar, it
@@ -683,7 +685,10 @@ items** (one record per thing that wants a person, for the inbox and later the p
 | `unknown` | No hook seen (adopted session, unsupported version, hooks broken) | ? Status unknown |
 
 An agent without a start hook (`startHook: false` on its adapter: Codex, whose only hook is a finished turn) is
-`idle` once spawned, and its silence before the first turn is not reported as `hooks_silent`. Every new run
+`idle` once spawned, and its silence before the first turn is not reported as `hooks_silent`. A session whose hooks are
+silent shows "? Status unknown" only while nothing in the inbox says more: an open item (a wait, a fallback item
+included, a review or an error) is shown instead, with the silent hooks as a secondary warning
+(`statusUnknown`, `src/protocol/session.ts`). Every new run
 of the agent (each spawn: Resume; a coordinator restart that re-adopts a running agent is not one) starts afresh: the previous run's open `review` items are
 acknowledged and its waits superseded, since the process they came from is gone. An error it reported stays
 open, marked `earlierRun` and shown as "Previous run: …", until the user dismisses it, and doesn't make the
@@ -740,7 +745,9 @@ Rules:
   never shows a truncated command as the whole command.
 - A second open item with the same `agentRequestId` is refused: the first one wins, so a forged event can't
   shadow the item a decision (6.9) will be matched against.
-- A fallback signal within 2 s *after* a hook item is the same event seen twice and adds nothing.
+- A fallback signal within 2 s *after* a hook's wait (a `permission` or `question` item) is the same event seen
+  twice and adds nothing. Any other hook item (a finished turn's `review`, an `error`) is a different event: a
+  wait the agent signals just after it (Codex finishing a turn, then asking for approval) still raises an item.
 - Reserved kinds (`decide`, `connector-write`) can't be resolved through `POST /api/inbox/:id/resolve`.
   `expiresAt` is set only by the v0.2 remote flows; an expired item can't be resolved.
 - Attention priority: `needs-you` (open `permission`, `question` or the reserved kinds) → `review` → `error`
@@ -974,7 +981,7 @@ it believes it runs in tmux, say because Hangar was started inside one) is unwra
   detector starts afresh.
 - **Items.** A notification raises a `confidence: 'fallback'` `question` item (risk `unknown`) titled with its
   bounded, cleaned text; a bell raises "The agent rang the terminal bell". A hook item within 2 s supersedes it,
-  and a fallback signal within 2 s after a hook item is ignored, since it is the same event seen twice (6.1). There
+  and a fallback signal within 2 s after a hook's wait is ignored, since it is the same event seen twice (6.1). There
   is at most one open fallback item per session: a bell adds nothing to it, a notification replaces it (the
   newest text wins), and a new prompt or a finished turn supersedes it like any wait.
 - **Bounded work.** A session passes on at most one signal a second: one that comes sooner is held and passed on

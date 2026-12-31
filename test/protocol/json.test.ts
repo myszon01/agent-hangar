@@ -32,7 +32,10 @@ describe('cleanText', () => {
     assert.equal(cleanLabel('  hi  ', 10), 'hi');
     assert.equal(cleanLabel('\u0000\u0001  ', 10), undefined);
     assert.equal(cleanLabel(5, 10), undefined);
-    assert.equal(cleanLabel('abcdefghijkl', 5), 'abcde');
+    assert.equal(cleanLabel('abcdefghijkl', 5), 'abcd…', 'a cut is visible, within the limit');
+    assert.equal(cleanLabel('abcde', 5), 'abcde', 'text that fits is not marked');
+    assert.equal(cleanLabel('a\tb\nc\r\nd', 20), 'a b c  d', 'tabs and line breaks separate words');
+    assert.equal(cleanLabel(`${'x'.repeat(3)}😀`, 4), 'xxx…', 'no half of a pair');
   });
 
   it('isIsoTime accepts Date#toISOString output only', () => {

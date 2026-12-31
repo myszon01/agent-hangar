@@ -241,6 +241,14 @@ describe('review fixes (PR #2)', () => {
     assert.equal(h.apply({ type: 'fallback', title: 'Bell' }).created.length, 1, 'a later bell is a new event');
   });
 
+  it('only a hook\'s wait suppresses a fallback item; a review just before it does not', () => {
+    const h = harness();
+    h.apply({ type: 'turn-finished' });
+    h.advance(500);
+    const created = h.apply({ type: 'fallback', title: 'Approval requested: npm test' }).created;
+    assert.deepEqual(created.map((i) => [i.kind, i.confidence]), [['question', 'fallback']], 'a stop, then an approval request');
+  });
+
   it('a new prompt resolves the review as accepted, the waiting items as superseded', () => {
     const h = harness();
     h.apply({ type: 'turn-finished' });

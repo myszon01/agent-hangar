@@ -331,8 +331,10 @@ export function applySignal(
       addItem('error', { title: signal.title, ...(signal.text !== undefined && { detail: { text: signal.text } }) }, 'hook');
       break;
     case 'fallback':
-      // A bell or OSC 9 right after a hook item is the same event seen twice (6.7): don't add a second item.
-      if (items.some((i) => i.confidence === 'hook' && ctx.now - Date.parse(i.createdAt) <= INBOX_LIMITS.fallbackSupersedeMs)) break;
+      // A bell or OSC 9 right after a hook's wait (a permission or a question) is the same event seen twice (6.7):
+      // don't add a second item. Any other hook item (a finished turn's review, an error) is another event: a wait
+      // the agent signals just after it still counts.
+      if (items.some((i) => i.confidence === 'hook' && (i.kind === 'permission' || i.kind === 'question') && ctx.now - Date.parse(i.createdAt) <= INBOX_LIMITS.fallbackSupersedeMs)) break;
       {
         const open = items.some((i) => isOpen(i) && i.confidence === 'fallback');
         // A bell says nothing new while a fallback item is open; a notification replaces it (the newest text wins).

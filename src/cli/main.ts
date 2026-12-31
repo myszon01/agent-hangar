@@ -5,10 +5,16 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { CoordinatorRunningError, runCoordinator } from '../coordinator/main.ts';
+import { CoordinatorRunningError, defaultAdapters, runCoordinator } from '../coordinator/main.ts';
 import { runHost } from '../host/main.ts';
 import { CoordinatorUnreachableError, DashboardOpenError, findCoordinator, openDashboard, stopCoordinator } from './dashboard.ts';
 import { HangarPathError, resolveHangarPaths, type HangarPaths } from '../platform/paths.ts';
+
+/** "Claude Code, Codex, OpenCode and pi": the agents this build launches, from the adapter registry. */
+export function supportedAgents(): string {
+  const labels = [...defaultAdapters().values()].map((a) => a.label);
+  return labels.length < 2 ? labels.join('') : `${labels.slice(0, -1).join(', ')} and ${labels.at(-1)!}`;
+}
 
 export const HELP = `Usage: agent-hangar [command]
 
@@ -25,7 +31,7 @@ Commands:
   --version   Print the version
   --help      Print this help (also \`<command> --help\`)
 
-This build supports Claude Code; Codex, OpenCode and pi come in later steps.
+Supported agents: ${supportedAgents()}.
 To try it: https://github.com/myszon01/agent-hangar/blob/main/docs/try-it.md
 `;
 
