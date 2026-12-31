@@ -252,6 +252,8 @@ export class CoordinatorServer {
       if (parts[2] === 'groups') {
         if (method === 'GET') return sendJson(res, 200, { groups: sessions.groups }, { ETag: revisionTag(sessions.groups) });
         if (method !== 'PUT') throw notFound();
+        // A refusal (428, 409) carries the current revision too, so the client can reload and retry.
+        res.setHeader('ETag', revisionTag(sessions.groups));
         const ifMatch = req.headers['if-match'];
         const groups = sessions.putGroups(typeof ifMatch === 'string' ? ifMatch : undefined, await readJsonBody(req));
         return sendJson(res, 200, { groups }, { ETag: revisionTag(groups) });

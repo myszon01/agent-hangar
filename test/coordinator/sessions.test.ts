@@ -16,7 +16,7 @@ import { loadOrCreateHostSecret } from '../../src/platform/secret.ts';
 import { installVersion, packageCopyFiles, readRefs } from '../../src/platform/versions.ts';
 import { defaultHostConnector } from '../../src/coordinator/hosts.ts';
 import { CoordinatorRunningError, startCoordinator, type CoordinatorOptions, type RunningCoordinator } from '../../src/coordinator/main.ts';
-import { isUncOrDevicePath } from '../../src/coordinator/sessions.ts';
+import { isRefusedWindowsCwd } from '../../src/coordinator/sessions.ts';
 import type { HostConnector } from '../../src/coordinator/hosts.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { bucketId, bucketKeyFor } from '../../src/protocol/groups.ts';
@@ -65,7 +65,7 @@ interface Harness {
   paths: Paths;
   coordinator: RunningCoordinator;
   control: FakeAgentControl;
-  api: (method: string, route: string, body?: unknown, headers?: Record<string, string>) => Promise<{ status: number; body: Record<string, unknown> }>;
+  api: (method: string, route: string, body?: unknown, headers?: Record<string, string>) => Promise<{ status: number; body: Record<string, unknown>; headers: Record<string, string | string[] | undefined> }>;
   close: () => Promise<void>;
 }
 
@@ -99,7 +99,7 @@ async function harness(paths: Paths = fresh(), options: { version?: string; wrap
       headers: { Authorization: `Bearer ${credential}`, Origin: origin, ...(body !== undefined && { 'Content-Type': 'application/json' }), ...headers },
       ...(body !== undefined && { body: JSON.stringify(body) }),
     });
-    return { status: res.status, body: res.body === '' ? {} : (res.json() as Record<string, unknown>) };
+    return { status: res.status, headers: res.headers, body: res.body === '' ? {} : (res.json() as Record<string, unknown>) };
   };
   return { paths, coordinator, control, api, close: () => coordinator.close() };
 }
@@ -198,7 +198,12 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal((await h.api('PUT', '/api/groups', { groups: [{ id: 'g_01JH0000000000000000000000', name: 'Mine' }] })).status, 428, 'If-Match is required');
       const put = await h.api('PUT', '/api/groups', { groups: [{ id: 'g_01JH0000000000000000000000', name: 'Mine' }] }, { 'If-Match': '0' });
       assert.equal(put.status, 200);
-      assert.equal((await h.api('PUT', '/api/groups', { groups: [] }, { 'If-Match': '0' })).status, 409, 'a stale revision');
+      assert.equal(put.headers['etag'], '"1"', 'the new revision as a strong ETag');
+      assert.equal((await h.api('GET', '/api/groups')).headers['etag'], '"1"');
+      const stale = await h.api('PUT', '/api/groups', { groups: [] }, { 'If-Match': '0' });
+      assert.equal(stale.status, 409, 'a stale revision');
+      assert.equal(stale.headers['etag'], '"1"', 'a refusal carries the current revision');
+      assert.equal((await h.api('PUT', '/api/groups', { groups: [] }, { 'If-Match': 'W/"1"' })).status, 409, 'a weak tag never matches');
 
       const moved = await h.api('PATCH', `/api/sessions/${s.id}`, { name: 'renamed', colour: 'teal', groupId: 'g_01JH0000000000000000000000' });
       assert.equal(moved.status, 200, JSON.stringify(moved.body));
@@ -346,12 +351,11 @@ describe('sessions: launch, stop, resume, remove', () => {
     }
   });
 
-  it('refuses UNC and device paths as a cwd on Windows (L7)', () => {
-    for (const p of ['\\\\server\\share', '//server/share', '\\\\?\\C:\\x', '\\\\.\\pipe\\x', '\\\\?\\UNC\\server\\share']) {
-      assert.equal(isUncOrDevicePath(p, 'win32'), true, p);
-    }
-    for (const p of ['C:\\Users\\me', 'C:/Users/me', '\\Users\\me']) assert.equal(isUncOrDevicePath(p, 'win32'), false, p);
-    assert.equal(isUncOrDevicePath('//srv/x', 'linux'), false, 'a POSIX path with a double slash is a local path');
+  it('accepts only drive-letter paths as a cwd on Windows, before touching them (L7)', () => {
+    const refused = ['\\\\server\\share', '//server/share', '\\\\?\\C:\\x', '\\\\.\\pipe\\x', '\\\\?\\UNC\\server\\share', '\\??\\UNC\\host\\share', '\\??\\C:\\x', 'C:foo', 'C:', '\\Users\\me', '/Users/me', 'relative'];
+    for (const p of refused) assert.equal(isRefusedWindowsCwd(p, 'win32'), true, p);
+    for (const p of ['C:\\Users\\me', 'C:/Users/me', 'd:\\']) assert.equal(isRefusedWindowsCwd(p, 'win32'), false, p);
+    assert.equal(isRefusedWindowsCwd('//srv/x', 'linux'), false, 'not applied on POSIX');
   });
 });
 
@@ -518,9 +522,26 @@ describe('sessions: adoption, lost hosts and stopping the coordinator', () => {
       assert.equal(ids.size, 1000);
       assert.ok(ids.has(reconnectable.id), 'the session that may still run is kept');
       for (let i = 0; i < 6; i++) assert.ok(!ids.has(ended[i]!.id), `the oldest ended session ${i} is forgotten`);
-      assert.ok(lines.some((l) => /forgot the 6 oldest/.test(l)), lines.join('\n'));
+      assert.ok(lines.some((l) => /forgot the 6 oldest .* its limit of 1000 records$/.test(l)), lines.join('\n'));
     } finally {
       await coordinator.close();
+    }
+  });
+
+  it('a sessions.json that cannot be restored is kept as a backup and reported in /api/state', async () => {
+    const paths = fresh();
+    mkdirSync(paths.state, { recursive: true });
+    writeFileSync(path.join(paths.state, 'sessions.json'), '{"schemaVersion": 1, "sessions": [' + ' '.repeat(6 * 1024 * 1024) + ']}');
+    const h = await harness(paths);
+    try {
+      const warnings = (await h.api('GET', '/api/state')).body['warnings'] as { code: string; file: string; reason: string; backup?: string }[];
+      assert.equal(warnings.length, 1, JSON.stringify(warnings));
+      assert.equal(warnings[0]!.code, 'not_restored');
+      assert.equal(warnings[0]!.reason, 'too_large');
+      assert.equal(path.basename(warnings[0]!.file), 'sessions.json');
+      assert.ok(warnings[0]!.backup !== undefined && existsSync(warnings[0]!.backup), 'the backup is kept where it says');
+    } finally {
+      await h.close();
     }
   });
 

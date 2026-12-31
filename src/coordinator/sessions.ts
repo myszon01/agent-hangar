@@ -80,15 +80,17 @@ export function gitCommonDir(cwd: string): Promise<string | undefined> {
 const SIGNAL_NAMES = new Map<number, string>(Object.entries(osConstants.signals).map(([name, n]) => [n, name]));
 
 /**
- * Windows UNC and device paths (`\\server\share`, `\\?\…`, `\\.\…`, and the same with forward slashes) are refused
- * before anything touches them (L7): resolving one can reach the network or a device.
+ * On Windows only a drive-letter path (`C:\…` or `C:/…`) is accepted as a cwd, checked before any file system
+ * call (L7). It is an allowlist: UNC paths (`\\server\share`, `//server`), the device and NT namespaces
+ * (`\\?\`, `\\.\`, `\??\UNC\…`) and drive-relative paths (`C:foo`) are all refused, since resolving a network
+ * path can contact the host (and offer it NTLM credentials) before any later check runs.
  */
-export function isUncOrDevicePath(cwd: string, platform: NodeJS.Platform = process.platform): boolean {
-  return platform === 'win32' && /^[\\/]{2}/.test(cwd);
+export function isRefusedWindowsCwd(cwd: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(cwd);
 }
 
 function canonicalDirectory(cwd: string): string {
-  if (isUncOrDevicePath(cwd)) throw new SessionError('cwd_not_found', 'network (UNC) and device paths are not supported as a working directory');
+  if (isRefusedWindowsCwd(cwd)) throw new SessionError('cwd_not_found', 'on Windows the working directory must be on a drive, like C:\\work; network and device paths are not supported');
   if (!path.isAbsolute(cwd)) throw new SessionError('cwd_not_found', 'the working directory must be an absolute path');
   let real: string;
   try {
@@ -96,32 +98,47 @@ function canonicalDirectory(cwd: string): string {
   } catch {
     throw new SessionError('cwd_not_found', `${cwd} does not exist`);
   }
-  if (isUncOrDevicePath(real)) throw new SessionError('cwd_not_found', `${cwd} is on a network share; that is not supported as a working directory`);
+  if (isRefusedWindowsCwd(real)) throw new SessionError('cwd_not_found', `${cwd} is on a network share; that is not supported as a working directory`);
   if (!statSync(real).isDirectory()) throw new SessionError('cwd_not_found', `${cwd} is not a directory`);
   return real;
 }
 
-function readStored<T>(file: string, load: (raw: string) => LoadResult<T>, log: (line: string) => void): T | undefined {
+/** A stored file that could not be restored: kept as `backup` (or left in place if that failed). */
+export interface RestoreWarning {
+  code: 'not_restored';
+  file: string;
+  reason: string;
+  backup?: string;
+}
+
+function readStored<T>(file: string, load: (raw: string) => LoadResult<T>, log: (line: string) => void, warn: (w: RestoreWarning) => void): T | undefined {
   const read = readFileBounded(file, STORAGE_LIMITS.maxFileBytes);
   if (!read.ok) {
     if (read.reason === 'missing') return undefined;
-    return backUp(file, read.reason, log);
+    return backUp(file, read.reason, log, warn);
   }
   const loaded = load(read.text);
-  if (!loaded.ok) return backUp(file, loaded.reason, log);
+  if (!loaded.ok) return backUp(file, loaded.reason, log, warn);
   if (loaded.dropped > 0) log(`${path.basename(file)}: dropped ${loaded.dropped} entr${loaded.dropped === 1 ? 'y' : 'ies'} that did not validate`);
   return loaded.value;
 }
 
-function backUp(file: string, reason: string, log: (line: string) => void): undefined {
+function backUp(file: string, reason: string, log: (line: string) => void, warn: (w: RestoreWarning) => void): undefined {
   const backup = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
   try {
     renameSync(file, backup);
-    log(`${path.basename(file)} could not be loaded (${reason}); kept it as ${path.basename(backup)} and started empty`);
+    log(`WARNING: ${path.basename(file)} could not be loaded (${reason}); kept it as ${backup} and started empty`);
+    warn({ code: 'not_restored', file, reason, backup });
   } catch {
-    log(`${path.basename(file)} could not be loaded (${reason}) or backed up; starting empty`);
+    log(`WARNING: ${path.basename(file)} could not be loaded (${reason}) or backed up; starting empty`);
+    warn({ code: 'not_restored', file, reason });
   }
   return undefined;
+}
+
+function describeLimit(over: { count: boolean; bytes: boolean }): string {
+  const limits = [over.count && `${STORAGE_LIMITS.maxSessions} records`, over.bytes && `${STORAGE_LIMITS.maxSessionsWriteBytes / (1024 * 1024)} MiB`].filter(Boolean);
+  return `its limit of ${limits.join(' and ')}`;
 }
 
 interface Live {
@@ -143,6 +160,7 @@ export class SessionManager {
   /** Sessions being resumed right now: adoption leaves them alone, and Stop, Resume and Remove refuse them. */
   readonly #resuming = new Set<string>();
   #unknown: UnknownSession[] = [];
+  readonly #warnings: RestoreWarning[] = [];
   #groups: GroupModel = EMPTY_GROUP_MODEL;
   #writing: Promise<void> = Promise.resolve();
   #dirty = { sessions: false, groups: false };
@@ -165,15 +183,16 @@ export class SessionManager {
 
   /** Reads sessions.json and groups.json; a file that doesn't load is kept as a `.corrupt-` backup. */
   load(): void {
-    const sessions = readStored(this.#sessionsFile, loadSessionsFile, this.#o.log);
+    const warn = (w: RestoreWarning) => this.#warnings.push(w);
+    const sessions = readStored(this.#sessionsFile, loadSessionsFile, this.#o.log, warn);
     const loaded = sessions?.sessions ?? [];
     const fitted = fitSessionRecords(loaded);
     if (fitted.evicted.length > 0) {
-      this.#o.log(`sessions.json held ${loaded.length} sessions; forgot the ${fitted.evicted.length} oldest ended one(s) to stay within ${STORAGE_LIMITS.maxSessions}`);
+      this.#o.log(`sessions.json held ${loaded.length} sessions; forgot the ${fitted.evicted.length} oldest ended one(s) to stay within ${describeLimit(fitted.over)}`);
     }
     for (const record of fitted.kept) this.#records.set(record.id, record);
     for (const record of fitted.evicted) void this.#dropFiles(record.id);
-    const groups = readStored(this.#groupsFile, loadGroupsFile, this.#o.log);
+    const groups = readStored(this.#groupsFile, loadGroupsFile, this.#o.log, warn);
     if (groups !== undefined) this.#groups = { revision: groups.revision, groups: groups.groups, collapsedBuckets: groups.collapsedBuckets };
   }
 
@@ -198,6 +217,11 @@ export class SessionManager {
 
   sidebar(): SidebarGroup[] {
     return layoutGroups([...this.#records.values()], this.#groups);
+  }
+
+  /** Files that could not be restored at start, for the dashboard to report (in /api/state). */
+  get warnings(): readonly RestoreWarning[] {
+    return this.#warnings;
   }
 
   get unknownSessions(): readonly UnknownSession[] {
@@ -553,7 +577,7 @@ export class SessionManager {
       this.#o.events.publish('session.removed', { id: record.id });
       await this.#dropFiles(record.id);
     }
-    if (fitted.evicted.length > 0) this.#o.log(`forgot ${fitted.evicted.length} old ended session(s) to keep sessions.json within its limits`);
+    if (fitted.evicted.length > 0) this.#o.log(`forgot ${fitted.evicted.length} old ended session(s) to keep sessions.json within ${describeLimit(fitted.over)}`);
   }
 
   /** Resolves once everything changed so far is on disk. */

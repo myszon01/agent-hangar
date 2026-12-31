@@ -154,6 +154,8 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
       groups: sessions.groups,
       sidebar: sessions.sidebar(),
       unknownSessions: sessions.unknownSessions.length,
+      // Files that could not be restored, so the dashboard can say "sessions could not be restored; see <backup>".
+      warnings: sessions.warnings.map((w) => ({ ...w })),
       host: hosts.current === undefined ? { connected: false } : { connected: true, versionId: hosts.current.info.versionId },
       eventsSeq: events.seq,
     }),

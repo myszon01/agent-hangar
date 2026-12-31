@@ -137,7 +137,7 @@ function recordBytesInFile(record: SessionRecord): number {
 export function fitSessionRecords(
   records: readonly SessionRecord[],
   limits: { maxCount: number; maxBytes: number } = { maxCount: STORAGE_LIMITS.maxSessions, maxBytes: STORAGE_LIMITS.maxSessionsWriteBytes },
-): { kept: SessionRecord[]; evicted: SessionRecord[] } {
+): { kept: SessionRecord[]; evicted: SessionRecord[]; over: { count: boolean; bytes: boolean } } {
   let count = records.length;
   let bytes = 64;
   const sizes = new Map<SessionRecord, number>();
@@ -146,7 +146,8 @@ export function fitSessionRecords(
     sizes.set(r, size);
     bytes += size;
   }
-  if (count <= limits.maxCount && bytes <= limits.maxBytes) return { kept: [...records], evicted: [] };
+  const over = { count: count > limits.maxCount, bytes: bytes > limits.maxBytes };
+  if (!over.count && !over.bytes) return { kept: [...records], evicted: [], over };
   const candidates = records.filter(isForgettable).sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
   const evicted = new Set<SessionRecord>();
   for (const r of candidates) {
@@ -155,7 +156,7 @@ export function fitSessionRecords(
     count--;
     bytes -= sizes.get(r) ?? 0;
   }
-  return { kept: records.filter((r) => !evicted.has(r)), evicted: [...evicted] };
+  return { kept: records.filter((r) => !evicted.has(r)), evicted: [...evicted], over };
 }
 
 /**
