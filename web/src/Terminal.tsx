@@ -122,6 +122,8 @@ export function Terminal({ sessionId }: { sessionId: string }) {
             setStatus('live');
             if (offset === null) offset = 0;
             sendSize();
+            // Once more after layout settles (the pane may have just been mounted).
+            requestAnimationFrame(() => requestAnimationFrame(() => !disposed && sendSize()));
             break;
           case 'replay-start':
             // The server replays from before what this screen holds (it couldn't use our offset): start clean.
@@ -160,6 +162,11 @@ export function Terminal({ sessionId }: { sessionId: string }) {
     });
     const observer = new ResizeObserver(() => sendSize());
     observer.observe(element);
+    // Measure again when the font has loaded (a fallback font's cells are a different width) and when the window
+    // changes size: the element's own size may not change, but what fits in it does.
+    void document.fonts?.ready.then(() => !disposed && sendSize());
+    const onWindowResize = () => sendSize();
+    window.addEventListener('resize', onWindowResize);
     void connect();
     term.focus();
 
@@ -167,6 +174,7 @@ export function Terminal({ sessionId }: { sessionId: string }) {
       disposed = true;
       clearTimeout(retry);
       observer.disconnect();
+      window.removeEventListener('resize', onWindowResize);
       input.dispose();
       ws?.close();
       term.dispose();

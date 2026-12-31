@@ -179,7 +179,7 @@ collect this for you, comes in step 10.)
   (a full log and **Open full log** come in step 8).
 - Every command has `--help`. `agent-hangar status` and `doctor` aren't in this build (step 10).
 - On Windows, Claude Code's hooks have been tested only with recorded payloads, not with a live login. If the
-  session stays **Unknown** on Windows, that is the likely cause; please report it. Paths containing `$` or a
+  session shows **Status unknown: no Hangar hooks heard from this agent** on Windows, that is the likely cause; please report it. Paths containing `$` or a
   backtick are refused for now.
 
 ## Optional: recording real hook payloads

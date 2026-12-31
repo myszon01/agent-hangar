@@ -221,10 +221,12 @@ export class TerminalHub {
       stream.client.write(stream.hostId, frame.data).catch(() => {});
       return;
     }
-    // Only the size owner resizes the PTY; the first viewer to resize becomes it if nobody is. A viewer smaller
-    // than usable asks for the usable minimum (it scrolls), so a phone can't squeeze the agent to 2 columns.
+    // Only the size owner resizes the PTY. A viewer's first resize takes the size (the viewer just opened is the
+    // one in front of someone), as does typing; later resizes count only from the owner. A viewer smaller than
+    // usable asks for the usable minimum (it scrolls), so a phone can't squeeze the agent to 2 columns.
+    const first = viewer.size === undefined;
     viewer.size = { cols: Math.max(frame.cols, TERMINAL_LIMITS.usableCols), rows: Math.max(frame.rows, TERMINAL_LIMITS.usableRows) };
-    if (stream.sizeOwner === undefined) this.#takeSize(stream, viewer);
+    if (first || stream.sizeOwner === undefined) this.#takeSize(stream, viewer);
     else if (stream.sizeOwner === viewer) this.#applySize(stream, viewer);
   }
 

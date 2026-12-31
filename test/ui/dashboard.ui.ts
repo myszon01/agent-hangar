@@ -7,7 +7,7 @@
  * `npx playwright-core install chromium` installed.
  */
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -188,6 +188,92 @@ describe('dashboard (browser)', () => {
 
     assert.deepEqual(await violations(), [], 'no CSP violations');
     assert.deepEqual(errors, [], 'no page errors');
+    await context.close();
+  });
+
+  it('at 1440 px the shown session gets the window size, the one left keeps its own, and Resume reattaches', async () => {
+    const found = await findCoordinator(paths);
+    const link = await openDashboard(paths, found!, { print: true });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    await page.goto(link.codeUrl!);
+    const launch = async (name: string) => {
+      await page.getByRole('button', { name: 'New session' }).click();
+      await page.getByLabel(/^Folder/).fill(work);
+      await page.getByLabel('Name (optional)').fill(name);
+      await page.getByRole('button', { name: 'Start session' }).click();
+      await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+    };
+    // The PTY size as the session host holds it, by session name.
+    const ptySize = async (name: string) => {
+      const state = await coordinator.sessions.views();
+      const id = state.find((s) => s.name === name)!.id;
+      const stored = JSON.parse(readFileSync(path.join(paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; hostTarget?: { hostId: string } }[] };
+      const hostId = stored.sessions.find((s) => s.id === id)?.hostTarget?.hostId;
+      const info = (await coordinator.hosts.current!.client.list()).find((s) => s.hostId === hostId);
+      return info === undefined ? 'none' : `${info.cols}x${info.rows}`;
+    };
+    const xtermSize = () => page.evaluate(() => document.querySelectorAll('[data-testid="terminal"] .xterm-rows > div').length);
+    await launch('wide-a');
+    await coordinator.sessions.flush();
+    // The size the window gives: the rows xterm draws, and a width well past the spawn default of 120x32.
+    const windowSize = async (name: string) => {
+      let size = '';
+      for (let i = 0; i < 50; i++) {
+        size = await ptySize(name);
+        if (size !== '120x32' && Number(size.split('x')[1]) === (await xtermSize())) return size;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return size;
+    };
+    const a = await windowSize('wide-a');
+    assert.ok(a !== '120x32' && Number(a.split('x')[0]) > 60 && Number(a.split('x')[1]) === (await xtermSize()), `the shown session follows the window: ${a} (${await xtermSize()} rows drawn)`);
+    await launch('wide-b');
+    await coordinator.sessions.flush();
+    const b = await windowSize('wide-b');
+    assert.equal(b, a, 'the new shown session follows the window too');
+    assert.equal(await ptySize('wide-a'), a, 'the session left keeps its size');
+
+    // Reload, select A from the sidebar: A follows the window (it was already this size), B keeps its own.
+    await page.reload();
+    await page.getByRole('button', { name: /wide-a/ }).click();
+    await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.type('x');
+    await page.keyboard.press('Enter');
+    await new Promise((r) => setTimeout(r, 500));
+    const drawn = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="terminal"]') as HTMLElement;
+      return { width: el.clientWidth, screen: (el.querySelector('.xterm-screen') as HTMLElement | null)?.clientWidth };
+    });
+    assert.equal(await ptySize('wide-a'), a, `after a reload and reselecting, A has the window's size ${JSON.stringify(drawn)}`);
+    assert.equal(await ptySize('wide-b'), b, 'and B is untouched');
+
+    // A smaller window: the shown session follows, the other keeps its size.
+    await page.setViewportSize({ width: 1100, height: 700 });
+    let smaller = a;
+    for (let i = 0; i < 50 && smaller === a; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      smaller = await ptySize('wide-a');
+    }
+    assert.notEqual(smaller, a, 'the shown session follows a window resize');
+    assert.equal(await ptySize('wide-b'), b, 'the other session does not');
+    await page.getByRole('button', { name: /wide-b/ }).click();
+    await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+
+    // Resume reattaches the terminal: once B has reported (its conversation is known), stop it, resume it, and
+    // type into the new run.
+    await page.locator('.session-head .badge').filter({ hasText: 'Idle' }).waitFor();
+    await page.getByRole('button', { name: 'Stop' }).click();
+    await page.getByText(/This session has ended/).waitFor();
+    await page.getByRole('button', { name: 'Resume' }).click();
+    await page.getByRole('button', { name: 'Stop' }).waitFor();
+    await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.type('again');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got again'));
     await context.close();
   });
 

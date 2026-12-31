@@ -774,12 +774,17 @@ describe('sessions: hooks and the inbox', () => {
 
   it('a session that sends no hook soon after it starts is reported as possibly broken', async () => {
     const lines: string[] = [];
-    const h = await harness(fresh(), { hookSilenceMs: 300, log: (l) => lines.push(l) });
+    const paths = fresh();
+    const first = await harness(paths, { hookSilenceMs: 300, log: (l) => lines.push(l) });
+    const s = sessionOf(await first.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+    await eventually(() => lines.some((l) => l.includes(`session ${s.id} sent no hook`)));
+    assert.equal(sessionOf(await first.api('GET', `/api/sessions/${s.id}`)).attention, 'unknown');
+    assert.equal(sessionOf(await first.api('GET', `/api/sessions/${s.id}`)).hooksSilent, true, 'the view says so, for the dashboard');
+    await first.close();
+    const h = await harness(paths, { hookSilenceMs: 300 });
     try {
-      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
-      await eventually(() => lines.some((l) => l.includes(`session ${s.id} sent no hook`)));
-      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'unknown');
-      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).hooksSilent, true, 'the view says so, for the dashboard');
+      await eventually(async () => (await statusOf(h, s.id)) === 'running');
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).hooksSilent, true, 'and still after a coordinator restart');
       await h.api('POST', `/api/sessions/${s.id}/stop`, {});
       await eventually(async () => (await statusOf(h, s.id)) === 'exited');
       assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).hooksSilent, false, 'only while it runs');
@@ -864,11 +869,17 @@ describe('sessions: terminal WebSocket', () => {
       assert.ok(!c.output().includes('got two'), 'nothing before its offset');
       assert.equal(c.messages.find((m) => m['type'] === 'replay-start')!['from'], at);
 
-      // Resize: the viewer that typed last owns the size.
+      // Resize: a viewer's first resize takes the size (it was just opened); then only the owner resizes, and
+      // typing takes the size back.
       c.ws.send(JSON.stringify({ type: 'resize', cols: 90, rows: 20 }));
+      await eventually(() => b.messages.some((m) => m['type'] === 'size' && m['cols'] === 90 && m['sizeOwner'] === false));
       b.ws.send(JSON.stringify({ type: 'resize', cols: 120, rows: 40 }));
-      await eventually(() => c.messages.some((m) => m['type'] === 'size' && m['cols'] === 120 && m['rows'] === 40 && m['sizeOwner'] === false));
-      assert.ok(!c.messages.some((m) => m['type'] === 'size' && m['cols'] === 90), 'a viewer that does not own the size cannot resize');
+      await eventually(() => c.messages.some((m) => m['type'] === 'size' && m['cols'] === 120 && m['sizeOwner'] === false));
+      c.ws.send(JSON.stringify({ type: 'resize', cols: 91, rows: 21 }));
+      await new Promise((r) => setTimeout(r, 200));
+      assert.ok(!b.messages.some((m) => m['type'] === 'size' && m['cols'] === 91), 'a later resize from a viewer that does not own the size does nothing');
+      c.ws.send(JSON.stringify({ type: 'input', data: 'x' }));
+      await eventually(() => b.messages.some((m) => m['type'] === 'size' && m['cols'] === 91 && m['rows'] === 21 && m['sizeOwner'] === false));
 
       // An invalid frame closes that socket only.
       c.ws.send(JSON.stringify({ type: 'input', data: 'x', extra: 1 }));

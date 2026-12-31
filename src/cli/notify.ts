@@ -187,7 +187,7 @@ export async function runNotify(argv: readonly string[], io: NotifyIo): Promise<
     const signal = AbortSignal.timeout(Math.max(50, NOTIFY_LIMITS.totalMs - (Date.now() - started)));
     for (const [index, origin] of target.origins.entries()) {
       // Each candidate gets its share of what is left for its challenge, so one that stalls can't use it all.
-      const share = Math.max(50, Math.floor((NOTIFY_LIMITS.totalMs - (Date.now() - started)) / (target.origins.length - index + 1)));
+      const share = Math.max(50, Math.floor((NOTIFY_LIMITS.totalMs - (Date.now() - started)) / (target.origins.length - index)));
       const proven = await verify(origin, target, AbortSignal.any([signal, AbortSignal.timeout(share)])).catch(() => false);
       if (!proven) {
         io.debug(`notify: ${origin} is not this session's coordinator; nothing sent`);

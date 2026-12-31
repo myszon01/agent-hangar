@@ -1334,6 +1334,7 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | A "Lost connection to Hangar" banner | Done in 5 (a minimal one when the event stream drops; reconnecting with resync is 6) |
 | **Restart fresh** for a crashed session (a new conversation in the same folder, [4.3](#43-close-stop-resume)) | 8 (Resume is in 5) |
 | **Hide from sidebar** for ended sessions | 8 |
+| The crash screen's reassurance line ("The worktree and conversation are safe…", with the last step saved) | 8, with Restart fresh; worded only from what Hangar knows (its folder and the stored conversation), never from the agent's own output |
 
 ### Follow-ups from the design review (2026-12-30)
 
@@ -1346,7 +1347,7 @@ Tracked here until each lands in the step named:
 | Drop Codex chain-notify from v0.1; document that our `-c notify` overrides the user's own for Hangar sessions. | 7 |
 | Defer undoable project-level pack installs; v0.1 applies packs per session only and refuses agents that can't. | 9 |
 | Host handshake: the challenge-response of [5.1](#51-host-protocol-v1-coordinator--session-host) is used on every platform (resolved; required on Windows because Node can't set a pipe DACL). | 3 |
-| Hook liveness: no `SessionStart` (or the agent's first event) within N seconds of launch → `unknown` with "hooks may be broken". | Done in 5: a running session with no hook within 30 s stays `unknown`, is logged, gets a `hooks_silent` warning event, and its view's `hooksSilent` shows "Not hearing from this agent" in the dashboard |
+| Hook liveness: no `SessionStart` (or the agent's first event) within N seconds of launch → `unknown` with "hooks may be broken". | Done in 5: a running session with no hook within 30 s stays `unknown`, is logged, gets a `hooks_silent` warning event, and its view's `hooksSilent` (persisted, so it survives a coordinator restart) shows "Status unknown: no Hangar hooks heard from this agent" in the dashboard |
 | API capability negotiation for a cached, offline PWA: `/api` reports `HTTP_API_VERSION` and capabilities; the client checks before use. | Done in 4a (`/api/health` reports `protocol`; `/api/state`, behind the credential, `capabilities`); the SPA's check lands with the full dashboard in 8 |
 | The CLI notices when the browser never exchanges the launch code (a confined Snap or Flatpak browser, [5.6](#56-dashboard-authentication)) and suggests `open --print`. 4a always prints that hint instead. | 8 (the SPA exists now; the CLI still always prints the `open --print` hint) |
 | `agent-hangar stop` and `stop --logout` (revokes every credential; `CredentialStore.revokeAll` exists). | Done in 4b |

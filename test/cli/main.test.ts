@@ -48,7 +48,7 @@ describe('agent-hangar CLI', () => {
     for (const argv of [['start', '--help'], ['stop', '-h'], ['open', '--print', '--help'], ['host', '--help'], ['paths', '--help']]) {
       let out = '';
       assert.equal(await runAsync(argv, { out: (t) => (out += t), err: () => {} }), 0, argv.join(' '));
-      assert.equal(out, HELP);
+      assert.match(out, new RegExp(`^Usage: agent-hangar ${argv[0]}\\b`), 'that command\'s own help');
     }
     let err = '';
     assert.equal(await runAsync(['status', '--help'], { out: () => {}, err: (t) => (err += t) }), 2, 'an unknown command errors, --help or not');

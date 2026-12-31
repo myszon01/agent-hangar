@@ -111,6 +111,14 @@ export function App() {
   );
 
   const sessions = useMemo(() => new Map((state?.sessions ?? []).map((s) => [s.id, s])), [state]);
+  // Each run of a session (a Resume starts a new one) gets a fresh terminal, attached to the new run.
+  const runs = useRef(new Map<string, { live: boolean; run: number }>());
+  for (const s of sessions.values()) {
+    const live = s.status === 'running' || s.status === 'starting';
+    const seen = runs.current.get(s.id);
+    if (seen === undefined) runs.current.set(s.id, { live, run: 0 });
+    else if (live !== seen.live) runs.current.set(s.id, { live, run: live ? seen.run + 1 : seen.run });
+  }
   const current = selected === undefined ? undefined : sessions.get(selected);
 
   const select = (id: string) => {
@@ -241,7 +249,7 @@ export function App() {
               </p>
             )}
             {!running && <p className="note">This session has ended{exitText(current)}.{shown === current.id ? ' Its last output is below.' : ''}</p>}
-            {running || shown === current.id ? <Terminal key={current.id} sessionId={current.id} /> : null}
+            {running || shown === current.id ? <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} /> : null}
           </>
         )}
       </main>

@@ -186,8 +186,6 @@ export class SessionManager {
    * its exit in the same socket read; the exit is then handled before the spawn's await resumes. Kept briefly
    * and replayed once the spawn has claimed the ID.
    */
-  /** Running sessions that sent no hook within the silence limit (until one arrives). */
-  readonly #silent = new Set<string>();
   readonly #earlyExits = new Map<string, { exitCode: number; signal: number | undefined; at: number }>();
   /** Launches between their checks and their record: they count toward the session cap. */
   #launching = 0;
@@ -234,7 +232,7 @@ export class SessionManager {
   // Views
 
   #view(record: SessionRecord): SessionView {
-    return projectSessionView(record, this.#o.inbox.attention(record.id), effectiveGroupId(record, this.#groups), this.#silent.has(record.id));
+    return projectSessionView(record, this.#o.inbox.attention(record.id), effectiveGroupId(record, this.#groups));
   }
 
   views(): SessionView[] {
@@ -370,6 +368,7 @@ export class SessionManager {
     }
     // Before the spawn: the new agent's first hook may arrive before the host answers.
     this.#o.inbox.restarted(record.id);
+    delete record.hooksSilent;
     let info: HostSessionInfo;
     try {
       info = await host.client.spawn({ argv: spec.argv, cwd: record.cwd, env, cols, rows });
@@ -406,7 +405,8 @@ export class SessionManager {
       const record = this.#records.get(id);
       if (record?.status !== 'running' || record.hostTarget?.hostId !== hostId || this.#o.inbox.hasLifecycle(id)) return;
       this.#o.log(`session ${id} sent no hook within ${Math.round(this.#silenceMs / 1000)} s; its hooks may be broken, so its status is unknown`);
-      this.#silent.add(id);
+      record.hooksSilent = true;
+      this.#persistSessions();
       this.#o.events.publish('warning', { code: 'hooks_silent', sessionId: id });
       this.#o.events.publish('session.updated', { session: this.#view(record) });
     }, this.#silenceMs);
@@ -428,7 +428,11 @@ export class SessionManager {
     if (record === undefined || record.kind !== ingress.agent) return false;
     // Only a live agent reports. After an exit the token is revoked too; this covers a hook still in flight.
     if (record.status !== 'running' && record.status !== 'starting') return false;
-    if (this.#silent.delete(id)) this.#o.events.publish('session.updated', { session: this.#view(record) });
+    if (record.hooksSilent === true) {
+      delete record.hooksSilent;
+      this.#persistSessions();
+      this.#o.events.publish('session.updated', { session: this.#view(record) });
+    }
     const adapter = this.#o.adapters.get(record.kind);
     const result = adapter?.parseHook?.(ingress.event, ingress.payload);
     if (result === undefined) return true;
@@ -594,7 +598,7 @@ export class SessionManager {
     record.status = stopRequested || (exitCode === 0 && signalName === undefined) ? 'exited' : 'crashed';
     record.exit = { code: exitCode, ...(signalName !== undefined && { signal: signalName }) };
     this.#o.hookTokens.revoke(record.id);
-    this.#silent.delete(record.id);
+    delete record.hooksSilent;
     const live = this.#live.get(record.id);
     this.#live.delete(record.id);
     live?.onExit?.();

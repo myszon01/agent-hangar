@@ -141,13 +141,43 @@ async function stop(paths: HangarPaths, io: Io, logout: boolean): Promise<number
   return 0;
 }
 
-const KNOWN_COMMANDS = new Set(['start', 'open', 'stop', 'paths', 'host', 'help']);
+/** `<command> --help`: that command's own lines from HELP. */
+export const COMMAND_HELP: Record<string, string> = {
+  start: `Usage: agent-hangar start [--no-open | --print] [--port <n>]
+
+Start the coordinator (or find the running one) and open the dashboard.
+  --no-open     don't open a browser
+  --print       print a one-time dashboard link (valid 60 s) instead of opening a browser
+  --port <n>    listen on this port (default 4317, or config/settings.json). If the port is in use by another
+                program, Hangar says so and listens on another one.
+`,
+  open: `Usage: agent-hangar open [--print]
+
+Open the dashboard of the running coordinator.
+  --print       print a one-time dashboard link (valid 60 s) instead of opening a browser
+`,
+  stop: `Usage: agent-hangar stop [--logout]
+
+Stop the coordinator. Sessions keep running in the session host; \`agent-hangar start\` picks them up again.
+  --logout      also sign out every dashboard (revokes all credentials)
+`,
+  paths: `Usage: agent-hangar paths
+
+Print the state, runtime and config directories.
+`,
+  host: `Usage: agent-hangar host
+
+Run the session host in the foreground (normally started by the coordinator).
+`,
+  help: HELP,
+};
+const KNOWN_COMMANDS = new Set(Object.keys(COMMAND_HELP));
 
 /** Commands that run until stopped. Everything else is synchronous (`run`). */
 export async function runAsync(argv: readonly string[], io: Io): Promise<number> {
   // `<command> --help` (or -h) prints the help, whatever the command.
   if (argv.length > 1 && KNOWN_COMMANDS.has(argv[0]!) && (argv.includes('--help') || argv.includes('-h'))) {
-    io.out(HELP);
+    io.out(COMMAND_HELP[argv[0]!]!);
     return 0;
   }
   if (argv[0] === 'start' || argv[0] === 'open') {

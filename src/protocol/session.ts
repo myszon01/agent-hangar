@@ -60,6 +60,8 @@ export interface SessionRecord {
   status: SessionStatus;
   createdAt: string;
   recreatedFromId?: string;
+  /** This run sent no hook within the silence limit (cleared by the first hook, and by a new run). */
+  hooksSilent?: true;
   hostTarget?: HostTarget;
   conversationRef?: ConversationRef;
   exit?: SessionExit;
@@ -95,7 +97,7 @@ export const SESSION_VIEW_FIELDS = [
  * Allowlist projection: every field is copied by name, so a field added to SessionRecord stays server-side
  * until someone adds it here on purpose (a test checks the key set).
  */
-export function projectSessionView(record: SessionRecord, attention: SessionAttention, groupId: string, hooksSilent = false): SessionView {
+export function projectSessionView(record: SessionRecord, attention: SessionAttention, groupId: string): SessionView {
   return {
     id: record.id,
     name: record.name,
@@ -108,7 +110,7 @@ export function projectSessionView(record: SessionRecord, attention: SessionAtte
     resumable: record.conversationRef !== undefined && record.status !== 'running' && record.status !== 'starting',
     exitCode: typeof record.exit?.code === 'number' ? record.exit.code : null,
     exitSignal: typeof record.exit?.signal === 'string' ? record.exit.signal : null,
-    hooksSilent: hooksSilent && (record.status === 'running' || record.status === 'starting'),
+    hooksSilent: record.hooksSilent === true && (record.status === 'running' || record.status === 'starting'),
     createdAt: record.createdAt,
     recreatedFromId: record.recreatedFromId ?? null,
   };
