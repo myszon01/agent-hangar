@@ -242,7 +242,6 @@ describe('sessions: launch, stop, resume, remove', () => {
       h.control.hooks = true;
       h.control.extra = ['--exit', '3'];
       const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
-      assert.equal((await h.api('GET', `/api/sessions/${s.id}/log`)).body['log'], null, 'nothing while it runs');
       await eventually(async () => (await statusOf(h, s.id)) === 'crashed');
       const log = await eventually(async () => (await h.api('GET', `/api/sessions/${s.id}/log`)).body['log'] as { text: string; fromStart: boolean } | null) as { text: string; fromStart: boolean };
       assert.match(log.text, /fake agent ready/);
@@ -259,7 +258,7 @@ describe('sessions: launch, stop, resume, remove', () => {
       await eventually(async () => (await statusOf(h, s.id)) === 'running');
       const again = await h.api('POST', `/api/sessions/${s.id}/restart`, {});
       assert.deepEqual([again.status, (again.body['error'] as { code: string }).code], [409, 'still_running']);
-      assert.equal((await h.api('GET', `/api/sessions/${s.id}/log`)).body['log'], null);
+      assert.equal((await h.api('GET', `/api/sessions/${s.id}/log`)).body['log'], null, 'nothing while it runs');
       assert.equal((await h.api('GET', '/api/sessions/s_00000000000000000000000000/log')).status, 404);
     } finally {
       await h.close();
