@@ -7,7 +7,7 @@ import { LaunchRefusedError } from '../../src/agents/adapter.ts';
 import { PI_EXTENSION_FILE, checkPiSessionFile, parsePiHook, piAdapter, piExtensionSource } from '../../src/agents/pi.ts';
 import { importSource, recorder, waitForCalls } from './hook-script.ts';
 
-const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'hangar-pi-')));
+const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'hangar-pi-')));
 after(() => rmSync(root, { recursive: true, force: true }));
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/pi-0.73.1-events.json', import.meta.url), 'utf8')) as { sessionFile: string; events: { type: string }[] };
 

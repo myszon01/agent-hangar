@@ -1176,7 +1176,9 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
   const bin = path.join(root, 'stand-ins');
   execFileSync(process.execPath, [fileURLToPath(new URL('../../scripts/stand-ins.mjs', import.meta.url)), bin]);
   const piDir = path.join(root, 'pi-agent');
-  const agentEnv = { ...process.env, PATH: `${bin}${path.delimiter}${process.env['PATH'] ?? ''}`, PI_CODING_AGENT_DIR: piDir, CODEX_HOME: path.join(root, 'no-codex-home') };
+  // A copy of process.env is a plain object: on Windows its key is `Path`, no longer matched case-insensitively.
+  const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+  const agentEnv = { ...process.env, [pathKey]: `${bin}${path.delimiter}${process.env[pathKey] ?? ''}`, PI_CODING_AGENT_DIR: piDir, CODEX_HOME: path.join(root, 'no-codex-home') };
   const adapters: AgentAdapters = new Map([
     ['claude', claudeAdapter()],
     ['codex', codexAdapter()],
@@ -1234,7 +1236,9 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
         if (k.kind !== 'codex') await eventually(async () => ['idle', 'review'].includes(await attention()));
         await type('stop');
         if (k.spends) assert.equal((await eventually(() => (h.coordinator.sessions.record(s.id)?.spend?.usd ?? 0) > 0.02 && h.coordinator.sessions.record(s.id)!.spend)).usd, 0.025, 'the earlier run is added');
-        assert.deepEqual(h.coordinator.sessions.record(s.id)?.conversationRef, record, 'the same conversation');
+        // pi's session file comes back canonical (macOS /var is /private/var): the same file.
+        const same = (ref: { value: string } | undefined) => (k.kind === 'pi' && ref !== undefined ? realpathSync.native(ref.value) : ref?.value);
+        assert.equal(same(h.coordinator.sessions.record(s.id)?.conversationRef), same(record), 'the same conversation');
       } finally {
         await h.close();
       }
