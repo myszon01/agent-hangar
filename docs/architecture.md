@@ -330,7 +330,9 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
   never gets a request.
 - **Framing**: length-prefixed frames: 4-byte big-endian length, 1-byte type (`0x01` JSON, `0x02` binary
   output), payload. Max frame 1 MiB; until the handshake completes, 4 KiB. At most 8 connections can be in the
-  handshake at once; more are closed at once. The decoder copies each byte once, so a frame sent in tiny pieces
+  handshake at once; a new one closes the oldest pending one, so silent peers can't lock the coordinator out.
+  The client retries a handshake the host closed or didn't finish, with backoff for up to 5 s, and gives each
+  request 30 s to be answered. The decoder copies each byte once, so a frame sent in tiny pieces
   costs linear time.
 - **Handshake (challenge-response)**: on connect the host sends `{"t":"challenge","protocol":…,"hostNonce":Nh}`.
   The client answers `{"t":"hello","role":"coordinator","clientNonce":Nc,"proof":P("coordinator")}`. The host
@@ -346,7 +348,9 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
   - A coordinator speaks the current host protocol **and the previous major version**. It keeps talking to an
     older host that still has sessions, but launches new sessions only in a host of the current version.
   - An older host is **drained**: it accepts no new spawns, keeps serving its sessions until they all exit, then
-    shuts itself down. Several hosts can therefore run at once, one per protocol version, each with its own
+    shuts itself down. "All exit" means every session has exited *and been forgotten*, so the coordinator has
+    recorded each exit code before the host goes; a drained host with exited sessions nobody forgot stays up,
+    holding no processes. Several hosts can therefore run at once, one per protocol version, each with its own
     endpoint (`host-v1.sock`, `host-v2.sock`; pipe names likewise).
   - A host older than the previous major version is shown as "needs the older Agent Hangar to view"; its
     sessions keep running and are never killed by the newer coordinator.
@@ -354,12 +358,15 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
     so an upgraded npm package doesn't change code under a running host.
 - **Requests** (JSON `{"t":"req","id":n,"op":…}`, answered by `{"t":"res","id":n,"ok":…}`): `spawn`
   (`{argv, cwd, env, cols, rows}`: an absolute cwd, the full environment, no shell), `list`, `write`, `resize`,
-  `kill`, `attach` (`{hostId, fromOffset}`), `detach`, and `forget` (drop an exited session's record and buffer).
+  `kill`, `attach` (`{hostId, fromOffset}`), `detach`, `forget` (drop an exited session's record and buffer),
+  `info` (protocol, installed copy id, instance ID, PID, whether it is draining, session counts) and `drain`.
   `kill` returns at once and runs the escalation of [4.3](#43-close-stop-resume); its outcome is the `exit`
   event. `attach` answers `{startOffset, endOffset, gap}` and then replays the buffer from `startOffset` as
   `data` frames, followed by live output. Errors carry a code: `unknown_session`, `not_running`,
   `spawn_failed`, `draining`, `too_many_sessions`, `backend_unavailable`, `internal`. A request that doesn't
-  validate has no trustworthy ID to answer, so the host closes the connection.
+  validate but carries a usable ID is answered with `bad_request` (the connection and its subscriptions stay);
+  one with no usable ID closes the connection. An exception while handling a connection closes that
+  connection only.
 - **Events**: `data` (binary frame: 1-byte host ID length, host ID, 8-byte big-endian offset, bytes, in chunks of
   at most 64 KiB), `exit` (`hostId`, `exitCode`, `signal`; sent to every connection, not only subscribers),
   `dropped` (a slow subscriber was unsubscribed, below), and later `bell` / `osc-notify` (fallback attention,
@@ -924,13 +931,35 @@ any other value is dropped (remote access is v0.2).
 `npx agent-hangar` runs from npm's cache, which can be cleaned or replaced at any time. Anything a *running*
 session depends on is therefore copied out of it on start:
 
-- `<state>/versions/<version>/` holds `notify.js`, `decide.js`, the host entry and its bundled dependencies
+- `<state>/versions/<id>/` holds `notify.js`, `decide.js`, the host entry and its bundled dependencies
   (node-pty's prebuilt binary for this platform included), written once per version, read-only afterwards,
-  verified by a content hash recorded next to it.
+  verified by a content hash recorded next to it. `<id>` is `<package version>-<16 hex of the hash>`, so two
+  builds of one version (a development checkout) never share a directory. The hash is SHA-256 over every file's
+  path, size, executable bit and bytes (a spawn-helper that lost `+x` doesn't verify); `<id>.json` next to the
+  directory records it. A copy is written to a temporary directory, checked against its source, renamed into
+  place and made read-only, directories included (0555), so nobody sees a half-written copy; one that no longer
+  verifies is replaced, never used (`src/platform/versions.ts`).
+- A copy holds `host/`, `platform/` and `protocol/` from `dist` and the PTY module (its `lib/` and the binary
+  for this platform and architecture only), never the CLI or the coordinator.
 - Hook config files and the host are started from that copy. The Node binary path is recorded too; if it
   disappears (e.g. an nvm switch), `doctor` and the session view say "hooks broken" and offer Restart.
-- A version directory is deleted only when no session, host or hook config refers to it (reference list in
-  `<state>/versions/refs.json`), so an upgrade never pulls code out from under a live session.
+- The host is started as `node <copy>/host/entry.js --state … --runtime … --config … --version-id <id>`, with
+  the coordinator's resolved directories (never re-derived in the detached process), a minimal environment
+  (`PATH`, home, temp and locale; no tokens), no stdin, and its output appended to `<state>/logs/host-v1.log`
+  (`src/host/launch.ts`; the log is 0600 and rotates to `.1` past 10 MiB). It is ready when a handshake with the
+  host secret succeeds; an early exit or a timeout is an error naming the log, unless another host won the race
+  for the endpoint, which is then used. An endpoint already served by a host that proves the secret is used,
+  unless it is draining (it takes no new sessions, so the start is refused until it exits); its `info.versionId`
+  tells the caller which copy it runs.
+- A version directory is deleted only when all of these hold, so an upgrade never pulls code out from under a
+  live session: no session, host or hook config refers to it in `<state>/versions/refs.json`; no live host
+  reports it in `info` (`collectUnusedCopies`); and it was neither installed nor last referenced in the past
+  24 h. Any doubt deletes nothing: a refs.json entry that doesn't validate, or a missing refs.json while copies
+  exist, is damage. Every deletion is logged. Writes to refs.json, installs and collection run under
+  `refs.lock` (created exclusively, holding the PID; a lock whose process is gone, or older than 5 minutes, is
+  taken over), so concurrent coordinators don't lose references. Removal never follows a symlink.
+- On Windows, the host is a process of the user's logon session: logging off ends it and its sessions. (Sleep
+  and locking the screen don't.)
 - The coordinator itself may run from the npx cache: restarting it is safe ([7](#7-reconnect-and-resync)).
 
 ## 9. Packs (Hangar Crew)
@@ -1150,8 +1179,11 @@ Small PRs, each green on all three OSes, each merged by the Founder:
   - **3a**: host protocol v1 (framing, handshake, requests), the `HostBackend` interface and the pty backend
     (exact pins and `npm-shrinkwrap.json`), ring buffer, IPC endpoints and runtime-directory checks per OS, the
     host secret, the checked group kill, `agent-hangar host`, and native tests on all three OSes.
-  - **3b**: installed copies ([8.4](#84-installed-copies-and-upgrades)), starting the host detached from them,
-    and the upgrade path: a coordinator speaking the previous major version, draining an older host.
+  - **3b**: installed copies ([8.4](#84-installed-copies-and-upgrades)) with their reference list and
+    collection, starting the host detached from a copy, and the host side of upgrades (`info`, `drain`, shutting
+    down once drained). The coordinator side (talking to the previous major's endpoint, deciding when to drain,
+    keeping refs current) lands with the coordinator in step 4; there is no previous major to talk to before
+    `host.v2` exists.
 - **4. Coordinator core**: HTTP server, auth (launch code, credential exchange, Host/Origin checks), discovery, launch/stop/close with
   a fake agent, persistence, adoption.
 - **5. Claude Code end to end** (pulled forward): adapter, `notify`, hook ingress and inbox for one agent, with a

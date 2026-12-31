@@ -19,8 +19,10 @@ import {
   makeId,
   parseHello,
   parseHostRequest,
+  requestIdOf,
   type AttachResult,
   type HostErrorCode,
+  type HostInfo,
   type HostMessage,
   type HostRequest,
   type HostSessionInfo,
@@ -42,6 +44,13 @@ export interface HostServerOptions {
   log?: (line: string) => void;
   /** How long a subscriber may stay behind before it is dropped (HOST_LIMITS.slowSubscriberMs; tests shorten it). */
   slowSubscriberMs?: number;
+  /** The installed copy this host runs from (section 8.4), reported by `info`. */
+  versionId?: string;
+  /**
+   * Called once when the host is draining and holds no sessions (every session exited and was forgotten): an
+   * older host replaced by a newer one then shuts itself down (section 5.1).
+   */
+  onDrained?: () => void;
 }
 
 interface Session {
@@ -88,6 +97,7 @@ export class HostServer {
   readonly #connections = new Set<Connection>();
   #server: Server | undefined;
   #draining = false;
+  #drainedReported = false;
 
   constructor(options: HostServerOptions) {
     this.#options = {
@@ -98,6 +108,8 @@ export class HostServer {
       now: Date.now,
       log: () => {},
       slowSubscriberMs: HOST_LIMITS.slowSubscriberMs,
+      versionId: 'unversioned',
+      onDrained: () => {},
       ...options,
     };
   }
@@ -108,7 +120,21 @@ export class HostServer {
 
   /** Stop accepting spawns (an older host being replaced, section 5.1); existing sessions keep running. */
   drain(): void {
+    if (!this.#draining) this.#options.log(`draining: ${this.#sessions.size} session(s) left`);
     this.#draining = true;
+    this.#checkDrained();
+  }
+
+  get draining(): boolean {
+    return this.#draining;
+  }
+
+  #checkDrained(): void {
+    if (!this.#draining || this.#drainedReported || this.#sessions.size > 0) return;
+    this.#drainedReported = true;
+    this.#options.log('drained: no sessions left');
+    // After the current response is written.
+    setImmediate(() => this.#options.onDrained());
   }
 
   /**
@@ -155,12 +181,10 @@ export class HostServer {
   // Connections and the handshake
 
   #accept(socket: Socket): void {
-    // Few handshakes at a time: an unauthenticated peer can only cost a small, bounded amount.
-    const pending = [...this.#connections].filter((c) => !c.authed).length;
-    if (pending >= HOST_LIMITS.maxPendingHandshakes) {
-      socket.destroy();
-      return;
-    }
+    // Few handshakes at a time: an unauthenticated peer can only cost a small, bounded amount. The oldest pending
+    // one is closed to make room, so silent peers can delay the coordinator by one connect, not lock it out.
+    const pending = [...this.#connections].filter((c) => !c.authed);
+    if (pending.length >= HOST_LIMITS.maxPendingHandshakes) pending[0]!.socket.destroy();
     const conn: Connection = { socket, authed: false, subscriptions: new Set() };
     this.#connections.add(conn);
     const decoder = new FrameDecoder(HOST_LIMITS.maxHandshakeFrameBytes);
@@ -175,6 +199,23 @@ export class HostServer {
     this.#send(conn, { t: 'challenge', protocol: HOST_PROTOCOL, hostNonce });
 
     socket.on('data', (chunk: Buffer) => {
+      try {
+        this.#onSocketData(conn, decoder, hostNonce, timer, chunk);
+      } catch (error) {
+        // A bug in one connection's handling closes that connection only.
+        try {
+          this.#options.log(`error handling a connection (closed): ${error instanceof Error ? error.message : String(error)}`);
+        } catch {
+          // Logging failed too; closing is still right.
+        }
+        socket.destroy();
+      }
+    });
+  }
+
+  #onSocketData(conn: Connection, decoder: FrameDecoder, hostNonce: string, timer: ReturnType<typeof setTimeout>, chunk: Buffer): void {
+    const socket = conn.socket;
+    {
       const decoded = decoder.push(chunk);
       if (!decoded.ok) {
         socket.destroy();
@@ -203,7 +244,7 @@ export class HostServer {
         }
         this.#onRequest(conn, frame.payload);
       }
-    });
+    }
   }
 
   #forgetConnection(conn: Connection): void {
@@ -240,7 +281,13 @@ export class HostServer {
   #onRequest(conn: Connection, payload: Uint8Array): void {
     const parsed = parseHostRequest(payload);
     if (!parsed.ok) {
-      // A request we can't parse has no trustworthy ID to answer; the protocol is broken, so close.
+      const id = requestIdOf(payload);
+      if (id !== undefined) {
+        // A well-formed request with bad arguments: answer it and keep the connection and its subscriptions.
+        this.#send(conn, { t: 'res', id, ok: false, error: { code: 'bad_request', message: parsed.reason } });
+        return;
+      }
+      // No trustworthy ID to answer: the protocol is broken, so close.
       this.#options.log(`bad request (${parsed.reason}); connection closed`);
       conn.socket.destroy();
       return;
@@ -279,6 +326,19 @@ export class HostServer {
         return this.#spawn(request);
       case 'list':
         return [...this.#sessions.values()].map((s) => ({ ...s.info, endOffset: s.ring.endOffset }));
+      case 'info':
+        return {
+          protocol: HOST_PROTOCOL,
+          versionId: this.#options.versionId,
+          instanceId: this.instanceId,
+          pid: process.pid,
+          draining: this.#draining,
+          sessions: this.#sessions.size,
+          running: [...this.#sessions.values()].filter((s) => s.info.running).length,
+        } satisfies HostInfo;
+      case 'drain':
+        this.drain();
+        return null;
       case 'write':
         this.#running(request.hostId).proc.write(request.data);
         return null;
@@ -399,6 +459,7 @@ export class HostServer {
     for (const sub of session.subscribers) sub.subscriptions.delete(session.hostId);
     session.subscribers.clear();
     this.#sessions.delete(session.hostId);
+    this.#checkDrained();
   }
 
   /** Keeps at most maxExitedSessions exited records (and their buffers); the oldest go first. */

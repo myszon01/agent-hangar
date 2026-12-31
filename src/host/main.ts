@@ -11,6 +11,8 @@ import { HostServer, isListening } from './server.ts';
 
 export interface HostCommandIo {
   log: (line: string) => void;
+  /** The installed copy this host runs from (section 8.4); omitted when run by hand. */
+  versionId?: string;
 }
 
 export async function runHost(paths: HangarPaths, io: HostCommandIo): Promise<number> {
@@ -26,17 +28,28 @@ export async function runHost(paths: HangarPaths, io: HostCommandIo): Promise<nu
   process.on('uncaughtException', (error) => log(`uncaught exception (host kept running): ${error.stack ?? error.message}`));
   process.on('unhandledRejection', (reason) => log(`unhandled rejection (host kept running): ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}`));
   const secret = loadOrCreateHostSecret(paths);
-  const server = new HostServer({ backend: ptyBackend, secret, log });
-  await server.listen(endpoint);
-  log(`listening (protocol v1, instance ${server.instanceId})`);
-  await new Promise<void>((resolve) => {
-    const stop = (signal: string) => {
-      log(`${signal}: terminating ${server.sessionCount} session(s)`);
-      resolve();
-    };
-    process.once('SIGINT', () => stop('SIGINT'));
-    process.once('SIGTERM', () => stop('SIGTERM'));
+  let drained!: () => void;
+  const whenDrained = new Promise<void>((resolve) => (drained = resolve));
+  const server = new HostServer({
+    backend: ptyBackend,
+    secret,
+    log,
+    onDrained: () => drained(),
+    ...(io.versionId !== undefined && { versionId: io.versionId }),
   });
+  await server.listen(endpoint);
+  log(`listening (protocol v1, instance ${server.instanceId}, pid ${process.pid}, copy ${io.versionId ?? 'unversioned'})`);
+  await Promise.race([
+    whenDrained,
+    new Promise<void>((resolve) => {
+      const stop = (signal: string) => {
+        log(`${signal}: terminating ${server.sessionCount} session(s)`);
+        resolve();
+      };
+      process.once('SIGINT', () => stop('SIGINT'));
+      process.once('SIGTERM', () => stop('SIGTERM'));
+    }),
+  ]);
   await server.shutdown();
   log('stopped');
   return 0;
