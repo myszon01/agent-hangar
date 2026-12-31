@@ -76,7 +76,10 @@ export const PROOF_PATTERN = /^[0-9a-f]{64}$/;
 export const CONTROL_LIMITS = { challengeTtlMs: 30_000 } as const;
 
 /** The HMAC input of each side's proof; the role and the nonce order keep the two from being swapped. */
-export function controlProofInput(role: 'coordinator' | 'cli' | 'nonce', first: string, second: string, port: number): string {
+/** What a CLI proof authorizes: `cli` mints a launch code, `cli-stop` stops the coordinator. */
+export type ControlRole = 'coordinator' | 'cli' | 'cli-stop' | 'nonce';
+
+export function controlProofInput(role: ControlRole, first: string, second: string, port: number): string {
   return `${CONTROL_PROTOCOL}\0${role}\0${first}\0${second}\0${port}`;
 }
 
@@ -122,6 +125,23 @@ export function parseLaunchCodeRequest(body: unknown): LaunchCodeRequest | undef
   if (typeof proof !== 'string' || !PROOF_PATTERN.test(proof)) return undefined;
   if (launcher !== undefined && (typeof launcher !== 'string' || !LAUNCHER_FILE_PATTERN.test(launcher))) return undefined;
   return { clientNonce, serverNonce, proof, ...(launcher !== undefined && { launcher }) };
+}
+
+/** `POST /api/control/stop`: the CLI's control handshake, and whether to revoke every dashboard credential. */
+export interface StopRequest {
+  clientNonce: string;
+  serverNonce: string;
+  proof: string;
+  logout: boolean;
+}
+
+export function parseStopRequest(body: unknown): StopRequest | undefined {
+  if (!isRecord(body)) return undefined;
+  for (const key of Object.keys(body)) if (!['clientNonce', 'serverNonce', 'proof', 'logout'].includes(key)) return undefined;
+  const { clientNonce, serverNonce, proof, logout } = body;
+  if (typeof clientNonce !== 'string' || !NONCE_PATTERN.test(clientNonce) || typeof serverNonce !== 'string' || !SERVER_NONCE_PATTERN.test(serverNonce)) return undefined;
+  if (typeof proof !== 'string' || !PROOF_PATTERN.test(proof) || (logout !== undefined && typeof logout !== 'boolean')) return undefined;
+  return { clientNonce, serverNonce, proof, logout: logout === true };
 }
 
 export interface ExchangeResponse {

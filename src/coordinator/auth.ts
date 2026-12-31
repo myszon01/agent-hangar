@@ -14,7 +14,7 @@
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
-import { CONTROL_LIMITS, HTTP_LIMITS, controlProofInput } from '../protocol/http.ts';
+import { CONTROL_LIMITS, HTTP_LIMITS, controlProofInput, type ControlRole } from '../protocol/http.ts';
 import { isIsoTime, isRecord, parseJsonStrict } from '../protocol/json.ts';
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -207,7 +207,7 @@ export class CredentialStore {
   }
 }
 
-export function controlProof(secret: Buffer, role: 'coordinator' | 'cli' | 'nonce', first: string, second: string, port: number): string {
+export function controlProof(secret: Buffer, role: ControlRole, first: string, second: string, port: number): string {
   return createHmac('sha256', secret).update(controlProofInput(role, first, second, port)).digest('hex');
 }
 
@@ -246,14 +246,14 @@ export class ControlChallenges {
    * Whether the CLI's proof is right, for a server nonce this coordinator issued for that client nonce and port
    * in the last 30 s, and not redeemed before. A valid proof redeems the nonce, in the same synchronous step.
    */
-  accept(request: { clientNonce: string; serverNonce: string; proof: string }, port: number): boolean {
+  accept(request: { clientNonce: string; serverNonce: string; proof: string }, port: number, role: 'cli' | 'cli-stop' = 'cli'): boolean {
     const { clientNonce, serverNonce, proof } = request;
     const stamp = serverNonce.slice(0, 28);
     const issuedAt = Number.parseInt(stamp.slice(0, 12), 16);
     const age = this.#now() - issuedAt;
     if (!(age >= 0 && age < CONTROL_LIMITS.challengeTtlMs)) return false;
     if (!proofsEqual(serverNonce.slice(28), controlProof(this.#secret, 'nonce', stamp, clientNonce, port))) return false;
-    if (!proofsEqual(proof, controlProof(this.#secret, 'cli', serverNonce, clientNonce, port))) return false;
+    if (!proofsEqual(proof, controlProof(this.#secret, role, serverNonce, clientNonce, port))) return false;
     this.#prune();
     if (this.#used.has(serverNonce)) return false;
     this.#used.set(serverNonce, issuedAt + CONTROL_LIMITS.challengeTtlMs);

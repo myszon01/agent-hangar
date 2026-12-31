@@ -1,12 +1,17 @@
 /**
- * Starting the coordinator (docs/architecture.md, section 4.1). This slice (step 4a) brings up the HTTP server,
- * authentication, discovery and the event log; the session registry, launch and adoption come in step 4b.
+ * Starting the coordinator (docs/architecture.md, section 4.1).
  *
  * 1. Settings: defaults → `config/settings.json` → flags.
  * 2. The control secret (`tokens/control`) and the persisted credential hashes are loaded.
- * 3. Leftover launcher pages are swept.
+ * 3. Leftover launcher pages are swept; `sessions.json` and `groups.json` are loaded.
  * 4. It binds the configured loopback address and port (4317), falling back to an OS-chosen port if taken.
  * 5. It writes `coordinator.json`, and removes it again on close if it is still ours.
+ * 6. In the background it connects to the session host (starting it from this package's installed copy if
+ *    nothing answers), adopts what the host still runs, then tidies unused copies. A coordinator that can't reach
+ *    the host still serves; launches answer `host_unavailable` and the link keeps retrying.
+ *
+ * Stopping the coordinator (`agent-hangar stop`, SIGINT, SIGTERM) never stops sessions: they keep running in
+ * the host and the next coordinator adopts them.
  */
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -23,6 +28,9 @@ import { removeDiscovery, writeDiscovery } from './discovery.ts';
 import { EventLog } from './events.ts';
 import { removeLauncherPage, sweepLauncherPages } from './launcher.ts';
 import { CoordinatorServer } from './server.ts';
+import type { AgentAdapters } from '../agents/adapter.ts';
+import { HostLink, HostNotRunningError, defaultHostConnector, tidyCopies, type HostConnector } from './hosts.ts';
+import { SessionManager } from './sessions.ts';
 
 export interface CoordinatorOptions {
   version: string;
@@ -30,6 +38,14 @@ export interface CoordinatorOptions {
   /** CLI flags, the last settings layer. */
   flags?: SettingsLayer;
   dev?: boolean;
+  /** Agent adapters (none until step 5; tests register a fake). */
+  adapters?: AgentAdapters;
+  /** How to reach the session host (default: this package's installed copy). */
+  hostConnector?: HostConnector;
+  /** Where the installed copy's files come from, for the default connector (tests: the checkout's src/). */
+  distRoot?: string;
+  /** The environment agents inherit. */
+  agentEnv?: NodeJS.ProcessEnv;
 }
 
 export interface RunningCoordinator {
@@ -37,6 +53,10 @@ export interface RunningCoordinator {
   host: Settings['bind']['host'];
   port: number;
   settings: Settings;
+  sessions: SessionManager;
+  hosts: HostLink;
+  /** Resolves when `agent-hangar stop` asked this coordinator to stop. */
+  stopRequested: Promise<{ logout: boolean }>;
   close(): Promise<void>;
 }
 
@@ -69,7 +89,25 @@ export async function startCoordinator(paths: HangarPaths, options: CoordinatorO
 
   const events = new EventLog(instanceId);
   const codes = new LaunchCodes();
+  const hosts = new HostLink({
+    connect: options.hostConnector ?? defaultHostConnector(paths, { version: options.version, log, ...(options.distRoot !== undefined && { distRoot: options.distRoot }) }),
+    log,
+  });
+  const sessions = new SessionManager({
+    paths,
+    events,
+    hosts,
+    adapters: options.adapters ?? new Map(),
+    maxSessions: settings.maxSessions,
+    log,
+    ...(options.agentEnv !== undefined && { env: options.agentEnv }),
+  });
+  sessions.load();
+  let requestStop!: (value: { logout: boolean }) => void;
+  const stopRequested = new Promise<{ logout: boolean }>((resolve) => (requestStop = resolve));
   const server = new CoordinatorServer({
+    sessions,
+    onStop: (value) => requestStop(value),
     version: options.version,
     events,
     codes,
@@ -81,6 +119,11 @@ export async function startCoordinator(paths: HangarPaths, options: CoordinatorO
       instanceId,
       capabilities: [...HTTP_CAPABILITIES],
       settings: { terminal: { ...settings.terminal }, maxSessions: settings.maxSessions },
+      sessions: sessions.views(),
+      groups: sessions.groups,
+      sidebar: sessions.sidebar(),
+      unknownSessions: sessions.unknownSessions.length,
+      host: hosts.current === undefined ? { connected: false } : { connected: true, versionId: hosts.current.info.versionId },
       eventsSeq: events.seq,
     }),
     ...(options.dev === true && { dev: true }),
@@ -110,17 +153,33 @@ export async function startCoordinator(paths: HangarPaths, options: CoordinatorO
   });
   log(`listening on ${settings.bind.host === '::1' ? '[::1]' : settings.bind.host}:${port} (instance ${instanceId}, pid ${process.pid})`);
 
+  let tidied = false;
+  hosts.on('connected', (host) => {
+    if (tidied) return;
+    tidied = true;
+    void tidyCopies(paths, host.info.instanceId, log);
+  });
+  // Adopt the sessions of a host that is already running; one is started only when a session needs it.
+  hosts.ensure(false).catch((error: unknown) => {
+    if (!(error instanceof HostNotRunningError)) log(error instanceof Error ? error.message : String(error));
+  });
+
   let closed = false;
   return {
     instanceId,
     host: settings.bind.host,
     port,
     settings,
+    sessions,
+    hosts,
+    stopRequested,
     async close() {
       if (closed) return;
       closed = true;
       codes.clear();
       await server.close();
+      hosts.close();
+      await sessions.flush();
       await credentials.flush();
       removeDiscovery(paths, instanceId);
       log('stopped');
@@ -139,6 +198,10 @@ export async function runCoordinator(paths: HangarPaths, options: CoordinatorOpt
     };
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
+    void coordinator.stopRequested.then(({ logout }) => {
+      options.log(`stop requested${logout ? ' (all dashboard credentials revoked)' : ''}; sessions keep running in the host`);
+      resolve();
+    });
   });
   await coordinator.close();
   return 0;

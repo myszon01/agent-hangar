@@ -136,3 +136,23 @@ export async function openDashboard(
   if (!opened) removeLauncherPage(paths.runtime, launcher);
   return { url, opened };
 }
+
+/**
+ * `agent-hangar stop [--logout]`: the control handshake with the `cli-stop` proof, then waits until the
+ * coordinator has removed its discovery file (it does so last), for up to 10 s.
+ */
+export async function stopCoordinator(paths: HangarPaths, coordinator: VerifiedCoordinator, options: { logout: boolean }): Promise<void> {
+  const { discovery, clientNonce, serverNonce } = coordinator;
+  const url = dashboardUrl(discovery);
+  const secret = loadOrCreateSecret(paths, 'control');
+  const proof = controlProof(secret, 'cli-stop', serverNonce, clientNonce, discovery.port);
+  const answer = await withRetry(() => post(`${url}api/control/stop`, { clientNonce, serverNonce, proof, logout: options.logout }));
+  if (answer === undefined) throw new DashboardOpenError(UNREACHABLE.replace('%PID%', String(discovery.pid)));
+  if (answer.status !== 200) throw new DashboardOpenError(`the coordinator at ${url} refused to stop (HTTP ${answer.status})`);
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (readDiscovery(paths)?.instanceId !== discovery.instanceId) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new DashboardOpenError(`the coordinator (pid ${discovery.pid}) said it would stop but is still running`);
+}

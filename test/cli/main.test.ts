@@ -102,17 +102,35 @@ describe('agent-hangar start and open', () => {
       assert.equal(second.code, 0);
       assert.match(second.out, /already running/);
 
+      // `stop` works the same on every OS (it doesn't rely on a signal handler).
       const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
-      child.kill('SIGTERM');
-      const code = await exited;
-      if (process.platform !== 'win32') {
-        // Windows has no SIGTERM handler to run: the process is just ended.
-        assert.equal(code, 0);
-        assert.ok(!existsSync(join(home, 'state', 'coordinator.json')));
-      }
+      const stopped = await open(['stop', '--logout']);
+      assert.equal(stopped.code, 0, stopped.err);
+      assert.match(stopped.out, /Stopped the coordinator .* signed out every dashboard\. Sessions keep running/);
+      assert.equal(await exited, 0);
+      assert.ok(!existsSync(join(home, 'state', 'coordinator.json')));
+      assert.match((await open(['stop'])).out, /No coordinator is running/);
+      assert.equal((await open(['stop', '--bogus'])).code, 2);
       const after = await open(['open', '--print']);
       assert.equal(after.code, 1);
       assert.match(after.err, /no coordinator is running/);
+
+      // A signal stops it cleanly too (Windows has no SIGTERM handler to run: the process is just ended).
+      const again = spawn(process.execPath, [main, 'start', '--no-open', '--port', '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let againOut = '';
+      again.stdout.on('data', (d) => (againOut += d));
+      again.stderr.resume();
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`no start line: ${againOut}`)), 20_000);
+        again.stdout.on('data', () => /running at/.test(againOut) && (clearTimeout(timer), resolve()));
+      });
+      const againExited = new Promise<number | null>((resolve) => again.once('exit', resolve));
+      again.kill('SIGTERM');
+      const code = await againExited;
+      if (process.platform !== 'win32') {
+        assert.equal(code, 0);
+        assert.ok(!existsSync(join(home, 'state', 'coordinator.json')));
+      }
     } finally {
       child.kill('SIGKILL');
       rmSync(home, { recursive: true, force: true });

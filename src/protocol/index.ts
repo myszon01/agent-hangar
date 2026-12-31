@@ -11,3 +11,4 @@ export * from './storage.ts';
 export * from './events.ts';
 export * from './host.ts';
 export * from './http.ts';
+export * from './api.ts';

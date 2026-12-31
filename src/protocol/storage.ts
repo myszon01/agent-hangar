@@ -94,8 +94,9 @@ export function sanitizeSessionRecord(raw: unknown): SessionRecord | undefined {
   if (isGroupId(raw.groupId)) record.groupId = raw.groupId;
   if (isSessionColour(raw.colour)) record.colour = raw.colour;
   if (isSessionId(raw.recreatedFromId)) record.recreatedFromId = raw.recreatedFromId;
-  if (isRecord(raw.hostTarget) && raw.hostTarget.backend === 'pty' && isHostId(raw.hostTarget.hostId) && typeof raw.hostTarget.ptyId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.hostTarget.ptyId)) {
-    record.hostTarget = { backend: 'pty', hostId: raw.hostTarget.hostId, ptyId: raw.hostTarget.ptyId };
+  const major = isRecord(raw.hostTarget) ? raw.hostTarget.hostMajor : undefined;
+  if (isRecord(raw.hostTarget) && raw.hostTarget.backend === 'pty' && isHostId(raw.hostTarget.hostId) && typeof major === 'number' && Number.isInteger(major) && major >= 1 && major <= 99) {
+    record.hostTarget = { backend: 'pty', hostId: raw.hostTarget.hostId, hostMajor: major };
   }
   // The conversation reference is only shape-checked here; adapters validate it again at resume time (6.11).
   if (isRecord(raw.conversationRef) && isAgentKind(raw.conversationRef.kind) && typeof raw.conversationRef.value === 'string' && raw.conversationRef.value.length > 0 && raw.conversationRef.value.length <= SESSION_LIMITS.maxPathChars && !raw.conversationRef.value.startsWith('-')) {

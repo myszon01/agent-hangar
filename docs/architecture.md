@@ -84,7 +84,7 @@ One npm bin with subcommands:
 | `agent-hangar host` | Runs the session host daemon (normally started by the coordinator, detached). |
 | `agent-hangar open` | Mints a one-time launch code and opens the dashboard in a new tab ([5.6](#56-dashboard-authentication)). |
 | `agent-hangar status` | Reads the discovery file and reports whether the coordinator and host are up. |
-| `agent-hangar stop` | Stops the coordinator; with `--all`, also asks the host to end every session (confirmation required). |
+| `agent-hangar stop` | Stops the coordinator; sessions keep running in the host and the next coordinator adopts them. `--logout` also revokes every dashboard credential. (`--all`, which also ends every session after a confirmation, is not in v0.1 yet.) |
 | `agent-hangar doctor` | Checks node-pty loads, agents are on PATH and their versions, state directory permissions. |
 
 The CLI starts fast: `notify` must not load the coordinator, React, or node-pty. It is a separate entry module
@@ -224,7 +224,7 @@ Kept separate on purpose (from the brief):
 | Identity | Example | Who sees it |
 |---|---|---|
 | Session ID | `s_01JH…` (ULID) | Everyone; the stable dashboard identity |
-| Host target | `{ backend: 'pty', hostId: 'h_…' }` or `{ backend: 'tmux', socket, session }` | Coordinator and host only |
+| Host target | `{ backend: 'pty', hostId: 'h_…', hostMajor: 1 }` or `{ backend: 'tmux', socket, session }` | Coordinator and host only |
 | Conversation reference | Claude session ID, Codex thread ID, OpenCode session ID, pi session file | Coordinator only (used for resume); the SPA gets `resumable: true` |
 | Group ID / automatic bucket | `g_…` / git common dir, or canonical cwd outside a repository | Everyone |
 | Hook token | 32 random bytes, base64url | Agent process env and coordinator memory only |
@@ -245,12 +245,16 @@ does not leak it.
    protocol version, it opens the dashboard and exits.
 2. Otherwise it binds `127.0.0.1` on the persisted port (default 4317), falling back to an OS-chosen port if
    taken (the dashboard origin then changes; server-side groups make that harmless).
-3. It connects to the host endpoint; if nothing answers, it starts `agent-hangar host` detached and retries
-   with backoff for up to 5 s.
+3. It connects to the host endpoint if a host is already running there. If nothing answers, it starts no host
+   yet: the first launch or resume starts `agent-hangar host` detached from the installed copy and waits for its
+   handshake. So a coordinator that only shows the dashboard leaves no daemon behind. A lost connection is
+   retried with backoff (250 ms up to 5 s); a host that has gone takes its sessions with it, and the next launch
+   starts a new one (`src/coordinator/hosts.ts`).
 4. It runs **adoption**: `host.list()` returns live sessions; each is matched to persisted metadata by host ID.
    Live sessions with metadata are re-registered; live sessions without metadata are shown as "unknown
    session" (adoptable, never killed automatically); metadata without a live session becomes a dead session
-   that can be resumed.
+   that can be resumed. A session that ended while no coordinator watched gets its exit recorded, and the host
+   is then told to `forget` it (`src/coordinator/sessions.ts`).
 5. It writes `coordinator.json` atomically, mints a **one-time launch code** with the control secret, writes it
    into a `0600` launcher file and opens that file, never a code-bearing URL ([5.6](#56-dashboard-authentication)).
    It prints only the plain `http://127.0.0.1:<port>/` URL, with no code.
@@ -258,7 +262,7 @@ does not leak it.
 ### 4.2 Launch
 
 ```txt
-POST /api/sessions {kind, cwd, name?, groupId?, args?}
+POST /api/sessions {kind, cwd, name?, groupId?, cols?, rows?}
  → validate (types, lengths, kind allowlist)
  → canonicalise cwd (realpath.native; must exist and be a directory)
  → adapter.detect(): resolve executable on PATH (PATHEXT on Windows), cache version
@@ -269,7 +273,10 @@ POST /api/sessions {kind, cwd, name?, groupId?, args?}
 ```
 
 Errors are returned as `{error: {code, message}}` with an actionable message (`agent_not_found`,
-`cwd_not_found`, `spawn_failed`), and nothing is registered.
+`cwd_not_found`, `unknown_group`, `too_many_sessions`, `host_unavailable`, `spawn_failed`), and nothing is
+registered. The browser can't add arguments: what the agent runs with is the adapter's alone. The agent
+inherits the coordinator's environment without any `AGENT_HANGAR_*` variable, plus `AGENT_HANGAR_SESSION_ID`
+and what the adapter adds. Request bodies are parsed in `src/protocol/api.ts`.
 
 ### 4.3 Close, stop, resume
 
@@ -410,6 +417,7 @@ the hook token instead. Every request must pass the `Host` check (L2). Dashboard
 | `POST /api/sessions/:id/stop` · `/resume` · `/attention/ack` | Lifecycle and attention actions |
 | `DELETE /api/sessions/:id` | Close & remove |
 | `GET /api/inbox` · `POST /api/inbox/:id/resolve` | Inbox and Ready-for-review items; v0.1 resolve accepts only `accepted`/`dismissed` |
+| `POST /api/control/stop` | `agent-hangar stop [--logout]`: the control handshake with its own proof role (`cli-stop`), so a launch-code proof can't stop the coordinator; refused with an `Origin`. `logout` revokes every dashboard credential. Sessions keep running |
 | `GET /api/agents` | Detected agents and versions |
 | `GET /api/fs/dirs?path=&q=` | Launcher directory browsing (directories only, no file contents) |
 | `PUT /api/groups` | Replace the group model with `If-Match: <revision>` |
@@ -1223,7 +1231,13 @@ Small PRs, each green on all three OSes, each merged by the Founder:
     exchange, persisted credential hashes), discovery (`coordinator.json`), launcher pages, the SSE event log, and
     `agent-hangar start` / `open` (`src/coordinator/`, `src/cli/dashboard.ts`).
   - **4b**: the session registry, launch/stop/close with a fake agent, persistence (`sessions.json`,
-    `groups.json`), connecting to the host and adoption, and the coordinator side of upgrades.
+    `groups.json`), connecting to the host and adoption, the coordinator side of upgrades, `agent-hangar stop
+    [--logout]`, and the two flood follow-ups from 4a's review (a stateless challenge nonce; a plain error when
+    the coordinator refuses connections). The coordinator side of upgrades within host protocol v1: a host
+    running another copy is drained and replaced once it has no sessions, and used as is while it has some;
+    each host and session records its copy in `refs.json`, references of hosts that are gone are dropped, and
+    unused copies are collected once a host is connected. Adopting a previous major's endpoint has nothing to
+    adopt until `host.v2` exists (`HOST_MAJORS` in `src/coordinator/hosts.ts`).
 - **5. Claude Code end to end** (pulled forward): adapter, `notify`, hook ingress and inbox for one agent, with a
   terminal WS and a minimal SPA, so the whole path is proven early.
 - **6. Reconnect and resync**: offsets, replay per the spike's choice, gap handling, SSE resume/reset.
@@ -1246,10 +1260,10 @@ Tracked here until each lands in the step named:
 | Hook liveness: no `SessionStart` (or the agent's first event) within N seconds of launch → `unknown` with "hooks may be broken". | 5 |
 | API capability negotiation for a cached, offline PWA: `/api` reports `HTTP_API_VERSION` and capabilities; the client checks before use. | Done in 4a (`/api/health` reports `protocol`; `/api/state`, behind the credential, `capabilities`); the client check lands with the SPA in 5 |
 | The CLI notices when the browser never exchanges the launch code (a confined Snap or Flatpak browser, [5.6](#56-dashboard-authentication)) and suggests `open --print`. 4a always prints that hint instead. | 5 |
-| `agent-hangar stop` and `stop --logout` (revokes every credential; `CredentialStore.revokeAll` exists). | 4b |
+| `agent-hangar stop` and `stop --logout` (revokes every credential; `CredentialStore.revokeAll` exists). | Done in 4b |
 | A version field in the hook-ingress body and in SSE events. | Done in 2 (`src/protocol/events.ts`); used in 5 |
 | A push outbox (queued notifications with retry) for the v0.2 phone app. | v0.2 |
-| A fake agent that emits hooks like a real one, for end-to-end tests. | 4 / 5 |
+| A fake agent that emits hooks like a real one, for end-to-end tests. | Started in 4b (`test/coordinator/fake-adapter.ts`: launch, exit and resume; no hooks yet); hooks in 5 |
 | A browser-level UI test (Playwright against the built SPA); also checks the CSP against xterm.js style injection. | 5 / 8 |
 | Spike: check whether Claude Code subagents share the parent's `session_id` in hook payloads (affects the child-attribution rules in [2.7](#27-where-the-later-services-live)). Needs a logged-in agent; not answerable in 1.5's credential-free CI. | 5 |
 | Record the payloads that need a model turn (Claude `Stop`/`Notification` and the subagent `session_id`; Codex `notify`, OpenCode and pi once they are in scope) as fixtures. **Founder decision (2026-12-30): approved, by hand, under all of these conditions.** (1) A throwaway account used only for this, never the Founder's own login or any company account; the Founder creates it and logs in, and Hangar's agents never handle its credentials, which go nowhere in the repo, logs, Notion or commits. (2) An empty temporary project and synthetic prompts only ("say hi", "create hello.txt"). (3) A scrubber that redacts the real username, home directory, hostnames, absolute paths, emails and model output (`message`, `last_assistant_message`, any transcript text), on top of the temp-dir scrub. (4) A CI check over `test/fixtures` that fails on any remaining absolute path, email, hostname-like string or unscrubbed model text. (5) Fixtures are written only by the extract script, never edited by hand; each fixture's README entry records the agent version, the OS and that it was recorded by hand. The scrubber and the CI check come first, in the step that records (5 or 7). The Founder, or someone they choose, runs the capture on their machine with a short, exact script from that PR and hands back the raw logs for the extract script. | 5 / 7 |
