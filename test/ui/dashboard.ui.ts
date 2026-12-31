@@ -365,6 +365,22 @@ describe('dashboard (browser)', () => {
       assert.ok(!(await terminalText(page)).includes('got lost'), 'keystrokes typed while disconnected never reach the agent');
       assert.equal((await terminalText(page)).split('got before').length, 2, 'the output before the restart is not repeated');
 
+      // A second tab replays the agent's opening terminal queries: neither tab answers them into the agent's input
+      // (only live queries, and only in the tab that owns the terminal, get an answer).
+      const other = await context.newPage();
+      await other.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+      await other.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      await term.click();
+      await page.keyboard.type('probe');
+      await page.keyboard.press('Enter');
+      await shows('got probe');
+      const sessions = path.join(dir.state, 'sessions');
+      const inputs = readdirSync(sessions).flatMap((id) => readdirSync(path.join(sessions, id)).filter((f) => f.startsWith('input-')).map((f) => readFileSync(path.join(sessions, id, f), 'utf8')));
+      const received = inputs.join('').split('\n').filter(Boolean).map((line) => JSON.parse(line) as string).join('');
+      assert.ok(!received.includes('\x1b'), `no terminal replies reached the agent: ${JSON.stringify(received)}`);
+      assert.match(received, /before[\r\n].*after[\r\n].*probe[\r\n]/s);
+      await other.close();
+
       // Stopped, the session keeps its last output: after a reload (a new sign-in), selecting it shows it.
       await page.getByRole('button', { name: 'Stop' }).click();
       await page.getByText(/This session has ended/).waitFor();

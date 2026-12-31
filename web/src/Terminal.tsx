@@ -76,6 +76,29 @@ export function Terminal({ sessionId }: { sessionId: string }) {
 
     let ws: WebSocket | undefined;
     let offset: number | null = null;
+    /**
+     * Terminal queries (where is the cursor, what terminal is this, ...) are answered only by the tab that owns the
+     * terminal, and only for live output: a replay re-runs the agent's old queries, and every tab would answer
+     * them into the agent's input. Between replay-start and the replay being drawn, and in a tab that doesn't
+     * own the size, xterm's automatic replies are swallowed. What the person types is never affected.
+     */
+    let replaying = true;
+    let owner = false;
+    const swallow = () => replaying || !owner;
+    const hooks = [
+      term.parser.registerCsiHandler({ final: 'n' }, swallow), // DSR: cursor position, status
+      term.parser.registerCsiHandler({ prefix: '?', final: 'n' }, swallow),
+      term.parser.registerCsiHandler({ final: 'c' }, swallow), // DA1
+      term.parser.registerCsiHandler({ prefix: '>', final: 'c' }, swallow), // DA2
+      term.parser.registerCsiHandler({ prefix: '=', final: 'c' }, swallow), // DA3
+      term.parser.registerCsiHandler({ intermediates: '$', final: 'p' }, swallow), // DECRQM
+      term.parser.registerCsiHandler({ prefix: '?', intermediates: '$', final: 'p' }, swallow),
+      term.parser.registerCsiHandler({ prefix: '>', final: 'q' }, swallow), // XTVERSION
+      term.parser.registerCsiHandler({ final: 't' }, swallow), // window reports
+      term.parser.registerDcsHandler({ intermediates: '$', final: 'q' }, swallow), // DECRQSS
+      // Colour queries (`?`); setting a colour still works.
+      ...[4, 10, 11, 12, 104].map((id) => term.parser.registerOscHandler(id, (data) => data.includes('?') && swallow())),
+    ];
     let disposed = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
     /** Reconnect attempts since the last hello. */
@@ -137,6 +160,7 @@ export function Terminal({ sessionId }: { sessionId: string }) {
         const message = JSON.parse(event.data) as TerminalServerMessage;
         switch (message.type) {
           case 'hello':
+            owner = message.sizeOwner === true && message.readOnly !== true;
             setStatus('live');
             live = true;
             attempts = 0;
@@ -147,6 +171,7 @@ export function Terminal({ sessionId }: { sessionId: string }) {
             requestAnimationFrame(() => requestAnimationFrame(() => !disposed && sendSize()));
             break;
           case 'replay-start':
+            replaying = true;
             // The server replays from before what this screen holds (it couldn't use our offset): start clean.
             if (offset !== null && message.from < offset) term.reset();
             offset = message.from;
@@ -159,7 +184,14 @@ export function Terminal({ sessionId }: { sessionId: string }) {
             if (typeof message.preamble === 'string' && PREAMBLE_PATTERN.test(message.preamble)) term.write(message.preamble);
             offset = message.to;
             break;
+          case 'replay-end':
+            // Live from here, once xterm has drawn the replay (writes are processed in order).
+            term.write('', () => {
+              replaying = false;
+            });
+            break;
           case 'size':
+            owner = message.sizeOwner === true;
             // Another viewer owns the size: render at its size.
             if (!message.sizeOwner && (term.cols !== message.cols || term.rows !== message.rows)) term.resize(message.cols, message.rows);
             break;
@@ -174,6 +206,7 @@ export function Terminal({ sessionId }: { sessionId: string }) {
       socket.onclose = (event) => {
         if (disposed || ws !== socket) return;
         live = false;
+        replaying = true;
         const retryable = event.code === TERMINAL_CLOSE.restart || event.code === TERMINAL_CLOSE.tryAgain || event.code === 1006;
         setStatus((s) => (s === 'exited' ? s : retryable ? 'reconnecting' : 'closed'));
         if (retryable) {
@@ -216,6 +249,7 @@ export function Terminal({ sessionId }: { sessionId: string }) {
       window.removeEventListener('online', soon);
       document.removeEventListener('visibilitychange', soon);
       input.dispose();
+      for (const hook of hooks) hook.dispose();
       ws?.close();
       term.dispose();
     };

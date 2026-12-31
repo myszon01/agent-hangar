@@ -490,6 +490,14 @@ is from another instance or older than the buffer, the server sends a single `re
   taps "Fit to this screen", which takes ownership until the desktop sends input again.
 - **Read-only**: when the session or global switch is read-only, input frames are dropped and counted, never
   forwarded; the change is announced with a `mode` frame.
+- **Terminal queries in replay** (step 6): output can ask the terminal something (cursor position `CSI 6 n`,
+  device attributes `CSI c`, mode and setting reports, colour queries), and xterm.js answers as input. Only the
+  size owner answers, and only live output: between `replay-start` and the replay being drawn, and in every
+  other viewer, the dashboard swallows those queries, so a new tab or a reconnect never types old answers into
+  the agent. A query sent while no viewer is attached gets no answer (as in a terminal nobody watches).
+- **Other sequences in replay**: replaying a session's output (live or the last output of an ended session)
+  re-runs its OSC sequences too. That is accepted: the title is not shown, an OSC 8 link still asks before it
+  opens, OSC 52 (clipboard) is not loaded, and an ended session takes no input.
 
 ### 5.5 Hook ingress
 

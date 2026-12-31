@@ -5,7 +5,7 @@
 // then one hook per line typed into its terminal: `prompt`, `permission`, `idle` or `stop`.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { setInterval, setTimeout } from 'node:timers';
 import path from 'node:path';
 
@@ -31,19 +31,24 @@ const notify = (event, payload) => {
   const child = spawn(notifyArgv[0], [...notifyArgv.slice(1), `claude:${event}`], { stdio: ['pipe', 'ignore', 'ignore'] });
   child.stdin.end(JSON.stringify({ session_id: conversation, hook_event_name: event, ...payload }));
 };
-process.stdout.write('fake agent ready\r\n');
+// Like an Ink program at startup: asks the terminal where the cursor is and what it is. Only the tab that owns
+// the terminal, live, should answer (not a replay, not a second tab): tests read input-<pid>.log for that.
+process.stdout.write('fake agent ready\r\n\x1b[6n\x1b[c');
 notify('session-start', { source: 'startup' });
 const exit = option('--exit');
 if (exit !== undefined) setTimeout(() => process.exit(Number(exit)), 200);
 else setInterval(() => {}, 1 << 30);
 let line = '';
 process.stdin.on('data', (data) => {
+  if (dir !== undefined) appendFileSync(path.join(dir, `input-${process.pid}.log`), JSON.stringify(String(data)) + '\n');
   for (const ch of String(data)) {
     if (ch !== '\r' && ch !== '\n') {
       line += ch;
       continue;
     }
-    const word = line.trim();
+    // Terminal replies (CSI ... R, CSI ? ... c) are not words.
+    // eslint-disable-next-line no-control-regex -- removing terminal replies
+    const word = line.replace(/\x1b\[[0-9;?]*[Rc]/g, '').trim();
     line = '';
     if (word === 'permission') notify('permission', { message: 'Fake agent needs your permission to use Bash' });
     else if (word === 'idle') notify('idle', { message: 'Fake agent is waiting for your input' });
