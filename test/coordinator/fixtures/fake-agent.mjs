@@ -21,6 +21,11 @@ import path from 'node:path';
 const args = process.argv.slice(2);
 // `node --test` picks up every .mjs under test/; run that way (no arguments) there is nothing to do.
 if (args.length === 0 && globalThis.FAKE_AGENT_KIND === undefined) process.exit(0);
+// A stand-in answers --version and exits, as the real agents do (try-it's PATH check runs it).
+if (globalThis.FAKE_AGENT_KIND !== undefined && (args[0] === '--version' || args[0] === '-v')) {
+  process.stdout.write(`0.0.0-stand-in (fake ${globalThis.FAKE_AGENT_KIND})\n`);
+  process.exit(0);
+}
 const option = (name) => {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
