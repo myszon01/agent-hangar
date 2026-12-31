@@ -106,8 +106,15 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   `409` instead of silently overwriting another window. A session outside any custom group shows in its
   automatic bucket, sessions of a deleted custom group fall back to theirs, and a session can't be moved into
   another repository's bucket (`src/protocol/groups.ts`).
+  **Names** follow one rule (`checkGroupName`), which the dashboard applies as you type and the coordinator on
+  every write (a `422 invalid_group` that says which part failed): NFC, then trimmed; 1–60 characters counted as
+  code points (so 31 emoji are 31); no control, bidi, zero-width or filler characters (Hangul fillers, the soft
+  hyphen, invisible operators), so "Focus" followed by U+3164 can't pass for "Focus"; and unique ignoring case
+  (NFC, lower-cased without locale rules). At most 100 groups. Names already stored are loaded leniently (what the
+  rule refuses is dropped), and only new or renamed names are checked on a write.
   In the dashboard (8b): **+ New group** (or a session's ⋯ **Move to new group…**, or the launcher's **Group**
-  field) makes one; names are 1–60 characters, unique ignoring case, checked as you type. A custom group's ⋯
+  field) makes one. The launcher's new group goes with the launch (`newGroup`) and is made only once the session
+  has started, so a launch that fails leaves no empty group. A custom group's ⋯
   menu renames it (also F2 or a double-click), recolours it, moves it up or down (also Alt+↑/↓ or a drag of its
   head) and deletes it (at once when empty; otherwise it asks, and its sessions go back to their buckets,
   nothing stopped). Any group, a bucket too, collapses to its head and a summary ("◆ 1 need you · 2 working"),
@@ -115,7 +122,14 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   (to the next target in sidebar order: the custom groups, then its own bucket) or by a drag; another
   repository's bucket is no drop target. Each change is announced in a polite live region, and focus follows
   the moved row. Edits from one tab run one at a time on the model the last one saved, so only another window's
-  change makes one stale: the tab then says so, shows the current groups and leaves them as they are.
+  change makes one stale: the tab then says so (until the person acts), drops the edits still queued behind
+  it, shows the current groups and leaves them as they are.
+  Each group is a heading holding a disclosure button (`aria-expanded`), with the group's sessions in a list
+  under it, not an ARIA tree: a tree item can't hold its own buttons (each row has a ⋯ menu, each custom group
+  one too), and a tree's arrow-key navigation would take Alt+↑/↓ and the menus' keys. Headings give a screen
+  reader the list of groups, each with its name, summary and expanded state. Each row shows its agent
+  (`claude`, `codex`, `opencode`, `pi`) and, as in the mock, its ⋯ only while pointed at or focused (always on a
+  touch screen). From the terminal, Shift+F6 goes back to the shown session's row.
   `SessionView.bucketId` names the bucket a session goes back to. Several sessions at once is not in v0.1.
 - **Attention and inbox**: ingests hook events and fallback signals, keeps inbox items and a summary state per session ([6.1](#61-model)), and publishes
   changes on SSE.
@@ -274,7 +288,7 @@ does not leak it.
 ### 4.2 Launch
 
 ```txt
-POST /api/sessions {kind, cwd, name?, groupId?, cols?, rows?}
+POST /api/sessions {kind, cwd, name?, groupId? | newGroup?, cols?, rows?}
  → validate (types, lengths, kind allowlist)
  → canonicalise cwd (realpath.native; must exist and be a directory)
  → adapter.detect(): resolve executable on PATH (PATHEXT on Windows), cache version

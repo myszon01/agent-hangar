@@ -699,3 +699,35 @@ button.danger,
 .groups-note {
   margin: 8px 0;
 }
+
+.group-heading {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font: inherit;
+  display: flex;
+}
+
+.agent-tag {
+  font-family: ui-monospace, 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: var(--muted);
+  margin-left: auto;
+}
+
+/* As in the mock, a row shows its ⋯ only while pointed at or focused (it stays in the tab order). */
+.session-row .menu-anchor > button.icon {
+  opacity: 0;
+}
+
+.session-row:hover .menu-anchor > button.icon,
+.session-row:focus-within .menu-anchor > button.icon,
+.session-row .menu-anchor > button.icon[aria-expanded='true'] {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .session-row .menu-anchor > button.icon {
+    opacity: 1;
+  }
+}

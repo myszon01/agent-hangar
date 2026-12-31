@@ -145,7 +145,8 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
 8. **Groups**: start a second session in another folder. In the sidebar, click **+ New group**, type `Focus` and
    press Enter. You should see an empty **Focus** group ("Drag a session here, or use its ⋯ menu"). Then:
    - drag a session onto **Focus**, or use its **⋯** › **Move to Focus**, or select it and press Alt+↓ or Alt+↑:
-     it moves one group at a time and never into another folder's group;
+     it moves one group at a time and never into another folder's group. Clicking a session puts you in its
+     terminal; Shift+F6 there comes back to its row, where Alt+↑/↓ work;
    - press F2 on **Focus** (or double-click it) to rename it; a name another group has is refused as you type;
    - click a group's head to collapse it: it keeps a summary such as "1 working". Reload and sign in again
      (`agent-hangar open`): it is still collapsed;

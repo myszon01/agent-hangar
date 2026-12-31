@@ -5,10 +5,12 @@ import {
   bucketId,
   bucketKeyFor,
   bucketLabel,
+  checkGroupName,
   checkRevision,
   createGroup,
   deleteGroup,
   groupNameError,
+  groupWriteError,
   layoutGroups,
   moveGroup,
   moveTargets,
@@ -131,7 +133,7 @@ describe('sanitizeGroupModel', () => {
       revision: 2,
       groups: [
         { id: G1, name: 'Work', colour: 'blue', collapsed: true },
-        { id: G2, name: `${'y'.repeat(59)}…` },
+        { id: G2, name: 'y'.repeat(60) },
       ],
       collapsedBuckets: ['git:/a/.git'],
     });
@@ -151,7 +153,7 @@ describe('editing groups', () => {
     assert.equal(groupNameError('  ', base), 'A group needs a name.');
     assert.equal(groupNameError('x'.repeat(61), base), 'At most 60 characters.');
     assert.equal(groupNameError('é'.repeat(60), base), undefined);
-    assert.equal(groupNameError('a\u202Eb', base), 'Use letters, digits and punctuation only.');
+    assert.match(groupNameError('a\u202Eb', base)!, /^Use visible characters only/);
     assert.equal(groupNameError('focus', base), 'Another group has this name.');
     assert.equal(groupNameError('FOCUS', base, G1), undefined, 'renaming a group to itself in another case');
   });
@@ -164,7 +166,7 @@ describe('editing groups', () => {
     assert.throws(() => createGroup(base, G1, 'New'), /new g_ ID/);
     assert.throws(() => createGroup(base, 'not-an-id', 'New'), /new g_ ID/);
     const full: GroupModel = { ...base, groups: Array.from({ length: 100 }, (_, i) => ({ id: `g_01JH00000000000000000${String(i).padStart(5, '0')}`, name: `g${i}` })) };
-    assert.throws(() => createGroup(full, 'g_01JH0000000000000000000ZZZ', 'one more'), /at most 100/);
+    assert.throws(() => createGroup(full, 'g_01JH0000000000000000000ZZZ', 'one more'), /You have 100 groups/);
     assert.deepEqual(sanitizeGroupModel(next).groups, next.groups, 'what it makes survives the server');
   });
 
@@ -202,5 +204,55 @@ describe('editing groups', () => {
     assert.equal(stepMoveTarget({ ...s, groupId: G1 }, base, 1), G2);
     // Every target is one the server accepts.
     for (const target of moveTargets(s, base)) assert.equal(resolveMoveTarget(s, target, base).ok, true, target);
+  });
+});
+
+describe('the group name rule (shared by the dashboard and the coordinator)', () => {
+  const VISIBLE = /Use visible characters only/;
+  it('normalises to NFC and trims, and compares ignoring case', () => {
+    assert.deepEqual(checkGroupName('  Focus  '), { ok: true, name: 'Focus' });
+    assert.deepEqual(checkGroupName('focus', [{ name: 'Focus' }]), { ok: false, error: 'Another group has this name.' });
+    const nfd = 'Cafe\u0301';
+    const nfc = 'Caf\u00e9';
+    assert.deepEqual(checkGroupName(nfd), { ok: true, name: nfc }, 'stored as NFC');
+    assert.deepEqual(checkGroupName(nfd, [{ name: nfc }]), { ok: false, error: 'Another group has this name.' });
+    assert.deepEqual(checkGroupName('CAFÉ', [{ name: nfd }]), { ok: false, error: 'Another group has this name.' });
+  });
+
+  it('counts code points: 60 is the most, emoji included', () => {
+    assert.equal(checkGroupName('x'.repeat(60)).ok, true);
+    assert.deepEqual(checkGroupName('x'.repeat(61)), { ok: false, error: 'At most 60 characters.' });
+    assert.equal(checkGroupName('🚀'.repeat(31)).ok, true, '31 emoji are 62 UTF-16 units but 31 characters');
+    assert.equal(checkGroupName('🚀'.repeat(60)).ok, true);
+    assert.equal(checkGroupName('🚀'.repeat(61)).ok, false);
+    assert.equal(checkGroupName('👩\u200D💻 team').ok, true, 'ZWJ sequences are allowed');
+  });
+
+  it('refuses empty, control, bidi, zero-width and filler characters, so a lookalike cannot pass', () => {
+    for (const bad of ['', '   ', '\u3164', '\u115F\u1160', '\uFFA0', '\u00AD']) assert.equal(checkGroupName(bad).ok, false, JSON.stringify(bad));
+    for (const bad of ['Focus\u3164', 'Fo\u00ADcus', 'Focus\u2062', 'a\u202Eb', 'a\u200Bb', 'a\u2066b', 'a\u0007b', 'a\u0085b', 'Fo\uFEFFcus']) {
+      const check = checkGroupName(bad, [{ name: 'Focus' }]);
+      assert.equal(check.ok, false, JSON.stringify(bad));
+      assert.match((check as { error: string }).error, VISIBLE);
+    }
+    assert.deepEqual(checkGroupName(42), { ok: false, error: 'A group needs a name.' });
+  });
+
+  it('the coordinator checks new and renamed groups of a PUT, not names already stored', () => {
+    const current: GroupModel = { revision: 1, groups: [{ id: G1, name: 'Focus' }], collapsedBuckets: [] };
+    assert.equal(groupWriteError(current, { groups: [{ id: G1, name: 'Focus' }, { id: G2, name: 'Later' }] }), undefined);
+    assert.match(groupWriteError(current, { groups: [{ id: G1, name: 'Focus' }, { id: G2, name: 'focus' }] })!, /"focus": Another group has this name\./);
+    assert.match(groupWriteError(current, { groups: [{ id: G1, name: 'Focus' }, { id: G2, name: 'Focus\u3164' }] })!, VISIBLE);
+    assert.match(groupWriteError(current, { groups: [{ id: G1, name: 'x'.repeat(61) }] })!, /At most 60/);
+    const hundred = Array.from({ length: 101 }, (_, i) => ({ id: `g_01JH00000000000000000${String(i).padStart(5, '0')}`, name: `g${i}` }));
+    assert.match(groupWriteError(current, { groups: hundred })!, /You have 100 groups, the most Hangar keeps/);
+    // An old file's duplicate names don't block other edits: only changed names are checked.
+    const old: GroupModel = { revision: 1, groups: [{ id: G1, name: 'Dup' }, { id: G2, name: 'dup' }], collapsedBuckets: [] };
+    assert.equal(groupWriteError(old, { groups: [{ id: G1, name: 'Dup', collapsed: true }, { id: G2, name: 'dup' }] }), undefined);
+  });
+
+  it('a stored name keeps its emoji and loses what the rule refuses', () => {
+    const loaded = sanitizeGroupModel({ revision: 1, groups: [{ id: G1, name: '🚀'.repeat(31) }, { id: G2, name: 'Fo\u202Ecus\u3164' }], collapsedBuckets: [] });
+    assert.deepEqual(loaded.groups.map((g) => g.name), ['🚀'.repeat(31), 'Focus']);
   });
 });

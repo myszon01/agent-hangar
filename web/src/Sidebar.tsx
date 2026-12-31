@@ -11,10 +11,12 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import {
   GROUP_LIMITS,
+  GROUP_LIMIT_TEXT,
   bucketLabel,
   createGroup,
   deleteGroup,
   groupNameError,
+  groupNameLength,
   isBucketId,
   moveGroup,
   renameGroup,
@@ -27,6 +29,7 @@ import {
 import { makeId } from '../../src/protocol/ids.ts';
 import { SESSION_COLOURS, type SessionColour, type SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api } from './api.ts';
+import { AGENT_TAG, groupSummary, monogram } from './group-labels.ts';
 
 /** A fresh `g_…` ID; the coordinator checks the shape and that it is new. */
 export function newGroupId(): string {
@@ -41,33 +44,6 @@ export async function saveGroups(next: GroupModel): Promise<GroupModel> {
 
 export const STALE_GROUPS = 'The groups were changed in another window, so that change was not saved. This list now shows theirs; try again.';
 
-/** Two letters for the group's badge (the mock's monogram): its words' initials, else its first two letters. */
-function monogram(name: string): string {
-  const words = name.split(/[\s\-_./·]+/u).filter((w) => w !== '');
-  const letters = words.length >= 2 ? [...words[0]!][0]! + [...words[1]!][0]! : [...(words[0] ?? name)].slice(0, 2).join('');
-  return letters.toLocaleUpperCase('en');
-}
-
-type Tally = 'needs-you' | 'running' | 'review' | 'error' | 'idle' | 'ended';
-const TALLY_ORDER: Tally[] = ['needs-you', 'error', 'running', 'review', 'idle', 'ended'];
-const TALLY_TEXT: Record<Tally, string> = { 'needs-you': '◆ {n} need you', error: '✕ {n} failed', running: '{n} working', review: '✓ {n} to review', idle: '{n} idle', ended: '{n} ended' };
-
-function tallyOf(s: SessionView): Tally {
-  if (s.status !== 'running' && s.status !== 'starting') return s.attention === 'review' ? 'review' : s.attention === 'error' ? 'error' : 'ended';
-  if (s.attention === 'needs-you' || s.attention === 'review' || s.attention === 'error' || s.attention === 'idle') return s.attention;
-  return 'running';
-}
-
-/** "◆ 1 need you · 2 working": what is in a group, most urgent first (shape and word, never colour alone). */
-export function groupSummary(sessions: readonly SessionView[]): string {
-  if (sessions.length === 0) return 'empty';
-  const counts = new Map<Tally, number>();
-  for (const s of sessions) counts.set(tallyOf(s), (counts.get(tallyOf(s)) ?? 0) + 1);
-  return TALLY_ORDER.filter((t) => counts.has(t))
-    .map((t) => TALLY_TEXT[t].replace('{n}', String(counts.get(t))))
-    .join(' · ');
-}
-
 interface MenuItem {
   label: string;
   onSelect: () => void;
@@ -77,9 +53,11 @@ interface MenuItem {
 /** A menu button's popup: arrow keys, Home/End, Esc (back to the button) and Tab or a click outside close it. */
 function Menu(props: { label: string; items: MenuItem[]; onClose: (refocus: boolean) => void }) {
   const ref = useRef<HTMLUListElement>(null);
+  // The first item when the menu opens (a new page of it is a new Menu); a re-render while it is open (a session
+  // update) keeps focus where it is: items are keyed by label, so React keeps the focused one.
   useLayoutEffect(() => {
     ref.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
-  }, [props.items]);
+  }, []);
   useEffect(() => {
     const away = (e: PointerEvent) => {
       if (ref.current !== null && !ref.current.contains(e.target as Node)) props.onClose(false);
@@ -123,15 +101,21 @@ function NameField(props: { label: string; initial: string; model: GroupModel; e
     ref.current?.select();
   }, []);
   const error = groupNameError(value, props.model, props.exceptId);
-  const length = [...value.trim()].length;
+  const length = groupNameLength(value);
   const id = useRef(`name-${Math.random().toString(36).slice(2)}`).current;
   const done = useRef(false);
-  const save = () => {
+  // Enter on an empty field says why nothing happened, and the field stays; leaving it empty (Esc, a click away)
+  // cancels.
+  const [askedEmpty, setAskedEmpty] = useState(false);
+  const empty = value.trim() === '';
+  const shown = error !== undefined && (!empty || askedEmpty);
+  const save = (enter: boolean) => {
     if (done.current) return;
+    if (empty && enter) return setAskedEmpty(true);
     if (error === undefined && value.trim() !== props.initial) {
       done.current = true;
       props.onSave(value.trim());
-    } else if (error === undefined || value.trim() === props.initial || value.trim() === '') {
+    } else if (error === undefined || value.trim() === props.initial || empty) {
       done.current = true;
       props.onCancel();
     }
@@ -143,13 +127,16 @@ function NameField(props: { label: string; initial: string; model: GroupModel; e
         aria-label={props.label}
         value={value}
         maxLength={GROUP_LIMITS.maxNameChars * 2}
-        aria-invalid={error !== undefined && value.trim() !== ''}
+        aria-invalid={shown}
         aria-describedby={id}
-        onChange={(e) => setValue(e.target.value)}
+        onChange={(e) => {
+          setValue(e.target.value);
+          setAskedEmpty(false);
+        }}
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
             e.preventDefault();
-            save();
+            save(true);
           } else if (e.key === 'Escape') {
             e.preventDefault();
             e.stopPropagation();
@@ -157,10 +144,10 @@ function NameField(props: { label: string; initial: string; model: GroupModel; e
             props.onCancel();
           }
         }}
-        onBlur={save}
+        onBlur={() => save(false)}
       />
-      <span id={id} className={`note${error !== undefined && value.trim() !== '' ? ' warn' : ''}`}>
-        {error !== undefined && value.trim() !== '' ? `${error} ` : ''}
+      <span id={id} className={`note${shown ? ' warn' : ''}`} {...(askedEmpty && { role: 'alert' })}>
+        {shown ? `${error} ` : ''}
         {length}/{GROUP_LIMITS.maxNameChars} · Enter saves, Esc cancels
       </span>
     </div>
@@ -210,10 +197,15 @@ export function Sidebar(props: {
   const latest = useRef(model);
   if (model.revision > latest.current.revision) latest.current = model;
   const queue = useRef<Promise<unknown>>(Promise.resolve());
+  // A refusal because another window changed the groups drops every edit still waiting behind it (they were
+  // meant for the groups as this tab showed them): `epoch` counts refusals, and a step from before one is skipped.
+  const epoch = useRef(0);
 
   /** Saves a group edit; a refusal because another window changed them first reloads them and says so. */
   const edit = (change: (current: GroupModel) => GroupModel, done?: string): Promise<boolean> => {
+    const mine = epoch.current;
     const step = queue.current.then(async () => {
+      if (mine !== epoch.current) return false;
       setNote(undefined);
       let saved = false;
       try {
@@ -222,6 +214,7 @@ export function Sidebar(props: {
         return true;
       } catch (e) {
         if (e instanceof ApiError && e.status === 409) {
+          epoch.current++;
           setNote(STALE_GROUPS);
           latest.current = (await api<{ groups: GroupModel }>('GET', '/api/groups').catch(() => ({ groups: latest.current }))).groups;
         } else setNote(e instanceof Error ? e.message : String(e));
@@ -309,7 +302,14 @@ export function Sidebar(props: {
       .filter((g) => g.id !== s.groupId)
       .map((g) => ({ label: `Move to ${g.name}`, onSelect: () => (close(), void moveSession(s.id, g.id)) }));
     if (s.groupId !== s.bucketId) targets.push({ label: `Back to ${nameOf(s.bucketId)}`, onSelect: () => (close(), void moveSession(s.id, s.bucketId)) });
-    targets.push({ label: 'Move to new group…', onSelect: () => (close(), setCreating({ moving: s.id })) });
+    targets.push({
+      label: 'Move to new group…',
+      onSelect: () => {
+        close();
+        if (model.groups.length >= GROUP_LIMITS.maxGroups) setNote(GROUP_LIMIT_TEXT);
+        else setCreating({ moving: s.id });
+      },
+    });
     return targets;
   };
 
@@ -403,6 +403,9 @@ export function Sidebar(props: {
                   }}
                 />
               ) : (
+                // A heading (level 2) holding the disclosure button: screen readers list the groups by heading, with
+                // each one's name, summary and whether it is expanded (section 2.2 says why not a tree).
+                <h2 className="group-heading">
                 <button
                   type="button"
                   className="group-toggle"
@@ -419,7 +422,7 @@ export function Sidebar(props: {
                     drag.current = undefined;
                     setDropTarget(undefined);
                   }}
-                  title={custom ? 'F2 renames · Alt+↑/↓ moves · drag to reorder' : undefined}
+                  title={custom ? `${group.name}: F2 renames · Alt+↑/↓ moves · drag to reorder` : group.name}
                   onClick={(e) => {
                     clearTimeout(clickTimer.current);
                     // Enter and Space (detail 0) and a click on a bucket, which can't be renamed, act at once.
@@ -455,6 +458,7 @@ export function Sidebar(props: {
                     {groupSummary(members)}
                   </span>
                 </button>
+                </h2>
               )}
               {custom && renaming !== group.id && (
                 <div className="menu-anchor">
@@ -471,6 +475,7 @@ export function Sidebar(props: {
                   </button>
                   {menuOpen && (
                     <Menu
+                      key={menu.page}
                       label={menu.page === 'colour' ? `Colour for ${group.name}` : `Actions for group ${group.name}`}
                       items={groupMenu(group)}
                       onClose={(back) => {
@@ -483,7 +488,18 @@ export function Sidebar(props: {
               )}
             </div>
             {confirmDelete === group.id && (
-              <div className="confirm" role="alertdialog" aria-label={`Delete group ${group.name}?`}>
+              <div
+                className="confirm"
+                role="alertdialog"
+                aria-label={`Delete group ${group.name}?`}
+                onKeyDown={(e) => {
+                  if (e.key !== 'Escape') return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setConfirmDelete(undefined);
+                  root.current?.querySelector<HTMLElement>(`[data-group-menu="${CSS.escape(group.id)}"]`)?.focus();
+                }}
+              >
                 <p>
                   Delete {group.name}? Its {group.sessionIds.length === 1 ? 'session goes back to its repository group' : `${group.sessionIds.length} sessions go back to their repository groups`}; nothing is stopped.
                 </p>
@@ -525,7 +541,7 @@ export function Sidebar(props: {
                           drag.current = undefined;
                           setDropTarget(undefined);
                         }}
-                        title="Alt+↑/↓ moves it to the group above or below"
+                        title="Alt+↑/↓ moves it to the group above or below (from the terminal, Shift+F6 comes back here)"
                         onClick={() => props.onSelect(s.id)}
                         onKeyDown={(e) => {
                           if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
@@ -536,6 +552,7 @@ export function Sidebar(props: {
                         }}
                       >
                         <span className="session-name">{s.name}</span>
+                        <span className="agent-tag">{AGENT_TAG[s.kind]}</span>
                         <span className={`badge attention-${s.status === 'running' ? s.attention : s.status}`}>{props.statusText(s)}</span>
                       </button>
                       <div className="menu-anchor">
@@ -584,9 +601,23 @@ export function Sidebar(props: {
           />
         </div>
       ) : (
-        <button type="button" className="new-group-button" data-new-group onClick={() => setCreating({})} disabled={model.groups.length >= GROUP_LIMITS.maxGroups}>
-          + New group
-        </button>
+        <>
+          <button
+            type="button"
+            className="new-group-button"
+            data-new-group
+            onClick={() => setCreating({})}
+            disabled={model.groups.length >= GROUP_LIMITS.maxGroups}
+            {...(model.groups.length >= GROUP_LIMITS.maxGroups && { 'aria-describedby': 'group-limit', title: GROUP_LIMIT_TEXT })}
+          >
+            + New group
+          </button>
+          {model.groups.length >= GROUP_LIMITS.maxGroups && (
+            <p id="group-limit" className="note">
+              {GROUP_LIMIT_TEXT}
+            </p>
+          )}
+        </>
       )}
     </nav>
   );

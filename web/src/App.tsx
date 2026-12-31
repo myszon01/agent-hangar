@@ -10,8 +10,9 @@ import type { AgentInfo } from '../../src/protocol/api.ts';
 import { MODEL_RULE, isAgentKind, isModelName, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
-import { STALE_GROUPS, Sidebar, newGroupId, saveGroups } from './Sidebar.tsx';
-import { GROUP_LIMITS, createGroup, groupNameError, type GroupModel } from '../../src/protocol/groups.ts';
+import { Sidebar } from './Sidebar.tsx';
+import { restoreWarning } from './restore-warning.ts';
+import { GROUP_LIMITS, GROUP_LIMIT_TEXT, groupNameError, groupNameLength, type GroupModel } from '../../src/protocol/groups.ts';
 
 /** Shape and word for each state (section 6.1): never colour alone. */
 const ATTENTION_LABEL: Record<SessionView['attention'], string> = {
@@ -296,7 +297,7 @@ export function App() {
         {state?.host.connected === false && <p className="note">The session host is not running yet; it starts with the first session.</p>}
         {(state?.warnings ?? []).map((w) => (
           <p className="note" key={w.file}>
-            {w.file} could not be restored ({w.reason}){w.backup !== undefined && `; a copy is at ${w.backup}`}.
+            {restoreWarning(w)}
           </p>
         ))}
         {state !== undefined && (
@@ -324,17 +325,8 @@ export function App() {
             {error} <button type="button" onClick={() => setError(undefined)}>Dismiss</button>
           </div>
         )}
-        {launching && state !== undefined && <Launcher groups={state.groups} onCancel={() => setLaunching(false)} onLaunch={({ newGroup, ...body }) => run(async () => {
-          // A new group is made first, then the session starts in it (a refused group edit starts nothing).
-          if (newGroup !== undefined) {
-            const id = newGroupId();
-            try {
-              await saveGroups(createGroup(state.groups, id, newGroup));
-            } catch (e) {
-              throw e instanceof ApiError && e.status === 409 ? new Error(STALE_GROUPS) : e;
-            }
-            body.groupId = id;
-          }
+        {launching && state !== undefined && <Launcher groups={state.groups} onCancel={() => setLaunching(false)} onLaunch={(body) => run(async () => {
+          // A new group goes with the launch: the coordinator makes it only once the session has started.
           const res = await api<{ session: SessionView; launchToken?: string }>('POST', '/api/sessions', body);
           launchedHere.current.set(res.session.id, Promise.resolve(res.launchToken));
           setLaunching(false);
@@ -563,8 +555,8 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
       )}
       <p id={group === NEW_GROUP ? 'new-group-note' : 'group-note'} className={`note${newGroupError !== undefined && newGroup.trim() !== '' ? ' warn' : ''}`}>
         {group === NEW_GROUP
-          ? `${newGroupError !== undefined && newGroup.trim() !== '' ? `${newGroupError} ` : ''}${[...newGroup.trim()].length}/${GROUP_LIMITS.maxNameChars}`
-          : 'Automatic puts it with the other sessions of its repository (or folder). You can move it later.'}
+          ? `${newGroupError !== undefined && newGroup.trim() !== '' ? `${newGroupError} ` : ''}${groupNameLength(newGroup)}/${GROUP_LIMITS.maxNameChars}`
+          : `Automatic puts it with the other sessions of its repository (or folder). You can move it later.${props.groups.groups.length >= GROUP_LIMITS.maxGroups ? ` ${GROUP_LIMIT_TEXT}` : ''}`}
       </p>
       <label>
         Model (optional)

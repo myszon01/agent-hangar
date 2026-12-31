@@ -360,6 +360,51 @@ describe('sessions: launch, stop, resume, remove', () => {
     }
   });
 
+  it('the coordinator applies the group name rule itself (422 with the reason), and a launch makes its new group only if the session starts', async () => {
+    const h = await harness();
+    try {
+      const G = 'g_01JH0000000000000000000000';
+      const put = (groups: unknown[]) => h.api('PUT', '/api/groups', { groups }, { 'If-Match': `"${h.coordinator.sessions.groups.revision}"` });
+      assert.equal((await put([{ id: G, name: 'Focus' }])).status, 200);
+      const cases: [string, RegExp][] = [
+        ['focus', /Another group has this name/],
+        ['FOCUS', /Another group has this name/],
+        ['Focus\u3164', /Use visible characters only/],
+        ['x'.repeat(61), /At most 60 characters/],
+        ['  ', /A group needs a name/],
+      ];
+      for (const [name, reason] of cases) {
+        const res = await put([{ id: G, name: 'Focus' }, { id: 'g_01JH0000000000000000000001', name }]);
+        assert.equal(res.status, 422, JSON.stringify(name));
+        assert.equal((res.body['error'] as { code: string }).code, 'invalid_group');
+        assert.match((res.body['error'] as { message: string }).message, reason);
+      }
+      assert.equal((await put([{ id: G, name: 'Focus' }, { id: 'g_01JH0000000000000000000001', name: '🚀'.repeat(31) }])).status, 200, '31 emoji are 31 characters');
+      assert.equal((await put([{ id: G, name: 'Focus' }, { id: 'g_01JH0000000000000000000001', name: '🚀'.repeat(31) }, { id: 'g_01JH0000000000000000000002', name: 'Cafe\u0301' }])).status, 200);
+      assert.equal((await put([...h.coordinator.sessions.groups.groups, { id: 'g_01JH0000000000000000000003', name: 'CAF\u00c9' }])).status, 422, 'NFC and case folded');
+      assert.equal(h.coordinator.sessions.groups.groups[2]!.name, 'Caf\u00e9', 'stored as NFC');
+
+      // The launcher's new group: a launch that fails makes none; a name the rule refuses starts nothing.
+      const before = h.coordinator.sessions.groups;
+      const failed = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: path.join(work, 'no-such-folder'), newGroup: 'Launched' });
+      assert.equal(failed.status, 422, JSON.stringify(failed.body));
+      assert.deepEqual(h.coordinator.sessions.groups, before, 'no group left behind');
+      const refused = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, newGroup: 'focus' });
+      assert.equal(refused.status, 422);
+      assert.equal((refused.body['error'] as { code: string }).code, 'invalid_group');
+      assert.equal(h.coordinator.sessions.views().length, 0, 'nothing started');
+      assert.equal((await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, newGroup: 'X', groupId: G })).status, 400, 'one or the other');
+      const started = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, newGroup: ' Launched ' });
+      assert.equal(started.status, 201, JSON.stringify(started.body));
+      const made = h.coordinator.sessions.groups.groups.find((g) => g.name === 'Launched');
+      assert.ok(made !== undefined);
+      assert.equal(sessionOf(started).groupId, made.id);
+      assert.equal(h.coordinator.sessions.groups.revision, before.revision + 1);
+    } finally {
+      await h.close();
+    }
+  });
+
   it('refuses bad launches with actionable codes, and every session route needs a credential and our Origin', async () => {
     const h = await harness();
     try {

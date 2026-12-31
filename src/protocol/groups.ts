@@ -6,7 +6,7 @@
  * `git rev-parse --path-format=absolute --git-common-dir`).
  */
 
-import { cleanLabel, isRecord } from './json.ts';
+import { isInvisibleFormat, isRecord } from './json.ts';
 import { isGroupId } from './ids.ts';
 import { isSessionColour, type SessionColour } from './session.ts';
 
@@ -155,6 +155,19 @@ export function checkRevision(current: GroupModel, ifMatch: string | undefined):
 }
 
 /**
+ * A name read back from groups.json (or kept by a PUT that left it unchanged): what checkGroupName would refuse
+ * is dropped character by character and the rest kept to 60 code points, so an old or hand-edited file still
+ * loads; undefined when nothing visible is left. New and renamed names go through checkGroupName instead.
+ */
+function storedGroupName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const kept = [...raw.normalize('NFC')].filter((char) => checkGroupName(char === ' ' ? 'a' : char).ok || /\s/u.test(char));
+  const name = kept.join('').replace(/\s+/gu, ' ').trim();
+  const clipped = [...name].slice(0, GROUP_LIMITS.maxNameChars).join('').trim();
+  return clipped === '' ? undefined : clipped;
+}
+
+/**
  * Sanitises a group model from groups.json or a PUT body: unknown keys dropped, invalid groups dropped,
  * duplicate IDs keep the first, names bounded. The revision is taken from `revision` when valid.
  */
@@ -167,7 +180,7 @@ export function sanitizeGroupModel(raw: unknown): GroupModel {
     for (const g of raw.groups) {
       if (groups.length >= GROUP_LIMITS.maxGroups) break;
       if (!isRecord(g) || !isGroupId(g.id) || seen.has(g.id)) continue;
-      const name = cleanLabel(g.name, GROUP_LIMITS.maxNameChars);
+      const name = storedGroupName(g.name);
       if (name === undefined) continue;
       seen.add(g.id);
       const group: CustomGroup = { id: g.id, name };
@@ -191,14 +204,77 @@ export function replaceGroupModel(current: GroupModel, next: GroupModel): GroupM
 // Editing (section 2.2): each returns the next content for `PUT /api/groups`; the coordinator bumps the
 // revision. The dashboard and the coordinator share these, so the rules are the same on both sides.
 
-/** Why a group name can't be used, or undefined when it can: empty, too long, or another group's name. */
+/** What the dashboard says when there are as many custom groups as Hangar keeps. */
+export const GROUP_LIMIT_TEXT = `You have ${GROUP_LIMITS.maxGroups} groups, the most Hangar keeps. Delete one to add another.`;
+
+/**
+ * Characters that show nothing, or look like a space, and are not needed to write any name: Hangul fillers, the
+ * soft hyphen, invisible maths operators and the like. With the bidi and zero-width set (isInvisibleFormat), a
+ * name can't hold them at all, so "Focus\u3164" can't pass for "Focus". ZWJ and ZWNJ stay: emoji and some
+ * scripts need them.
+ */
+const NAME_FILLERS = new Set([0x00ad, 0x034f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x180e, 0x2061, 0x2062, 0x2063, 0x2064, 0x3164, 0xffa0]);
+
+/** A name as stored and compared: NFC, trimmed. */
+export function normalGroupName(name: string): string {
+  return name.normalize('NFC').trim();
+}
+
+/** The form names are compared in: NFC, lower case without a locale's special rules. */
+function foldGroupName(name: string): string {
+  return normalGroupName(name).toLocaleLowerCase('und');
+}
+
+export type GroupNameCheck = { ok: true; name: string } | { ok: false; error: string };
+
+/**
+ * The one rule for a group name, applied by the dashboard as you type and by the coordinator on every write:
+ * NFC then trimmed; 1-60 characters counted as code points (what the counter shows); no control, bidi,
+ * zero-width or filler characters; and unique among `others`, ignoring case.
+ */
+export function checkGroupName(raw: unknown, others: readonly { name: string }[] = []): GroupNameCheck {
+  if (typeof raw !== 'string') return { ok: false, error: 'A group needs a name.' };
+  const name = normalGroupName(raw);
+  if (name === '') return { ok: false, error: 'A group needs a name.' };
+  for (const char of name) {
+    const code = char.codePointAt(0)!;
+    if (code < 0x20 || (code >= 0x7f && code < 0xa0) || isInvisibleFormat(code) || NAME_FILLERS.has(code) || code === 0x2028 || code === 0x2029) {
+      return { ok: false, error: 'Use visible characters only: no control, invisible or direction-changing ones.' };
+    }
+  }
+  if ([...name].length > GROUP_LIMITS.maxNameChars) return { ok: false, error: `At most ${GROUP_LIMITS.maxNameChars} characters.` };
+  const folded = foldGroupName(name);
+  if (others.some((g) => foldGroupName(g.name) === folded)) return { ok: false, error: 'Another group has this name.' };
+  return { ok: true, name };
+}
+
+/** Why a group name can't be used, or undefined when it can (checkGroupName against the model's other groups). */
 export function groupNameError(name: string, model: GroupModel, exceptId?: string): string | undefined {
-  const trimmed = name.trim();
-  if (trimmed === '') return 'A group needs a name.';
-  if ([...trimmed].length > GROUP_LIMITS.maxNameChars) return `At most ${GROUP_LIMITS.maxNameChars} characters.`;
-  if (cleanLabel(trimmed, GROUP_LIMITS.maxNameChars) !== trimmed) return 'Use letters, digits and punctuation only.';
-  const folded = trimmed.toLocaleLowerCase('en');
-  if (model.groups.some((g) => g.id !== exceptId && g.name.toLocaleLowerCase('en') === folded)) return 'Another group has this name.';
+  const check = checkGroupName(name, model.groups.filter((g) => g.id !== exceptId));
+  return check.ok ? undefined : check.error;
+}
+
+/** How many characters the counter shows for a name being typed (code points of its stored form). */
+export function groupNameLength(name: string): number {
+  return [...normalGroupName(name)].length;
+}
+
+/**
+ * The coordinator's check of a `PUT /api/groups` body against the model it replaces: no more groups than Hangar
+ * keeps, and every new or renamed group's name valid and unique (names already stored are left as they are).
+ * Undefined when the write may go ahead; sanitizeGroupModel then builds the model.
+ */
+export function groupWriteError(current: GroupModel, raw: unknown): string | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.groups)) return undefined;
+  const groups = raw.groups.filter((g): g is Record<string, unknown> => isRecord(g) && isGroupId(g.id));
+  if (groups.length > GROUP_LIMITS.maxGroups && groups.length > current.groups.length) return GROUP_LIMIT_TEXT;
+  const before = new Map(current.groups.map((g) => [g.id, g.name]));
+  for (const [i, g] of groups.entries()) {
+    if (typeof g.name === 'string' && before.get(g.id as string) === g.name) continue;
+    const others = groups.filter((_, j) => j !== i).map((o) => ({ name: typeof o.name === 'string' ? o.name : '' }));
+    const check = checkGroupName(g.name, others);
+    if (!check.ok) return `${typeof g.name === 'string' && g.name.trim() !== '' ? `"${normalGroupName(g.name).slice(0, 80)}": ` : ''}${check.error}`;
+  }
   return undefined;
 }
 
@@ -209,16 +285,16 @@ function contentOf(model: GroupModel, groups: CustomGroup[], collapsedBuckets = 
 /** A new custom group at the end. Throws on a bad name (check groupNameError first) or when there are too many. */
 export function createGroup(model: GroupModel, id: string, name: string, colour?: SessionColour): GroupModel {
   if (!isGroupId(id) || model.groups.some((g) => g.id === id)) throw new RangeError('a new group needs a new g_ ID');
+  if (model.groups.length >= GROUP_LIMITS.maxGroups) throw new RangeError(GROUP_LIMIT_TEXT);
   const error = groupNameError(name, model);
   if (error !== undefined) throw new RangeError(error);
-  if (model.groups.length >= GROUP_LIMITS.maxGroups) throw new RangeError(`at most ${GROUP_LIMITS.maxGroups} groups`);
-  return contentOf(model, [...model.groups, { id, name: name.trim(), ...(colour !== undefined && { colour }) }]);
+  return contentOf(model, [...model.groups, { id, name: normalGroupName(name), ...(colour !== undefined && { colour }) }]);
 }
 
 export function renameGroup(model: GroupModel, id: string, name: string): GroupModel {
   const error = groupNameError(name, model, id);
   if (error !== undefined) throw new RangeError(error);
-  return contentOf(model, model.groups.map((g) => (g.id === id ? { ...g, name: name.trim() } : g)));
+  return contentOf(model, model.groups.map((g) => (g.id === id ? { ...g, name: normalGroupName(name) } : g)));
 }
 
 /** Deletes a custom group; its sessions show in their automatic buckets again (effectiveGroupId). */

@@ -23,7 +23,7 @@ import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
 import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
 import { TERMINAL_SIZE, type AgentInfo, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
-import { bucketKeyFor, checkRevision, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
+import { GROUP_LIMIT_TEXT, GROUP_LIMITS, bucketKeyFor, checkGroupName, checkRevision, groupWriteError, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
 import { HOST_LIMITS, parseTailResult, type HostSessionInfo } from '../protocol/host.ts';
 import { makeId } from '../protocol/ids.ts';
 import { defaultSessionName, projectSessionView, type ConversationRef, type SessionRecord, type SessionView } from '../protocol/session.ts';
@@ -361,12 +361,19 @@ export class SessionManager {
       if (!target.ok) throw new SessionError('unknown_group', 'no such group, or it is another repository\'s bucket');
       if (target.groupId !== undefined) record.groupId = target.groupId;
     }
+    // A new group from the launcher is checked now and made only once the session has started: a launch that
+    // fails leaves no empty group behind.
+    if (request.newGroup !== undefined) this.#newGroupCheck(request.newGroup);
     try {
       await this.#spawn(record, undefined, request.cols, request.rows);
     } catch (error) {
       rmSync(path.join(this.#o.paths.state, 'sessions', record.id), { recursive: true, force: true });
       this.#o.hookTokens.revoke(record.id);
       throw error;
+    }
+    if (request.newGroup !== undefined) {
+      const groupId = this.#groupForLaunch(request.newGroup);
+      if (groupId !== undefined) record.groupId = groupId;
     }
     this.#records.set(record.id, record);
     this.#persistSessions();
@@ -646,9 +653,37 @@ export class SessionManager {
     this.#o.events.publish('session.updated', { session: this.#view(record) });
   }
 
+  #newGroupCheck(name: string): void {
+    if (this.#groups.groups.length >= GROUP_LIMITS.maxGroups) throw new SessionError('invalid_group', GROUP_LIMIT_TEXT);
+    const check = checkGroupName(name, this.#groups.groups);
+    if (!check.ok) throw new SessionError('invalid_group', check.error);
+  }
+
+  /**
+   * The launcher's new group, made after the spawn. If one by that name was made meanwhile (another window), the
+   * session goes into that one; if the groups filled up meanwhile, into its automatic bucket.
+   */
+  #groupForLaunch(name: string): string | undefined {
+    const check = checkGroupName(name, this.#groups.groups);
+    if (!check.ok) {
+      const folded = name.normalize('NFC').trim().toLocaleLowerCase('und');
+      return this.#groups.groups.find((g) => g.name.toLocaleLowerCase('und') === folded)?.id;
+    }
+    if (this.#groups.groups.length >= GROUP_LIMITS.maxGroups) return undefined;
+    const id = makeId('group', this.#now(), randomBytes(10));
+    this.#groups = replaceGroupModel(this.#groups, { ...this.#groups, groups: [...this.#groups.groups, { id, name: check.name }] });
+    this.#dirty.groups = true;
+    this.#write();
+    this.#o.events.publish('groups.changed', { groups: this.#groups });
+    return id;
+  }
+
   putGroups(ifMatch: string | undefined, body: unknown): GroupModel {
     const check = checkRevision(this.#groups, ifMatch);
     if (!check.ok) throw new SessionError(check.error, check.error === 'missing_revision' ? 'If-Match with the current revision is required' : `the groups changed (revision ${check.current}); reload them`);
+    // The name rules are the coordinator's too (a tab's own check is only a convenience): a 422 says which.
+    const invalid = groupWriteError(this.#groups, body);
+    if (invalid !== undefined) throw new SessionError('invalid_group', invalid);
     this.#groups = replaceGroupModel(this.#groups, sanitizeGroupModel(body));
     this.#dirty.groups = true;
     this.#write();
