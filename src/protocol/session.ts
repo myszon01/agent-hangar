@@ -28,7 +28,18 @@ export function isSessionColour(value: unknown): value is SessionColour {
   return typeof value === 'string' && (SESSION_COLOURS as readonly string[]).includes(value);
 }
 
-export const SESSION_LIMITS = { maxNameChars: 80, maxPathChars: 4096 } as const;
+export const SESSION_LIMITS = { maxNameChars: 80, maxPathChars: 4096, maxModelChars: 128 } as const;
+
+/**
+ * A model as the user typed it for the agent's own `--model` flag (an alias like `sonnet`, an ID, or OpenCode's
+ * `provider/model`). Never starts with `-`, so it can't be read as another flag; no spaces, quotes or shell
+ * characters. The adapter decides whether its agent takes one at all.
+ */
+export const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,127}$/;
+
+export function isModelName(value: unknown): value is string {
+  return typeof value === 'string' && MODEL_PATTERN.test(value);
+}
 
 /** Where a session runs: the host's own ID for it, and the host protocol major it runs under (section 5.1). */
 export type HostTarget = { backend: 'pty'; hostId: string; hostMajor: number };
@@ -57,6 +68,8 @@ export interface SessionRecord {
   bucketKey: string;
   groupId?: string;
   colour?: SessionColour;
+  /** The model asked for at launch, passed again on resume; the agent's default when absent. */
+  model?: string;
   status: SessionStatus;
   createdAt: string;
   recreatedFromId?: string;

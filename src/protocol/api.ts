@@ -7,7 +7,7 @@
 import { cleanLabel, isRecord } from './json.ts';
 import { isGroupId, isSessionId } from './ids.ts';
 import { isBucketId } from './groups.ts';
-import { SESSION_LIMITS, isAgentKind, isSessionColour, type AgentKind, type SessionColour } from './session.ts';
+import { SESSION_LIMITS, isAgentKind, isModelName, isSessionColour, type AgentKind, type SessionColour } from './session.ts';
 
 export const TERMINAL_SIZE = { minCols: 10, maxCols: 1000, minRows: 3, maxRows: 500, defaultCols: 120, defaultRows: 32 } as const;
 
@@ -18,6 +18,8 @@ export interface LaunchRequest {
   name?: string;
   /** A custom group (`g_…`); a bucket ID is accepted only if it is the session's own bucket. */
   groupId?: string;
+  /** For the agent's own model flag; checked here for shape, and by the adapter for whether it takes one. */
+  model?: string;
   cols: number;
   rows: number;
 }
@@ -25,13 +27,23 @@ export interface LaunchRequest {
 const intIn = (v: unknown, min: number, max: number): v is number => typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
 const onlyKeys = (v: Record<string, unknown>, keys: readonly string[]) => Object.keys(v).every((k) => keys.includes(k));
 
+/** `GET /api/agents`: what the launcher offers. Built by the coordinator from its adapters; display only. */
+export interface AgentInfo {
+  kind: AgentKind;
+  label: string;
+  installed: boolean;
+  model: { placeholder: string; note: string; supported: boolean };
+  /** Short notes for the launcher (at most a few, each a sentence). */
+  notes: string[];
+}
+
 export function isPlausiblePath(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= SESSION_LIMITS.maxPathChars && !value.includes('\0');
 }
 
 export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
-  if (!isRecord(body) || !onlyKeys(body, ['kind', 'cwd', 'name', 'groupId', 'cols', 'rows'])) return undefined;
-  const { kind, cwd, name, groupId, cols, rows } = body;
+  if (!isRecord(body) || !onlyKeys(body, ['kind', 'cwd', 'name', 'groupId', 'model', 'cols', 'rows'])) return undefined;
+  const { kind, cwd, name, groupId, model, cols, rows } = body;
   if (!isAgentKind(kind) || !isPlausiblePath(cwd)) return undefined;
   const request: LaunchRequest = { kind, cwd, cols: TERMINAL_SIZE.defaultCols, rows: TERMINAL_SIZE.defaultRows };
   if (name !== undefined) {
@@ -42,6 +54,10 @@ export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
   if (groupId !== undefined) {
     if (!isGroupId(groupId) && !isBucketId(groupId)) return undefined;
     request.groupId = groupId;
+  }
+  if (model !== undefined && model !== '') {
+    if (!isModelName(model)) return undefined;
+    request.model = model;
   }
   if (cols !== undefined || rows !== undefined) {
     if (!intIn(cols, TERMINAL_SIZE.minCols, TERMINAL_SIZE.maxCols) || !intIn(rows, TERMINAL_SIZE.minRows, TERMINAL_SIZE.maxRows)) return undefined;

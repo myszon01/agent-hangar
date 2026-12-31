@@ -313,6 +313,11 @@ export class CoordinatorServer {
   async #sessionRoutes(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
     const notFound = () => new HttpError(404, 'not_found', `no route ${method} ${pathname.slice(0, 100)}`);
     const parts = pathname.split('/'); // ['', 'api', 'sessions', id?, action?, 'ack'?]
+    if (parts[2] === 'agents' && parts.length === 3 && method === 'GET') {
+      this.#requireCredential(req);
+      const sessions = this.#options.sessions;
+      return sendJson(res, 200, { agents: sessions === undefined ? [] : await sessions.agents() });
+    }
     if (parts[2] !== 'sessions' && parts[2] !== 'groups') throw notFound();
     if (parts.length > 6 || (parts[2] === 'groups' && parts.length !== 3)) throw notFound();
     this.#requireCredential(req);
@@ -333,7 +338,7 @@ export class CoordinatorServer {
         if (method === 'GET') return sendJson(res, 200, { sessions: sessions.views() });
         if (method !== 'POST') throw notFound();
         const request = parseLaunchRequest(await readJsonBody(req));
-        if (request === undefined) throw new HttpError(400, 'bad_request', 'expected {kind, cwd, name?, groupId?, cols?, rows?}');
+        if (request === undefined) throw new HttpError(400, 'bad_request', 'expected {kind, cwd, name?, groupId?, model?, cols?, rows?}');
         return sendJson(res, 201, { session: await sessions.launch(request) });
       }
       const id = sessionIdFromPath(parts[3]);

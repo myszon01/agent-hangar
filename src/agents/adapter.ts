@@ -27,6 +27,8 @@ export interface LaunchInput {
   notifyCommand: string[];
   /** Set for Resume: the agent continues this conversation. Never a fresh start in disguise (section 4.3). */
   resume?: ConversationRef;
+  /** The model asked for (shape-checked in src/protocol); passed with the agent's own flag. */
+  model?: string;
 }
 
 /** An argument array and environment additions: never a shell string. */
@@ -46,13 +48,28 @@ export class LaunchRefusedError extends Error {
   override name = 'LaunchRefusedError';
 }
 
+/** What the launcher shows for an agent's model field. */
+export interface ModelHint {
+  /** Example values, as the agent's own flag takes them. */
+  placeholder: string;
+  /** One line on what the field takes, or why it is disabled. */
+  note: string;
+  /** False when the agent has no model flag Hangar can pass. */
+  supported: boolean;
+}
+
 export interface AgentAdapter {
   kind: AgentKind;
+  /** The agent's name as people know it. */
+  label: string;
+  model: ModelHint;
   detect(env: NodeJS.ProcessEnv): Promise<AgentInstall | undefined>;
   /** Writes any hook config into `sessionDir`. Throws LaunchRefusedError if the launch can't be made safely. */
   buildLaunch(input: LaunchInput): LaunchSpec;
   /** Interprets one hook event (`event` as the hook config named it); the payload is untrusted. */
   parseHook?(event: string, payload: unknown): HookResult;
+  /** Things the launcher should say about launching this agent here (e.g. a user setting Hangar overrides). */
+  notes?(env: NodeJS.ProcessEnv): string[];
 }
 
 export type AgentAdapters = ReadonlyMap<AgentKind, AgentAdapter>;

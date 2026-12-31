@@ -5,13 +5,15 @@
  * user's own settings. Each hook runs `notify` from the installed copy. Resume is `--resume=<uuid>`, and the
  * UUID is validated again here, since sessions.json could have been edited.
  */
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { firstUnsafeBatchArgument, isBatchFile, isUuid, posixQuote } from '../protocol/argv.ts';
+import { isUuid, posixQuote } from '../protocol/argv.ts';
 import type { AttentionSignal } from '../protocol/inbox.ts';
 import { cleanText, isRecord } from '../protocol/json.ts';
-import { resolveExecutable } from '../platform/which.ts';
-import { LaunchRefusedError, type AgentAdapter, type AgentInstall, type HookResult, type LaunchInput, type LaunchSpec } from './adapter.ts';
+import { detectAgent, refuseUnsafeBatch } from './shim.ts';
+import { LaunchRefusedError, type AgentAdapter, type HookResult, type LaunchInput, type LaunchSpec } from './adapter.ts';
+
+export { resolveNpmShim } from './shim.ts';
 
 export const CLAUDE_SETTINGS_FILE = 'claude-settings.json';
 
@@ -26,41 +28,6 @@ export const CLAUDE_HOOKS = [
 ] as const;
 
 const MAX_MESSAGE_CHARS = 300;
-
-/**
- * npm's cmd-shim on Windows (`claude.cmd`) ends in `"%_prog%" "%dp0%\node_modules\…\cli.js" %*`, or names an
- * `.exe` the same way. Its target is resolved so the agent is spawned directly, never through cmd.exe. The
- * target must exist inside the shim's own directory.
- */
-export function resolveNpmShim(shim: string, env: NodeJS.ProcessEnv): AgentInstall | undefined {
-  let text: string;
-  try {
-    text = readFileSync(shim, 'utf8');
-  } catch {
-    return undefined;
-  }
-  const dir = path.win32.dirname(shim);
-  const targets = [...text.matchAll(/"%dp0%\\([^"%]+)"/g)].map((m) => m[1]!).filter((t) => !/^node\.exe$/i.test(t));
-  const target = targets.at(-1);
-  if (target === undefined || target.split(/[\\/]/).includes('..')) return undefined;
-  const file = path.win32.join(dir, target);
-  try {
-    if (!statSync(file).isFile()) return undefined;
-  } catch {
-    return undefined;
-  }
-  if (/\.exe$/i.test(file)) return { executable: file };
-  if (!/\.(c|m)?js$/i.test(file)) return undefined;
-  const bundledNode = path.win32.join(dir, 'node.exe');
-  let node: string | undefined;
-  try {
-    if (statSync(bundledNode).isFile()) node = bundledNode;
-  } catch {
-    node = resolveExecutable('node', env, 'win32');
-  }
-  if (node === undefined) return undefined;
-  return { executable: node, prefixArgs: [file] };
-}
 
 /** The hook command string Claude Code runs (through a POSIX shell, Git Bash on Windows). */
 export function claudeHookCommand(notifyCommand: readonly string[], event: string, platform: NodeJS.Platform = process.platform): string {
@@ -125,11 +92,10 @@ export function claudeAdapter(options: { platform?: NodeJS.Platform } = {}): Age
   const platform = options.platform ?? process.platform;
   return {
     kind: 'claude',
+    label: 'Claude Code',
+    model: { placeholder: 'sonnet, opus, or a model ID', note: 'Passed as --model; empty uses your Claude Code default.', supported: true },
     async detect(env) {
-      const found = resolveExecutable('claude', env, platform);
-      if (found === undefined) return undefined;
-      if (platform === 'win32' && isBatchFile(found)) return resolveNpmShim(found, env) ?? { executable: found };
-      return { executable: found };
+      return detectAgent('claude', env, platform);
     },
     buildLaunch(input: LaunchInput): LaunchSpec {
       const args: string[] = [...(input.install.prefixArgs ?? [])];
@@ -139,12 +105,8 @@ export function claudeAdapter(options: { platform?: NodeJS.Platform } = {}): Age
         if (input.resume.kind !== 'claude' || !isUuid(input.resume.value)) throw new LaunchRefusedError('the conversation reference is not a Claude Code session ID');
         args.push(`--resume=${input.resume.value}`);
       }
-      if (platform === 'win32' && isBatchFile(input.install.executable)) {
-        const bad = firstUnsafeBatchArgument(args);
-        if (bad !== undefined) {
-          throw new LaunchRefusedError(`claude is a .cmd file that couldn't be resolved, and the argument ${JSON.stringify(bad)} can't be passed through cmd.exe safely; install Claude Code's native build or a standard npm shim`);
-        }
-      }
+      if (input.model !== undefined) args.push(`--model=${input.model}`);
+      refuseUnsafeBatch('claude', 'Claude Code', input.install, args, platform);
       writeFileSync(settingsFile, `${JSON.stringify(claudeSettings(input.notifyCommand, platform), null, 2)}\n`, { mode: 0o600 });
       return { argv: [input.install.executable, ...args], env: {} };
     },

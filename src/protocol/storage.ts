@@ -12,6 +12,7 @@ import { sanitizeSettingsLayer, type SettingsLayer } from './settings.ts';
 import {
   SESSION_LIMITS,
   isAgentKind,
+  isModelName,
   isSessionColour,
   isSessionStatus,
   type SessionRecord,
@@ -97,6 +98,7 @@ export function sanitizeSessionRecord(raw: unknown): SessionRecord | undefined {
   if (isSessionColour(raw.colour)) record.colour = raw.colour;
   if (isSessionId(raw.recreatedFromId)) record.recreatedFromId = raw.recreatedFromId;
   if (raw.hooksSilent === true) record.hooksSilent = true;
+  if (isModelName(raw.model)) record.model = raw.model;
   const major = isRecord(raw.hostTarget) ? raw.hostTarget.hostMajor : undefined;
   if (isRecord(raw.hostTarget) && raw.hostTarget.backend === 'pty' && isHostId(raw.hostTarget.hostId) && typeof major === 'number' && Number.isInteger(major) && major >= 1 && major <= 99) {
     record.hostTarget = { backend: 'pty', hostId: raw.hostTarget.hostId, hostMajor: major };

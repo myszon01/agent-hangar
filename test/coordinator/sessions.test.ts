@@ -126,6 +126,27 @@ const startedFiles = (paths: Paths, id: string) => {
 };
 
 describe('sessions: launch, stop, resume, remove', () => {
+  it('lists the agents for the launcher, and passes the chosen model at launch and again on resume', async () => {
+    const h = await harness();
+    try {
+      const agents = await h.api('GET', '/api/agents');
+      assert.equal(agents.status, 200);
+      assert.deepEqual((agents.body['agents'] as { kind: string; installed: boolean }[]).map((a) => [a.kind, a.installed]), [['claude', true]]);
+      h.control.installed = false;
+      assert.equal(((await h.api('GET', '/api/agents')).body['agents'] as { installed: boolean }[])[0]!.installed, false);
+      h.control.installed = true;
+
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, model: 'opus' }));
+      await eventually(() => startedFiles(h.paths, s.id).length === 1);
+      const args = startedFiles(h.paths, s.id)[0]!.args;
+      assert.deepEqual(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2), ['--model', 'opus']);
+      assert.equal(h.coordinator.sessions.record(s.id)?.model, 'opus');
+      assert.equal((await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, model: '--yolo' })).status, 400);
+    } finally {
+      await h.close();
+    }
+  });
+
   it('launches the agent in the host, projects only the view, stops, resumes and removes it', async () => {
     const h = await harness();
     try {

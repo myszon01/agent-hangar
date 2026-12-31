@@ -19,8 +19,10 @@ export function fakeAdapters(): { adapters: AgentAdapters; control: FakeAgentCon
   const control: FakeAgentControl = { extra: [], installed: true, hooks: false };
   const adapter: AgentAdapter = {
     kind: 'claude',
+    label: 'Claude Code',
+    model: { placeholder: 'sonnet', note: 'fake', supported: true },
     detect: async () => (control.installed ? { executable: process.execPath, version: 'fake' } : undefined),
-    buildLaunch: ({ install, sessionDir, resume, notifyCommand }) => ({
+    buildLaunch: ({ install, sessionDir, resume, notifyCommand, model }) => ({
       argv: [
         install.executable,
         FAKE_AGENT,
@@ -28,6 +30,7 @@ export function fakeAdapters(): { adapters: AgentAdapters; control: FakeAgentCon
         sessionDir,
         ...(control.hooks ? ['--notify', JSON.stringify(notifyCommand)] : []),
         ...(resume !== undefined ? ['--resume', resume.value] : []),
+        ...(model !== undefined ? ['--model', model] : []),
         ...control.extra,
       ],
       env: { FAKE_AGENT: '1' },

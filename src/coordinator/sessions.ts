@@ -22,7 +22,7 @@ import { LaunchRefusedError, type AgentAdapters, type LaunchSpec } from '../agen
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
 import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
-import { TERMINAL_SIZE, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
+import { TERMINAL_SIZE, type AgentInfo, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
 import { bucketKeyFor, checkRevision, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
 import { parseTailResult, type HostSessionInfo } from '../protocol/host.ts';
 import { makeId } from '../protocol/ids.ts';
@@ -294,7 +294,28 @@ export class SessionManager {
   // -------------------------------------------------------------------------------------------------------
   // Lifecycle
 
+  /** The agents this version supports and which are installed, for the launcher. */
+  async agents(): Promise<AgentInfo[]> {
+    const env = this.#env();
+    const list: AgentInfo[] = [];
+    for (const adapter of this.#o.adapters.values()) {
+      let installed = false;
+      let notes: string[] = [];
+      try {
+        installed = (await adapter.detect(env)) !== undefined;
+        notes = installed ? (adapter.notes?.(env) ?? []).slice(0, 4) : [];
+      } catch (error) {
+        this.#o.log(`could not check for ${adapter.kind}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      list.push({ kind: adapter.kind, label: adapter.label, installed, model: { ...adapter.model }, notes });
+    }
+    return list;
+  }
+
   async launch(request: LaunchRequest): Promise<SessionView> {
+    if (request.model !== undefined && this.#o.adapters.get(request.kind)?.model.supported === false) {
+      throw new SessionError('launch_refused', `${request.kind} takes no model from Hangar`);
+    }
     const adapter = this.#o.adapters.get(request.kind);
     if (adapter === undefined) throw new SessionError('agent_not_found', `${request.kind} support is not available in this version yet`);
     // Counted and reserved synchronously, before the first await, so concurrent launches can't pass the cap.
@@ -317,6 +338,7 @@ export class SessionManager {
       kind: request.kind,
       cwd,
       bucketKey,
+      ...(request.model !== undefined && { model: request.model }),
       status: 'starting',
       createdAt: new Date(this.#now()).toISOString(),
     };
@@ -354,7 +376,7 @@ export class SessionManager {
     mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
     let spec: LaunchSpec;
     try {
-      spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, notifyCommand: this.#notifyCommand(host.info.versionId), ...(resume !== undefined && { resume }) });
+      spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, notifyCommand: this.#notifyCommand(host.info.versionId), ...(resume !== undefined && { resume }), ...(record.model !== undefined && { model: record.model }) });
     } catch (error) {
       if (error instanceof LaunchRefusedError) throw new SessionError(resume !== undefined ? 'not_resumable' : 'launch_refused', error.message);
       throw error;

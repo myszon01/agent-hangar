@@ -5,7 +5,8 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { InboxItem } from '../../src/protocol/inbox.ts';
-import type { SessionView } from '../../src/protocol/session.ts';
+import type { AgentInfo } from '../../src/protocol/api.ts';
+import { isAgentKind, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
 
@@ -326,9 +327,23 @@ function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView
   );
 }
 
-function Launcher(props: { onCancel: () => void; onLaunch: (body: { kind: 'claude'; cwd: string; name?: string }) => void }) {
+type LaunchBody = { kind: AgentKind; cwd: string; name?: string; model?: string };
+
+function Launcher(props: { onCancel: () => void; onLaunch: (body: LaunchBody) => void }) {
   const [cwd, setCwd] = useState('');
   const [name, setName] = useState('');
+  const [model, setModel] = useState('');
+  const [agents, setAgents] = useState<AgentInfo[] | undefined>();
+  const [kind, setKind] = useState<AgentKind>(() => {
+    const last = localStorage.getItem('agent-hangar:last-kind');
+    return isAgentKind(last) ? last : 'claude';
+  });
+  useEffect(() => {
+    void api<{ agents: AgentInfo[] }>('GET', '/api/agents')
+      .then((r) => setAgents(r.agents))
+      .catch(() => setAgents([]));
+  }, []);
+  const agent = agents?.find((a) => a.kind === kind);
   // A modal <dialog> in the top layer: above every pane on any screen size, with focus kept inside it.
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -350,17 +365,30 @@ function Launcher(props: { onCancel: () => void; onLaunch: (body: { kind: 'claud
       aria-label="New session"
       onSubmit={(e) => {
         e.preventDefault();
-        props.onLaunch({ kind: 'claude', cwd: cwd.trim(), ...(name.trim() !== '' && { name: name.trim() }) });
+        localStorage.setItem('agent-hangar:last-kind', kind);
+        const m = model.trim();
+        props.onLaunch({ kind, cwd: cwd.trim(), ...(name.trim() !== '' && { name: name.trim() }), ...(m !== '' && agent?.model.supported !== false && { model: m }) });
       }}
     >
       <h2>New session</h2>
       <p className="note">Esc cancels.</p>
       <label>
         Agent
-        <select value="claude" disabled>
-          <option value="claude">Claude Code</option>
+        <select value={kind} onChange={(e) => isAgentKind(e.target.value) && setKind(e.target.value)}>
+          {(agents ?? [{ kind: 'claude', label: 'Claude Code', installed: true } as AgentInfo]).map((a) => (
+            <option key={a.kind} value={a.kind}>
+              {a.label}
+              {a.installed ? '' : ' (not found on PATH)'}
+            </option>
+          ))}
         </select>
       </label>
+      {agent !== undefined && !agent.installed && <p className="note warn">{agent.label} was not found on PATH. Install it, or start Hangar from a terminal where it is on PATH.</p>}
+      {agent?.notes.map((note) => (
+        <p key={note} className="note warn">
+          {note}
+        </p>
+      ))}
       <label>
         Folder (absolute path, or starting with ~)
         <input value={cwd} onChange={(e) => setCwd(e.target.value)} required autoFocus spellCheck={false} placeholder="~/project" />
@@ -369,6 +397,20 @@ function Launcher(props: { onCancel: () => void; onLaunch: (body: { kind: 'claud
         Name (optional)
         <input value={name} onChange={(e) => setName(e.target.value)} />
       </label>
+      <label>
+        Model (optional)
+        <input
+          value={model}
+          onChange={(e) => setModel(e.target.value)}
+          spellCheck={false}
+          disabled={agent?.model.supported === false}
+          placeholder={agent?.model.placeholder ?? ''}
+          aria-describedby="model-note"
+        />
+      </label>
+      <p id="model-note" className="note">
+        {agent?.model.note ?? 'Empty uses the agent\'s default.'}
+      </p>
       <div className="row">
         <button type="submit">Start session</button>
         <button type="button" onClick={props.onCancel}>
