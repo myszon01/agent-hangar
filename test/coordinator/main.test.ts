@@ -31,10 +31,11 @@ describe('the coordinator', () => {
       assert.equal(discovery?.port, coordinator.port);
       assert.equal(discovery?.pid, process.pid);
       if (process.platform !== 'win32') assert.equal(statSync(discoveryPath(paths)).mode & 0o777, 0o600);
-      assert.equal((await findCoordinator(paths))?.instanceId, coordinator.instanceId);
+      const found = await findCoordinator(paths);
+      assert.equal(found?.discovery.instanceId, coordinator.instanceId);
 
       let openedFile: string | undefined;
-      const result = await openDashboard(paths, discovery!, { opener: async (file) => ((openedFile = file), true) });
+      const result = await openDashboard(paths, found!, { opener: async (file) => ((openedFile = file), true) });
       assert.equal(result.opened, true);
       assert.ok(openedFile !== undefined && path.dirname(openedFile) === paths.runtime);
       if (process.platform !== 'win32') assert.equal(statSync(openedFile).mode & 0o777, 0o600);
@@ -55,7 +56,8 @@ describe('the coordinator', () => {
       const state = await raw(coordinator.port, { path: '/api/state', headers: { Authorization: `Bearer ${credential}` } });
       assert.equal((state.json() as { instanceId: string }).instanceId, coordinator.instanceId);
 
-      const printed = await openDashboard(paths, discovery!, { print: true });
+      await assert.rejects(openDashboard(paths, found!, { print: true }), /HTTP 401/, "a verified challenge is used once");
+      const printed = await openDashboard(paths, (await findCoordinator(paths))!, { print: true });
       assert.match(printed.codeUrl!, new RegExp(`^http://127\\.0\\.0\\.1:${coordinator.port}/#code=[A-Za-z0-9_-]{22}$`));
     } finally {
       await coordinator.close();
@@ -93,9 +95,57 @@ describe('the coordinator', () => {
     try {
       assert.deepEqual(readdirSync(paths.runtime).filter((f) => f.startsWith('open-')), []);
       assert.ok(existsSync(path.join(paths.runtime, 'keep.txt')));
-      assert.equal((await findCoordinator(paths))?.instanceId, second.instanceId);
+      assert.equal((await findCoordinator(paths))?.discovery.instanceId, second.instanceId);
     } finally {
       await second.close();
+    }
+  });
+
+  it('a squatter on a dead coordinator\'s port gets no secret and no proof, and the CLI gives up', async () => {
+    const { createServer: createHttp } = await import('node:http');
+    const paths = fresh();
+    const real = await startCoordinator(paths, { version: '0', log: quiet, flags: { bind: { port: 0 } } });
+    const stale = readFileSync(discoveryPath(paths), 'utf8');
+    const port = real.port;
+    await real.close(); // as if killed with -9: the file stays
+    writeFileSync(discoveryPath(paths), stale);
+
+    // Another local user binds the same port and answers like a coordinator.
+    const seen: { url: string; auth?: string; body: string }[] = [];
+    const squatter = createHttp((req, res) => {
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', () => {
+        seen.push({ url: req.url ?? '', ...(req.headers.authorization !== undefined && { auth: req.headers.authorization }), body });
+        res.setHeader('Content-Type', 'application/json');
+        if (req.url === '/api/health') return res.end(JSON.stringify({ ok: true, protocol: 1 }));
+        if (req.url === '/api/auth/challenge') return res.end(JSON.stringify({ serverNonce: 'f'.repeat(64), proof: 'e'.repeat(64) }));
+        res.end(JSON.stringify({ code: 'A'.repeat(22), expiresAt: new Date().toISOString() }));
+      });
+    });
+    await new Promise<void>((r) => squatter.listen(port, '127.0.0.1', r));
+    try {
+      // The recorded PID is this (live) test process, so only the proof stands between the CLI and the squatter.
+      assert.equal(await findCoordinator(paths), undefined);
+      assert.deepEqual(seen.map((s) => s.url), ['/api/health', '/api/auth/challenge'], 'it never asked for a launch code');
+      const control = readFileSync(path.join(paths.state, 'tokens', 'control'));
+      for (const request of seen) {
+        assert.equal(request.auth, undefined);
+        assert.ok(!request.body.includes(control.toString('base64url')) && !request.body.includes(control.toString('hex')));
+      }
+      assert.deepEqual(Object.keys(JSON.parse(seen[1]!.body)), ['clientNonce'], 'the challenge carries only a random nonce');
+
+      // With a dead PID in coordinator.json, the CLI doesn't even connect.
+      const dead = JSON.parse(stale) as Record<string, unknown>;
+      const { spawnSync } = await import('node:child_process');
+      dead['pid'] = Number(spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout);
+      delete dead['identity'];
+      writeFileSync(discoveryPath(paths), JSON.stringify(dead));
+      seen.length = 0;
+      assert.equal(await findCoordinator(paths), undefined);
+      assert.equal(seen.length, 0);
+    } finally {
+      squatter.close();
     }
   });
 });

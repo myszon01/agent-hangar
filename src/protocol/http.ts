@@ -4,7 +4,6 @@
  * discovery file. Pure functions: the coordinator applies them, the CLI and the SPA use the same validators.
  */
 import { isIsoTime, isRecord, parseJsonStrict } from './json.ts';
-import { CREDENTIAL_PATTERN } from './terminal.ts';
 import { HTTP_API_VERSION } from './version.ts';
 
 export const HTTP_LIMITS = {
@@ -23,7 +22,7 @@ export const HTTP_LIMITS = {
 export const LAUNCH_CODE_PATTERN = /^[A-Za-z0-9_-]{22}$/;
 
 /** What this API can do; a cached SPA checks these before using a route (follow-up row of section 14). */
-export const HTTP_CAPABILITIES = ['auth.exchange', 'events.sse', 'state'] as const;
+export const HTTP_CAPABILITIES = ['auth.challenge', 'auth.exchange', 'events.sse', 'state'] as const;
 export type HttpCapability = (typeof HTTP_CAPABILITIES)[number];
 
 export const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '[::1]'] as const;
@@ -56,8 +55,42 @@ export function bearerToken(header: string | undefined, pattern: RegExp): string
   return match !== null && pattern.test(match[1]!) ? match[1] : undefined;
 }
 
-/** The control secret as a bearer token: 32 bytes, base64url (43 characters), like a credential. */
-export const CONTROL_TOKEN_PATTERN = CREDENTIAL_PATTERN;
+// ---------------------------------------------------------------------------------------------------------
+// The control handshake (section 5.6, item 1): the CLI proves it holds the control secret, and the coordinator
+// proves it holds it too, without the secret ever being sent. Like host protocol v1 (section 5.1):
+//   1. CLI → POST /api/auth/challenge {clientNonce}
+//   2. coordinator → {serverNonce, proof: HMAC(control, input('coordinator', clientNonce, serverNonce, port))}
+//      The CLI checks the proof, in constant time, before it sends anything else: a process squatting a stale
+//      port can't produce it.
+//   3. CLI → POST /api/auth/launch-code {clientNonce, serverNonce, proof: HMAC(control, input('cli', serverNonce,
+//      clientNonce, port)), launcher?}. The server nonce is single use and lives 30 s.
+
+export const CONTROL_PROTOCOL = 'agent-hangar/coordinator/v1';
+export const NONCE_PATTERN = /^[0-9a-f]{64}$/;
+export const PROOF_PATTERN = /^[0-9a-f]{64}$/;
+export const CONTROL_LIMITS = { challengeTtlMs: 30_000, maxChallenges: 64 } as const;
+
+/** The HMAC input of each side's proof; the role and the nonce order keep the two from being swapped. */
+export function controlProofInput(role: 'coordinator' | 'cli', first: string, second: string, port: number): string {
+  return `${CONTROL_PROTOCOL}\0${role}\0${first}\0${second}\0${port}`;
+}
+
+export function parseChallengeRequest(body: unknown): { clientNonce: string } | undefined {
+  if (!isRecord(body) || Object.keys(body).length !== 1 || typeof body['clientNonce'] !== 'string' || !NONCE_PATTERN.test(body['clientNonce'])) return undefined;
+  return { clientNonce: body['clientNonce'] };
+}
+
+export interface ChallengeResponse {
+  serverNonce: string;
+  proof: string;
+}
+
+export function parseChallengeResponse(value: unknown): ChallengeResponse | undefined {
+  if (!isRecord(value) || Object.keys(value).length !== 2) return undefined;
+  const { serverNonce, proof } = value;
+  if (typeof serverNonce !== 'string' || !NONCE_PATTERN.test(serverNonce) || typeof proof !== 'string' || !PROOF_PATTERN.test(proof)) return undefined;
+  return { serverNonce, proof };
+}
 
 export function parseExchangeRequest(body: unknown): { code: string } | undefined {
   if (!isRecord(body) || Object.keys(body).length !== 1 || typeof body['code'] !== 'string') return undefined;
@@ -67,13 +100,23 @@ export function parseExchangeRequest(body: unknown): { code: string } | undefine
 /** The launcher page the CLI writes into the runtime directory (section 5.6, item 2). */
 export const LAUNCHER_FILE_PATTERN = /^open-[0-9a-f]{32}\.html$/;
 
-/** `POST /api/auth/launch-code`: optionally names the launcher page to delete once the code is used or expires. */
-export function parseLaunchCodeRequest(body: unknown): { launcher?: string } | undefined {
+export interface LaunchCodeRequest {
+  clientNonce: string;
+  serverNonce: string;
+  proof: string;
+  /** The launcher page to delete once the code is used or expires. */
+  launcher?: string;
+}
+
+/** `POST /api/auth/launch-code`: the CLI's half of the control handshake, and optionally a launcher page. */
+export function parseLaunchCodeRequest(body: unknown): LaunchCodeRequest | undefined {
   if (!isRecord(body)) return undefined;
-  const keys = Object.keys(body);
-  if (keys.length === 0) return {};
-  if (keys.length !== 1 || typeof body['launcher'] !== 'string' || !LAUNCHER_FILE_PATTERN.test(body['launcher'])) return undefined;
-  return { launcher: body['launcher'] };
+  for (const key of Object.keys(body)) if (!['clientNonce', 'serverNonce', 'proof', 'launcher'].includes(key)) return undefined;
+  const { clientNonce, serverNonce, proof, launcher } = body;
+  if (typeof clientNonce !== 'string' || !NONCE_PATTERN.test(clientNonce) || typeof serverNonce !== 'string' || !NONCE_PATTERN.test(serverNonce)) return undefined;
+  if (typeof proof !== 'string' || !PROOF_PATTERN.test(proof)) return undefined;
+  if (launcher !== undefined && (typeof launcher !== 'string' || !LAUNCHER_FILE_PATTERN.test(launcher))) return undefined;
+  return { clientNonce, serverNonce, proof, ...(launcher !== undefined && { launcher }) };
 }
 
 export interface ExchangeResponse {
@@ -91,23 +134,22 @@ export function parseLaunchCodeResponse(value: unknown): LaunchCodeResponse | un
   return { code: value['code'], expiresAt: value['expiresAt'] };
 }
 
+/**
+ * `GET /api/health` needs no credential, so it says only that a coordinator speaking this API answers. Nothing
+ * that identifies the instance: a squatter could otherwise copy it. The CLI identifies the coordinator by the
+ * control handshake; the dashboard reads the instance and capabilities from `/api/state`.
+ */
 export interface HealthResponse {
   ok: true;
   /** HTTP_API_VERSION. */
   protocol: number;
-  /** The package version. */
-  version: string;
-  instanceId: string;
-  capabilities: string[];
 }
 
 export function parseHealthResponse(value: unknown): HealthResponse | undefined {
   if (!isRecord(value) || value['ok'] !== true) return undefined;
-  const { protocol, version, instanceId, capabilities } = value;
+  const { protocol } = value;
   if (typeof protocol !== 'number' || !Number.isInteger(protocol)) return undefined;
-  if (typeof version !== 'string' || version.length > 64 || typeof instanceId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(instanceId)) return undefined;
-  if (!Array.isArray(capabilities) || capabilities.length > 64 || !capabilities.every((c) => typeof c === 'string' && c.length <= 64)) return undefined;
-  return { ok: true, protocol, version, instanceId, capabilities: [...(capabilities as string[])] };
+  return { ok: true, protocol };
 }
 
 export interface ApiError {
@@ -129,6 +171,8 @@ export interface DiscoveryFile {
   protocol: number;
   version: string;
   startedAt: string;
+  /** The coordinator's process identity (src/platform/lock.ts), when the platform has one. */
+  identity?: string;
 }
 
 export function parseDiscoveryFile(raw: string): DiscoveryFile | undefined {
@@ -143,7 +187,9 @@ export function parseDiscoveryFile(raw: string): DiscoveryFile | undefined {
   if (host !== '127.0.0.1' && host !== '::1') return undefined;
   if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) return undefined;
   if (typeof protocol !== 'number' || !Number.isInteger(protocol) || typeof version !== 'string' || version.length > 64 || !isIsoTime(startedAt)) return undefined;
-  return { schemaVersion: DISCOVERY_SCHEMA_VERSION, instanceId, pid, host, port, protocol, version, startedAt };
+  const identity = v['identity'];
+  if (identity !== undefined && (typeof identity !== 'string' || identity.length > 200)) return undefined;
+  return { schemaVersion: DISCOVERY_SCHEMA_VERSION, instanceId, pid, host, port, protocol, version, startedAt, ...(identity !== undefined && { identity }) };
 }
 
 /** The dashboard URL for a discovery file, with no code in it. */

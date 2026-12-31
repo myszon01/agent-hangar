@@ -6,29 +6,32 @@
  * - gets no CORS headers, ever; a preflight is answered 405, so a cross-origin request with a body never runs;
  * - gets `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
  * Dashboard routes need `Authorization: Bearer <credential>`. Routes that change state also need our own
- * `Origin` and `Content-Type: application/json` (L1). The launch-code route takes only the control secret and
- * refuses any request with an `Origin`: it is for the CLI, never a browser. Bodies are at most 64 KiB, read
- * before parsing and refused with 413 past that.
+ * `Origin` and `Content-Type: application/json` (L1). The control handshake routes (challenge, launch-code) are
+ * for the CLI, never a browser, and refuse any request with an `Origin`; the control secret itself is never sent
+ * (protocol/http.ts). Bodies are at most 64 KiB, read before parsing and refused with 413 past that.
+ *
+ * Connections are bounded (L9): at most 256 at once, closed after 10 s without a request, 10 s to send the
+ * headers and 30 s for the whole request. An event stream is re-checked on every heartbeat and closed once its
+ * credential expires or is revoked.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { encodeSseEvent, parseLastEventId } from '../protocol/events.ts';
 import {
-  CONTROL_TOKEN_PATTERN,
   HTTP_API_VERSION,
-  HTTP_CAPABILITIES,
   HTTP_LIMITS,
   bearerToken,
   isAllowedHost,
   isOwnOrigin,
   ownOrigins,
+  parseChallengeRequest,
   parseExchangeRequest,
   parseLaunchCodeRequest,
   type HealthResponse,
 } from '../protocol/http.ts';
 import { parseJsonStrict } from '../protocol/json.ts';
 import { CREDENTIAL_PATTERN } from '../protocol/terminal.ts';
-import { isControlSecret, type CredentialStore, type LaunchCodes } from './auth.ts';
+import { ControlChallenges, type CredentialStore, type LaunchCodes } from './auth.ts';
 import type { EventLog } from './events.ts';
 
 export const SERVER_LIMITS = {
@@ -36,7 +39,14 @@ export const SERVER_LIMITS = {
   /** A stream whose client doesn't read this much is closed; it resumes with Last-Event-ID. */
   maxStreamBufferBytes: 1024 * 1024,
   heartbeatMs: 25_000,
+  maxConnections: 256,
+  /** A connection with no request in progress (silent, or idle after one) is closed after this long. */
+  idleTimeoutMs: 10_000,
+  headersTimeoutMs: 10_000,
+  requestTimeoutMs: 30_000,
 } as const;
+
+export type ServerTimings = Partial<Record<'heartbeatMs' | 'maxConnections' | 'idleTimeoutMs' | 'headersTimeoutMs' | 'requestTimeoutMs', number>>;
 
 export interface CoordinatorServerOptions {
   version: string;
@@ -51,6 +61,9 @@ export interface CoordinatorServerOptions {
   /** Adds the Vite dev origin (AGENT_HANGAR_DEV=1 only). */
   dev?: boolean;
   log?: (line: string) => void;
+  /** Shorter limits, for tests. */
+  timings?: ServerTimings;
+  now?: () => number;
 }
 
 class HttpError extends Error {
@@ -120,22 +133,34 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
 export class CoordinatorServer {
   readonly #options: CoordinatorServerOptions;
   readonly #server: Server;
-  readonly #streams = new Set<ServerResponse>();
+  readonly #streams = new Map<ServerResponse, string>();
+  readonly #challenges: ControlChallenges;
+  readonly #limits: Required<ServerTimings>;
   #port = 0;
   #origins: string[] = [];
 
   constructor(options: CoordinatorServerOptions) {
     this.#options = options;
-    this.#server = createServer((req, res) => {
+    this.#limits = { ...SERVER_LIMITS, ...options.timings };
+    this.#challenges = new ControlChallenges(options.controlSecret, options.now);
+    options.credentials.onRevoke(() => this.#recheckStreams());
+    this.#server = createServer({ connectionsCheckingInterval: Math.min(1000, this.#limits.headersTimeoutMs) }, (req, res) => {
       this.#handle(req, res).catch((error: unknown) => {
         if (error instanceof HttpError) return sendError(res, error.status, error.code, error.message);
         this.#log(`internal error on ${req.method} ${(req.url ?? '').slice(0, 200)}: ${error instanceof Error ? error.message : String(error)}`);
         sendError(res, 500, 'internal', 'internal error');
       });
     });
-    this.#server.headersTimeout = 10_000;
-    this.#server.requestTimeout = 30_000;
+    this.#server.headersTimeout = this.#limits.headersTimeoutMs;
+    this.#server.requestTimeout = this.#limits.requestTimeoutMs;
+    this.#server.keepAliveTimeout = Math.min(5000, this.#limits.idleTimeoutMs);
     this.#server.maxHeadersCount = 64;
+    this.#server.maxConnections = this.#limits.maxConnections;
+    // A connection that never sends a request (or stops between requests) is closed. Event streams turn this
+    // off for their socket, since they are quiet by design between heartbeats.
+    this.#server.on('connection', (socket) => {
+      socket.setTimeout(this.#limits.idleTimeoutMs, () => socket.destroy());
+    });
   }
 
   get port(): number {
@@ -158,7 +183,7 @@ export class CoordinatorServer {
   }
 
   async close(): Promise<void> {
-    for (const res of this.#streams) res.end();
+    for (const res of this.#streams.keys()) res.end();
     this.#streams.clear();
     await new Promise<void>((resolve) => {
       this.#server.close(() => resolve());
@@ -184,15 +209,11 @@ export class CoordinatorServer {
     const route = `${method} ${url.pathname}`;
     switch (route) {
       case 'GET /api/health': {
-        const body: HealthResponse = {
-          ok: true,
-          protocol: HTTP_API_VERSION,
-          version: this.#options.version,
-          instanceId: this.#options.events.instanceId,
-          capabilities: [...HTTP_CAPABILITIES],
-        };
+        const body: HealthResponse = { ok: true, protocol: HTTP_API_VERSION };
         return sendJson(res, 200, body);
       }
+      case 'POST /api/auth/challenge':
+        return this.#challenge(req, res);
       case 'POST /api/auth/launch-code':
         return this.#launchCode(req, res);
       case 'POST /api/auth/exchange':
@@ -201,28 +222,35 @@ export class CoordinatorServer {
         this.#requireCredential(req);
         return sendJson(res, 200, this.#options.state());
       case 'GET /api/events':
-        this.#requireCredential(req);
-        return this.#eventStream(req, res);
+        return this.#eventStream(req, res, this.#requireCredential(req));
       default:
         throw new HttpError(404, 'not_found', `no route ${method} ${url.pathname.slice(0, 100)}`);
     }
   }
 
-  #requireCredential(req: IncomingMessage): void {
+  #requireCredential(req: IncomingMessage): string {
     const token = bearerToken(req.headers.authorization, CREDENTIAL_PATTERN);
     if (token === undefined || !this.#options.credentials.verify(token)) throw new HttpError(401, 'unauthorized', 'a dashboard credential is required');
+    return token;
   }
 
   #requireOwnOrigin(req: IncomingMessage): void {
     if (!isOwnOrigin(req.headers.origin, this.#origins)) throw new HttpError(403, 'bad_origin', 'requests that change state must come from the dashboard');
   }
 
+  async #challenge(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.headers.origin !== undefined) throw new HttpError(403, 'bad_origin', 'the control handshake is for the CLI, never a browser');
+    const body = parseChallengeRequest(await readJsonBody(req));
+    if (body === undefined) throw new HttpError(400, 'bad_request', 'expected {"clientNonce": "<64 hex>"}');
+    sendJson(res, 200, this.#challenges.answer(body.clientNonce, this.#port));
+  }
+
   async #launchCode(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (req.headers.origin !== undefined) throw new HttpError(403, 'bad_origin', 'launch codes are minted by the CLI, never from a browser');
-    const token = bearerToken(req.headers.authorization, CONTROL_TOKEN_PATTERN);
-    if (token === undefined || !isControlSecret(token, this.#options.controlSecret)) throw new HttpError(401, 'unauthorized', 'the control secret is required');
     const body = parseLaunchCodeRequest(await readJsonBody(req));
-    if (body === undefined) throw new HttpError(400, 'bad_request', 'expected {} or {"launcher": "open-<hex>.html"}');
+    if (body === undefined) throw new HttpError(400, 'bad_request', 'expected the control handshake: {clientNonce, serverNonce, proof, launcher?}');
+    // The server nonce is consumed here, right or wrong (single use).
+    if (!this.#challenges.accept(body, this.#port)) throw new HttpError(401, 'unauthorized', 'the control proof is wrong, or its challenge expired or was used');
     const launcher = body.launcher;
     const remove = this.#options.removeLauncher;
     const { code, expiresAt } = this.#options.codes.mint(launcher !== undefined && remove !== undefined ? () => remove(launcher) : undefined);
@@ -239,12 +267,18 @@ export class CoordinatorServer {
     sendJson(res, 200, { credential, expiresAt: new Date(expiresAt).toISOString() });
   }
 
-  #eventStream(req: IncomingMessage, res: ServerResponse): void {
+  /** Closes event streams whose credential has expired or been revoked. */
+  #recheckStreams(): void {
+    for (const [res, credential] of this.#streams) if (!this.#options.credentials.isValid(credential)) res.destroy();
+  }
+
+  #eventStream(req: IncomingMessage, res: ServerResponse, credential: string): void {
     if (this.#streams.size >= SERVER_LIMITS.maxEventStreams) throw new HttpError(503, 'too_many_streams', 'too many event streams are open');
     const events = this.#options.events;
     res.writeHead(200, { ...BASE_HEADERS, 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive' });
     res.flushHeaders();
-    this.#streams.add(res);
+    req.socket.setTimeout(0); // quiet by design between heartbeats; the heartbeat re-checks the credential instead
+    this.#streams.set(res, credential);
     const write = (text: string) => {
       res.write(text);
       if (res.writableLength > SERVER_LIMITS.maxStreamBufferBytes) res.destroy(); // a client that doesn't read
@@ -254,7 +288,10 @@ export class CoordinatorServer {
     if (missed === 'reset') write(encodeSseEvent(events.resetEvent()));
     else for (const event of missed) write(encodeSseEvent(event));
     const unsubscribe = events.subscribe((event) => write(encodeSseEvent(event)));
-    const heartbeat = setInterval(() => write(': keep-alive\n\n'), SERVER_LIMITS.heartbeatMs);
+    const heartbeat = setInterval(() => {
+      if (!this.#options.credentials.isValid(credential)) return void res.destroy();
+      write(': keep-alive\n\n');
+    }, this.#limits.heartbeatMs);
     heartbeat.unref();
     res.on('close', () => {
       clearInterval(heartbeat);

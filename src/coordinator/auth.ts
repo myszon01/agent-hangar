@@ -7,11 +7,13 @@
  *   exchanged or expires.
  * - Credentials: 256 random bits, base64url. Stored only as SHA-256 hashes, in memory and in
  *   `tokens/credentials.json` (0600), so a restart doesn't log the dashboard out. Idle expiry 12 h, absolute 7 days.
- * - The control secret (`tokens/control`) mints launch codes; it is compared in constant time.
+ * - The control secret (`tokens/control`) mints launch codes, through the control handshake (`ControlChallenges`):
+ *   it is never sent. The coordinator proves it holds the secret first, so a process squatting a stale port
+ *   learns nothing; the CLI's proof is bound to a single-use server nonce, so a recorded one can't be replayed.
  */
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
-import { HTTP_LIMITS } from '../protocol/http.ts';
+import { CONTROL_LIMITS, HTTP_LIMITS, controlProofInput } from '../protocol/http.ts';
 import { isIsoTime, isRecord, parseJsonStrict } from '../protocol/json.ts';
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -93,6 +95,7 @@ export class CredentialStore {
   readonly #file: string;
   readonly #now: () => number;
   readonly #credentials = new Map<string, StoredCredential>();
+  readonly #revokeListeners = new Set<() => void>();
   #persisting: Promise<void> = Promise.resolve();
 
   constructor(file: string, now: () => number = Date.now) {
@@ -150,8 +153,24 @@ export class CredentialStore {
     return true;
   }
 
+  /**
+   * Whether `credential` is still valid, without counting as a use: for re-checking an open event stream, which
+   * mustn't keep an otherwise idle credential alive.
+   */
+  isValid(credential: string): boolean {
+    const stored = this.#credentials.get(sha256(credential));
+    return stored !== undefined && !this.#expired(stored);
+  }
+
+  /** Runs `listener` after credentials are revoked (open streams then close). */
+  onRevoke(listener: () => void): () => void {
+    this.#revokeListeners.add(listener);
+    return () => this.#revokeListeners.delete(listener);
+  }
+
   async revokeAll(): Promise<void> {
     this.#credentials.clear();
+    for (const listener of [...this.#revokeListeners]) listener();
     await this.#persist();
   }
 
@@ -187,8 +206,59 @@ export class CredentialStore {
   }
 }
 
-/** Constant-time comparison of a bearer token with the control secret. */
-export function isControlSecret(token: string, secret: Buffer): boolean {
-  const given = Buffer.from(token, 'base64url');
-  return given.length === secret.length && base64url(given) === token && timingSafeEqual(given, secret);
+export function controlProof(secret: Buffer, role: 'coordinator' | 'cli', first: string, second: string, port: number): string {
+  return createHmac('sha256', secret).update(controlProofInput(role, first, second, port)).digest('hex');
+}
+
+/** Constant-time comparison of two hex proofs of equal length. */
+export function proofsEqual(given: string, expected: string): boolean {
+  const a = Buffer.from(given, 'hex');
+  const b = Buffer.from(expected, 'hex');
+  return a.length === b.length && a.length === 32 && timingSafeEqual(a, b);
+}
+
+/** The coordinator's half of the control handshake (protocol/http.ts). */
+export class ControlChallenges {
+  readonly #secret: Buffer;
+  readonly #now: () => number;
+  /** serverNonce → the clientNonce it answered and when it expires. */
+  readonly #open = new Map<string, { clientNonce: string; expiresAt: number }>();
+
+  constructor(secret: Buffer, now: () => number = Date.now) {
+    this.#secret = secret;
+    this.#now = now;
+  }
+
+  /** Answers a challenge: a fresh server nonce and the coordinator's proof. */
+  answer(clientNonce: string, port: number): { serverNonce: string; proof: string } {
+    this.#prune();
+    if (this.#open.size >= CONTROL_LIMITS.maxChallenges) {
+      const [oldest] = this.#open.keys();
+      this.#open.delete(oldest!);
+    }
+    const serverNonce = randomBytes(32).toString('hex');
+    this.#open.set(serverNonce, { clientNonce, expiresAt: this.#now() + CONTROL_LIMITS.challengeTtlMs });
+    return { serverNonce, proof: controlProof(this.#secret, 'coordinator', clientNonce, serverNonce, port) };
+  }
+
+  /**
+   * Whether the CLI's proof is right for an open challenge. The server nonce is removed in the same synchronous
+   * step, right or wrong, so it can't be tried twice.
+   */
+  accept(request: { clientNonce: string; serverNonce: string; proof: string }, port: number): boolean {
+    const open = this.#open.get(request.serverNonce);
+    if (open === undefined) return false;
+    this.#open.delete(request.serverNonce);
+    if (open.expiresAt <= this.#now() || open.clientNonce !== request.clientNonce) return false;
+    return proofsEqual(request.proof, controlProof(this.#secret, 'cli', request.serverNonce, request.clientNonce, port));
+  }
+
+  get size(): number {
+    return this.#open.size;
+  }
+
+  #prune(): void {
+    const now = this.#now();
+    for (const [nonce, open] of this.#open) if (open.expiresAt <= now) this.#open.delete(nonce);
+  }
 }

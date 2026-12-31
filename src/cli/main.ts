@@ -98,7 +98,7 @@ async function showDashboard(paths: HangarPaths, io: Io, flags: DashboardFlags):
 async function start(paths: HangarPaths, io: Io, flags: DashboardFlags): Promise<number> {
   const running = await findCoordinator(paths);
   if (running !== undefined) {
-    io.out(`A coordinator is already running (pid ${running.pid}).\n`);
+    io.out(`A coordinator is already running (pid ${running.discovery.pid}).\n`);
     return flags.open ? showDashboard(paths, io, flags) : 0;
   }
   return runCoordinator(paths, {

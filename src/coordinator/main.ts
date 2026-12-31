@@ -13,6 +13,7 @@ import path from 'node:path';
 import { readFileBounded } from '../platform/files.ts';
 import { ensurePrivateDir } from '../platform/ipc.ts';
 import type { HangarPaths } from '../platform/paths.ts';
+import { processIdentity } from '../platform/lock.ts';
 import { loadOrCreateSecret } from '../platform/secret.ts';
 import { DISCOVERY_SCHEMA_VERSION, HTTP_API_VERSION, HTTP_CAPABILITIES } from '../protocol/http.ts';
 import { resolveSettings, type Settings, type SettingsLayer } from '../protocol/settings.ts';
@@ -95,6 +96,7 @@ export async function startCoordinator(paths: HangarPaths, options: CoordinatorO
     log(`port ${settings.bind.port} is taken; listening on ${port} instead (the dashboard address changes)`);
   }
 
+  const identity = processIdentity(process.pid);
   await writeDiscovery(paths, {
     schemaVersion: DISCOVERY_SCHEMA_VERSION,
     instanceId,
@@ -104,6 +106,7 @@ export async function startCoordinator(paths: HangarPaths, options: CoordinatorO
     protocol: HTTP_API_VERSION,
     version: options.version,
     startedAt: new Date().toISOString(),
+    ...(identity !== undefined && { identity }),
   });
   log(`listening on ${settings.bind.host === '::1' ? '[::1]' : settings.bind.host}:${port} (instance ${instanceId}, pid ${process.pid})`);
 

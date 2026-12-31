@@ -391,16 +391,18 @@ schema library in v0.1, to keep the `notify` path tiny); types are derived from 
 
 All routes are under `/api` and accept and return `application/json` with request bodies of at most 64 KiB.
 Dashboard routes require `Authorization: Bearer <dashboard-credential>` ([5.6](#56-dashboard-authentication));
-there are no cookies. `/api/health` and `/api/auth/exchange` need no credential, `/api/auth/launch-code` needs the
-control secret, and `/api/hooks/*` uses the hook token instead. Every request must pass the `Host` check (L2). Dashboard routes that change state also require an
+there are no cookies. `/api/health` and `/api/auth/exchange` need no credential, `/api/auth/challenge` and
+`/api/auth/launch-code` are the control handshake ([5.6](#56-dashboard-authentication)), and `/api/hooks/*` uses
+the hook token instead. Every request must pass the `Host` check (L2). Dashboard routes that change state also require an
 `Origin` equal to our own. The hook route works the other way round: `notify` sends no `Origin`, so the route
 **rejects any request that carries one** (a browser always sends it on cross-origin POSTs), and it accepts only
 `Content-Type: application/json`.
 
 | Method and route | Purpose |
 |---|---|
-| `GET /api/health` | `{ok, protocol, version}`; no auth, no state |
-| `POST /api/auth/launch-code` | Mints a one-time launch code; **control secret only** (used by the CLI), never a dashboard credential ([5.6](#56-dashboard-authentication)) |
+| `GET /api/health` | `{ok, protocol}`; no auth, no state, nothing that identifies the instance |
+| `POST /api/auth/challenge` | The coordinator's half of the control handshake: a fresh server nonce and its proof that it holds the control secret ([5.6](#56-dashboard-authentication)); CLI only, refused with an `Origin` |
+| `POST /api/auth/launch-code` | Mints a one-time launch code for the CLI's proof over an open challenge; never a dashboard credential, refused with an `Origin` ([5.6](#56-dashboard-authentication)) |
 | `POST /api/auth/exchange` | Exchanges a one-time launch code for a dashboard credential, consuming the code atomically ([5.6](#56-dashboard-authentication)) |
 | `GET /api/state` | Sessions, groups (with revision), session attention, open inbox and Ready-for-review items, settings, capabilities, `eventsSeq` |
 | `POST /api/sessions` | Launch |
@@ -497,10 +499,23 @@ cookie set by `127.0.0.1:4317` would also be sent to every other server on `127.
 or an agent's own dev server. Any of them could replay it with a forged `Origin`. So:
 
 1. **Minting a launch code over a user-only channel**: `agent-hangar start` and `agent-hangar open` read the
-   **control secret** (`<state>/tokens/control`, 32 random bytes, `0600` / per-user ACL) and call
-   `POST /api/auth/launch-code` with `Authorization: Bearer <control secret>`. That route accepts only the
-   control secret, never a dashboard credential and never an unauthenticated request. It returns a launch
-   code: 128 random bits, single use, valid for 60 s, kept only in coordinator memory.
+   **control secret** (`<state>/tokens/control`, 32 random bytes, `0600` / per-user ACL). The secret itself is
+   **never sent**: whoever answers on the port in `coordinator.json` may not be our coordinator (it may have died
+   and another local user bound the port). Instead the CLI and the coordinator run a challenge-response like
+   host protocol v1 ([5.1](#51-host-protocol-v1-coordinator--session-host)), `src/protocol/http.ts`:
+   - The CLI first checks that `coordinator.json` names a live process with the process identity it recorded
+     (its start time, as for the lock in [8.4](#84-installed-copies-and-upgrades)), and that `/api/health`
+     answers with our API version. Health says nothing else, so there is nothing to imitate.
+   - `POST /api/auth/challenge {clientNonce}` → `{serverNonce, proof}`, where proof is
+     `HMAC(control, "agent-hangar/coordinator/v1" ‖ "coordinator" ‖ clientNonce ‖ serverNonce ‖ port)`. The CLI
+     checks it in constant time **before sending anything else**; a squatter can't produce it and has seen only
+     a random nonce.
+   - `POST /api/auth/launch-code {clientNonce, serverNonce, proof, launcher?}` with the CLI's proof
+     `HMAC(control, … ‖ "cli" ‖ serverNonce ‖ clientNonce ‖ port)`. The server nonce is single use (removed on the
+     first attempt, right or wrong) and lives 30 s, so a recorded request can't be replayed. The role and the
+     nonce order keep the two proofs from standing in for each other.
+   Both routes are for the CLI only and refuse any request with an `Origin`. The answer is a launch code: 128
+   random bits, single use, valid for 60 s, kept only in coordinator memory.
 2. **Never in argv**: the code must not appear on any command line, because `ps` and `/proc/*/cmdline` are
    readable by other local users, who could exchange it first with a forged `Host`/`Origin` from a non-browser
    client. Single use alone would only reveal that theft afterwards. Instead the CLI writes a **launcher page**,
@@ -963,6 +978,11 @@ session depends on is therefore copied out of it on start:
   so a suspended holder keeps it. Takeovers are serialized by `<lock>.takeover` and remove only the exact file
   judged stale. Waiting is asynchronous, so the coordinator keeps serving terminals while it waits; after 10 s
   the error names the holder.
+- Known limits of the lock: removing a stale file is a read followed by an unlink. For the lock itself that is
+  safe, since under the takeover guard nobody else can replace it in between; for a stale takeover guard it is
+  not quite, so two processes could both take a guard left by a process that crashed while holding it (it is
+  held for milliseconds). Accepted. On Windows there is no process identity, so a dead holder's PID reused by an unrelated process
+  keeps the lock until that process exits or someone deletes the file; the timeout error names the holder.
 - The host writes its own log and rotates it to `.1` past 10 MiB while it runs, under `<log>.lock`, so it and a
   starting coordinator never rotate twice.
 - On Windows, the host is a process of the user's logon session: logging off ends it and its sessions. (Sleep
@@ -1099,11 +1119,11 @@ ingress) · terminal output ⇄ dashboard rendering · pack content ⇄ agents �
 | L6 | Terminal output attacks the dashboard: escape sequences that write the clipboard (OSC 52), set misleading titles, or produce links to dangerous schemes; HTML in titles or hook text | xterm.js renders into canvas/DOM text, never HTML. OSC 52 clipboard read disabled; clipboard write needs a user gesture setting (off by default). Links open only for `http(s):` with `noopener`, after showing the target. Titles and hook text are plain text, bounded and stripped of control characters. Because the credential sits in `sessionStorage`, script injection would expose it, so the SPA is served with a strict CSP (`default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`, no inline script; Vite `assetsInlineLimit: 0`). Whether xterm.js injects `<style>` elements (which `style-src 'self'` would block) is checked by the browser test in step 5; if it does, we use a nonce for those styles only, never `'unsafe-inline'` for scripts and never renders HTML from any source. |
 | L7 | Path tricks in the launcher (`..`, symlinks, UNC paths, device names) | cwd canonicalised with `realpath.native`; must be an existing directory; Windows device paths (`\\.\`, `\\?\`) and UNC paths refused in v0.1; directory listing returns names only. |
 | L8 | Command injection through names, cwd, args or hook-supplied IDs | Argument arrays only; IDs from hook payloads validated strictly and passed as `--resume=<id>` or after `--`; the one Windows `cmd.exe` fallback refuses metacharacters instead of escaping them; hook command strings use per-shell encoders ([10](#10-platform-notes)); session names are never put in argv. |
-| L9 | Resource exhaustion (huge output, many sessions, big payloads) | Ring buffer cap (one circular array per session, O(1) appends), frame and body limits (`ws` `maxPayload` 64 KiB so oversized messages are refused before buffering), max sessions and at most 32 kept exited sessions, a 128 KiB spawn cap, small pre-handshake frames and at most 8 handshakes at once, PTY pause/backpressure, slow-consumer drop, an 8 MiB per-connection send cap, log rotation ([5.1](#51-host-protocol-v1-coordinator--session-host)). |
+| L9 | Resource exhaustion (huge output, many sessions, big payloads, idle connections) | The coordinator's HTTP server holds at most 256 connections, closes one after 10 s without a request, gives 10 s for headers and 30 s for a request, and holds at most 32 event streams, each re-checked on every heartbeat and closed when its credential expires or is revoked. Ring buffer cap (one circular array per session, O(1) appends), frame and body limits (`ws` `maxPayload` 64 KiB so oversized messages are refused before buffering), max sessions and at most 32 kept exited sessions, a 128 KiB spawn cap, small pre-handshake frames and at most 8 handshakes at once, PTY pause/backpressure, slow-consumer drop, an 8 MiB per-connection send cap, log rotation ([5.1](#51-host-protocol-v1-coordinator--session-host)). |
 | L10 | Secrets leaking into logs or Notion | Tokens never logged (a redaction helper wraps every logger call that could include headers or env); hook payload text is not logged unless debug is on; env passed to agents is the user's own environment plus the variables we add, listed exhaustively in each adapter (`AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL`, `AGENT_HANGAR_HOOK_TOKEN`, and per agent e.g. `OPENCODE_CONFIG`), never anything we read from config files. |
 | L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only first-party crew-core, pinned by version and an integrity hash shipped in our source, installed with `--ignore-scripts`; hooks and MCP servers refused; skill scripts allowed only for such pinned first-party packs. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
 | L12 | Supply chain (PTY prebuilds, ws, xterm) | Few runtime dependencies (target: the PTY module (a node-pty fork, exact version, each bump's diff reviewed) and `ws` only; the SPA is bundled at build time); committed lockfile; an `npm-shrinkwrap.json` in the published package, since npm ignores a dependency's lockfile under `npx`; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (Founder action). |
-| L13 | A second coordinator or an old host squats the endpoint | Discovery file and host handshake carry instance IDs and protocol versions; the coordinator refuses a host it didn't verify; the endpoint path is per-user and per-state-directory. |
+| L13 | A second coordinator or an old host squats the endpoint, or another user binds the port of a coordinator that died | Discovery file and host handshake carry instance IDs and protocol versions; the coordinator refuses a host it didn't verify; the endpoint path is per-user and per-state-directory. The CLI trusts `coordinator.json` only if its PID is alive with the recorded process identity and the server proves the control secret in the control handshake ([5.6](#56-dashboard-authentication)); the secret is never sent, and `/api/health` reveals nothing a squatter could copy. **Accepted**: after a port fallback ([8.3](#83-settings-layers)) a bookmark to `:4317` may reach whoever holds that port later; launch links always carry the actual port, and a bookmark carries no credential. |
 
 Out of scope locally: malware running as the same user (it can already read the token file and type into the
 user's terminals), and OS-level sandboxing of agents (agent permission systems and worktrees are the boundary;
@@ -1218,7 +1238,7 @@ Tracked here until each lands in the step named:
 | Defer undoable project-level pack installs; v0.1 applies packs per session only and refuses agents that can't. | 9 |
 | Host handshake: the challenge-response of [5.1](#51-host-protocol-v1-coordinator--session-host) is used on every platform (resolved; required on Windows because Node can't set a pipe DACL). | 3 |
 | Hook liveness: no `SessionStart` (or the agent's first event) within N seconds of launch → `unknown` with "hooks may be broken". | 5 |
-| API capability negotiation for a cached, offline PWA: `/api` reports `HTTP_API_VERSION` and capabilities; the client checks before use. | Done in 4a (`GET /api/health` and `/api/state` report `protocol` and `capabilities`); the client check lands with the SPA in 5 |
+| API capability negotiation for a cached, offline PWA: `/api` reports `HTTP_API_VERSION` and capabilities; the client checks before use. | Done in 4a (`/api/health` reports `protocol`; `/api/state`, behind the credential, `capabilities`); the client check lands with the SPA in 5 |
 | The CLI notices when the browser never exchanges the launch code (a confined Snap or Flatpak browser, [5.6](#56-dashboard-authentication)) and suggests `open --print`. 4a always prints that hint instead. | 5 |
 | `agent-hangar stop` and `stop --logout` (revokes every credential; `CredentialStore.revokeAll` exists). | 4b |
 | A version field in the hook-ingress body and in SSE events. | Done in 2 (`src/protocol/events.ts`); used in 5 |

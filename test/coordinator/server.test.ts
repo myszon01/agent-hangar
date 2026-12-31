@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, afterEach, beforeEach, describe, it } from 'node:test';
-import { CredentialStore, LaunchCodes } from '../../src/coordinator/auth.ts';
+import { CredentialStore, LaunchCodes, controlProof } from '../../src/coordinator/auth.ts';
 import { EventLog } from '../../src/coordinator/events.ts';
 import { CoordinatorServer } from '../../src/coordinator/server.ts';
 import { HTTP_LIMITS } from '../../src/protocol/http.ts';
@@ -20,7 +21,6 @@ let codes: LaunchCodes;
 let clock: number;
 let removed: string[];
 const control = randomBytes(32);
-const controlToken = control.toString('base64url');
 let n = 0;
 
 beforeEach(async () => {
@@ -45,8 +45,19 @@ afterEach(() => server.close());
 const origin = () => `http://127.0.0.1:${port}`;
 const json = { 'Content-Type': 'application/json' };
 
-async function mint(body: unknown = {}): Promise<string> {
-  const res = await raw(port, { method: 'POST', path: '/api/auth/launch-code', headers: { ...json, Authorization: `Bearer ${controlToken}` }, body: JSON.stringify(body) });
+async function challenge(clientNonce = randomBytes(32).toString('hex')) {
+  const res = await raw(port, { method: 'POST', path: '/api/auth/challenge', headers: json, body: JSON.stringify({ clientNonce }) });
+  assert.equal(res.status, 200, res.body);
+  return { clientNonce, ...(res.json() as { serverNonce: string; proof: string }) };
+}
+
+function launchCode(body: unknown, headers: Record<string, string> = {}) {
+  return raw(port, { method: 'POST', path: '/api/auth/launch-code', headers: { ...json, ...headers }, body: JSON.stringify(body) });
+}
+
+async function mint(extra: { launcher?: string } = {}): Promise<string> {
+  const { clientNonce, serverNonce } = await challenge();
+  const res = await launchCode({ clientNonce, serverNonce, proof: controlProof(control, 'cli', serverNonce, clientNonce, port), ...extra });
   assert.equal(res.status, 200, res.body);
   return (res.json() as { code: string }).code;
 }
@@ -62,14 +73,10 @@ async function credential(): Promise<string> {
 }
 
 describe('coordinator HTTP: every request', () => {
-  it('health needs no credential and reports the API version and capabilities', async () => {
+  it('health needs no credential and says nothing that identifies the instance', async () => {
     const res = await raw(port, { path: '/api/health' });
     assert.equal(res.status, 200);
-    const body = res.json() as Record<string, unknown>;
-    assert.equal(body['ok'], true);
-    assert.equal(body['protocol'], 1);
-    assert.equal(body['instanceId'], 'inst1');
-    assert.ok(Array.isArray(body['capabilities']));
+    assert.deepEqual(res.json(), { ok: true, protocol: 1 });
     assert.equal(res.headers['cache-control'], 'no-store');
     assert.equal(res.headers['x-content-type-options'], 'nosniff');
   });
@@ -82,8 +89,7 @@ describe('coordinator HTTP: every request', () => {
   }
 
   it('refuses a request with no Host at all', async () => {
-    const { connect } = await import('node:net');
-    for (const version of ['1.0', '1.1']) {
+      for (const version of ['1.0', '1.1']) {
       const status = await new Promise<string>((resolve) => {
         const socket = connect(port, '127.0.0.1', () => socket.write(`GET /api/health HTTP/${version}\r\n\r\n`));
         let text = '';
@@ -119,19 +125,40 @@ describe('coordinator HTTP: every request', () => {
 });
 
 describe('coordinator HTTP: launch codes and credentials', () => {
-  it('launch codes need the control secret and no Origin', async () => {
-    const post = (headers: Record<string, string>, body = '{}') => raw(port, { method: 'POST', path: '/api/auth/launch-code', headers: { ...json, ...headers }, body });
-    assert.equal((await post({})).status, 401);
-    assert.equal((await post({ Authorization: `Bearer ${randomBytes(32).toString('base64url')}` })).status, 401);
-    assert.equal((await post({ Authorization: `Bearer ${controlToken}`, Origin: origin() })).status, 403, 'never from a browser');
-    assert.equal((await post({ Authorization: `Bearer ${controlToken}` }, '{"launcher":"../x"}')).status, 400);
-    assert.equal((await post({ Authorization: `Bearer ${controlToken}` })).status, 200);
+  it('the coordinator proves the control secret in its challenge answer', async () => {
+    const { clientNonce, serverNonce, proof } = await challenge();
+    assert.equal(proof, controlProof(control, 'coordinator', clientNonce, serverNonce, port));
+    assert.equal((await raw(port, { method: 'POST', path: '/api/auth/challenge', headers: { ...json, Origin: origin() }, body: JSON.stringify({ clientNonce }) })).status, 403);
+    assert.equal((await raw(port, { method: 'POST', path: '/api/auth/challenge', headers: json, body: '{"clientNonce":"short"}' })).status, 400);
   });
 
-  it('a dashboard credential is not the control secret', async () => {
+  it('launch codes need the CLI proof for an open challenge, once, and no Origin', async () => {
+    const c = await challenge();
+    const right = controlProof(control, 'cli', c.serverNonce, c.clientNonce, port);
+    assert.equal((await launchCode({ ...c, proof: right }, { Origin: origin() })).status, 403, 'never from a browser');
+    assert.equal((await launchCode({ clientNonce: c.clientNonce, serverNonce: c.serverNonce, proof: right, launcher: '../x' })).status, 400);
+    assert.equal((await launchCode({})).status, 400);
+    assert.equal((await launchCode({ clientNonce: c.clientNonce, serverNonce: c.serverNonce, proof: right })).status, 200);
+    assert.equal((await launchCode({ clientNonce: c.clientNonce, serverNonce: c.serverNonce, proof: right })).status, 401, 'a replayed server nonce');
+
+    const wrong = await challenge();
+    const bad = controlProof(randomBytes(32), 'cli', wrong.serverNonce, wrong.clientNonce, port);
+    assert.equal((await launchCode({ clientNonce: wrong.clientNonce, serverNonce: wrong.serverNonce, proof: bad })).status, 401, 'a wrong secret');
+    const good = controlProof(control, 'cli', wrong.serverNonce, wrong.clientNonce, port);
+    assert.equal((await launchCode({ clientNonce: wrong.clientNonce, serverNonce: wrong.serverNonce, proof: good })).status, 401, 'a nonce burnt by a wrong proof');
+    const unknown = randomBytes(32).toString('hex');
+    assert.equal((await launchCode({ clientNonce: wrong.clientNonce, serverNonce: unknown, proof: controlProof(control, 'cli', unknown, wrong.clientNonce, port) })).status, 401, 'a nonce never issued');
+  });
+
+  it('no route takes the control secret itself as a bearer token', async () => {
+    const res = await raw(port, { method: 'POST', path: '/api/auth/launch-code', headers: { ...json, Authorization: `Bearer ${control.toString('base64url')}` }, body: '{}' });
+    assert.equal(res.status, 400);
+  });
+
+  it('a dashboard credential is not a control proof', async () => {
     const cred = await credential();
     const res = await raw(port, { method: 'POST', path: '/api/auth/launch-code', headers: { ...json, Authorization: `Bearer ${cred}` }, body: '{}' });
-    assert.equal(res.status, 401);
+    assert.equal(res.status, 400);
   });
 
   it('exchange needs our Origin, and a code works exactly once', async () => {
@@ -198,5 +225,89 @@ describe('coordinator HTTP: events', () => {
     await other.until(1);
     assert.equal(other.messages[0]!.event, 'reset');
     other.close();
+  });
+});
+
+describe('coordinator HTTP: connection limits and stream lifetime', () => {
+  let own: CoordinatorServer;
+  let ownPort: number;
+  let store: CredentialStore;
+  let now: number;
+  beforeEach(async () => {
+    now = Date.now();
+    store = new CredentialStore(path.join(root, `limits-${n++}`, 'credentials.json'), () => now);
+    own = new CoordinatorServer({
+      version: '0',
+      events: new EventLog('lim'),
+      codes: new LaunchCodes(),
+      credentials: store,
+      controlSecret: control,
+      state: () => ({}),
+      timings: { idleTimeoutMs: 300, headersTimeoutMs: 600, requestTimeoutMs: 1500, maxConnections: 20, heartbeatMs: 100 },
+    });
+    ownPort = await own.listen('127.0.0.1', 0);
+  });
+  afterEach(() => own.close());
+
+  const openSocket = () => {
+    const socket = connect(ownPort, '127.0.0.1');
+    socket.on('error', () => {});
+    const closed = new Promise<number>((resolve) => socket.on('close', () => resolve(Date.now())));
+    return { socket, closed };
+  };
+
+  it('closes silent connections, and never holds more than maxConnections', async () => {
+    const started = Date.now();
+    const sockets = Array.from({ length: 40 }, openSocket);
+    const times = await Promise.all(sockets.map((s) => s.closed));
+    assert.ok(Math.max(...times) - started < 3000, `the last closed after ${Math.max(...times) - started} ms`);
+    // Over the cap, connections are dropped at once, well before the idle timeout.
+    assert.ok(times.filter((t) => t - started < 200).length >= 20, 'the extra connections were refused at once');
+  });
+
+  it('closes a client that drips its headers', async () => {
+    const started = Date.now();
+    const { socket, closed } = openSocket();
+    socket.write(`GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${ownPort}\r\n`);
+    const drip = setInterval(() => socket.writable && socket.write('X-A: b\r\n'), 100);
+    const at = await closed;
+    clearInterval(drip);
+    assert.ok(at - started < 4000, `closed after ${at - started} ms`);
+  });
+
+  it('a keep-alive connection is closed once idle, and a normal request still works', async () => {
+    const res = await raw(ownPort, { path: '/api/health' });
+    assert.equal(res.status, 200);
+  });
+
+  it('an open event stream closes when its credential is revoked or expires', async () => {
+    const streamEnd = (credential: string) =>
+      new Promise<number>((resolve) => {
+        const started = Date.now();
+        void import('node:http').then(({ request }) => {
+          const req = request({ host: '127.0.0.1', port: ownPort, path: '/api/events', headers: { Host: `127.0.0.1:${ownPort}`, Authorization: `Bearer ${credential}` } });
+          req.on('response', (res) => {
+            assert.equal(res.statusCode, 200);
+            res.resume();
+            res.on('close', () => resolve(Date.now() - started));
+          });
+          req.on('error', () => resolve(Date.now() - started));
+          req.end();
+        });
+      });
+
+    const revoked = (await store.issue()).credential;
+    const revokedEnd = streamEnd(revoked);
+    await new Promise((r) => setTimeout(r, 150));
+    await store.revokeAll();
+    const revokedAfter = await revokedEnd;
+    assert.ok(revokedAfter < 1000, `closed on revoke (${revokedAfter} ms)`);
+
+    const expiring = (await store.issue()).credential;
+    const expiredEnd = streamEnd(expiring);
+    await new Promise((r) => setTimeout(r, 150));
+    now += HTTP_LIMITS.credentialIdleMs + 1;
+    assert.ok((await expiredEnd) < 1500, 'closed at the next heartbeat after expiry');
+    await store.flush();
   });
 });

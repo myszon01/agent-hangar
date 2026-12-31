@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   bearerToken,
+  controlProofInput,
   dashboardUrl,
   isAllowedHost,
   isOwnOrigin,
   ownOrigins,
   parseDiscoveryFile,
+  parseChallengeRequest,
+  parseChallengeResponse,
   parseExchangeRequest,
   parseHealthResponse,
   parseLaunchCodeRequest,
@@ -46,17 +49,28 @@ describe('HTTP checks', () => {
     assert.deepEqual(parseExchangeRequest({ code: 'A'.repeat(22) }), { code: 'A'.repeat(22) });
     assert.equal(parseExchangeRequest({ code: 'A'.repeat(22), extra: 1 }), undefined);
     assert.equal(parseExchangeRequest({ code: 'A'.repeat(21) }), undefined);
-    assert.deepEqual(parseLaunchCodeRequest({}), {});
-    assert.deepEqual(parseLaunchCodeRequest({ launcher: `open-${'0'.repeat(32)}.html` }), { launcher: `open-${'0'.repeat(32)}.html` });
-    assert.equal(parseLaunchCodeRequest({ launcher: '../../etc/passwd' }), undefined);
+    const handshake = { clientNonce: 'a'.repeat(64), serverNonce: 'b'.repeat(64), proof: 'c'.repeat(64) };
+    assert.deepEqual(parseLaunchCodeRequest(handshake), handshake);
+    assert.deepEqual(parseLaunchCodeRequest({ ...handshake, launcher: `open-${'0'.repeat(32)}.html` }), { ...handshake, launcher: `open-${'0'.repeat(32)}.html` });
+    assert.equal(parseLaunchCodeRequest({}), undefined, 'the handshake is required');
+    assert.equal(parseLaunchCodeRequest({ ...handshake, launcher: '../../etc/passwd' }), undefined);
+    assert.equal(parseLaunchCodeRequest({ ...handshake, proof: 'C'.repeat(64) }), undefined);
+    assert.equal(parseLaunchCodeRequest({ ...handshake, extra: 1 }), undefined);
     assert.equal(parseLaunchCodeRequest([]), undefined);
+    assert.deepEqual(parseChallengeRequest({ clientNonce: 'a'.repeat(64) }), { clientNonce: 'a'.repeat(64) });
+    assert.equal(parseChallengeRequest({ clientNonce: 'a'.repeat(63) }), undefined);
+    assert.deepEqual(parseChallengeResponse({ serverNonce: 'a'.repeat(64), proof: 'b'.repeat(64) }), { serverNonce: 'a'.repeat(64), proof: 'b'.repeat(64) });
+    assert.equal(parseChallengeResponse({ serverNonce: 'a'.repeat(64), proof: 'b'.repeat(64), x: 1 }), undefined);
+    assert.notEqual(controlProofInput('cli', 'x', 'y', 1), controlProofInput('coordinator', 'x', 'y', 1));
   });
 
   it('health and discovery', () => {
-    assert.ok(parseHealthResponse({ ok: true, protocol: 1, version: '0.1.0', instanceId: 'abc', capabilities: ['state'] }));
-    assert.equal(parseHealthResponse({ ok: true, protocol: 1, version: '0.1.0', instanceId: 'a b', capabilities: [] }), undefined);
+    assert.deepEqual(parseHealthResponse({ ok: true, protocol: 1 }), { ok: true, protocol: 1 });
+    assert.equal(parseHealthResponse({ ok: false, protocol: 1 }), undefined);
     const good = { schemaVersion: 1, instanceId: 'abc', pid: 12, host: '127.0.0.1', port: 4317, protocol: 1, version: '0.1.0', startedAt: '2026-01-01T00:00:00.000Z' };
     assert.deepEqual(parseDiscoveryFile(JSON.stringify(good)), good);
+    assert.deepEqual(parseDiscoveryFile(JSON.stringify({ ...good, identity: 'linux:42' })), { ...good, identity: 'linux:42' });
+    assert.equal(parseDiscoveryFile(JSON.stringify({ ...good, identity: 42 })), undefined);
     for (const bad of [{ ...good, host: '0.0.0.0' }, { ...good, port: 0 }, { ...good, schemaVersion: 2 }, { ...good, pid: -1 }]) assert.equal(parseDiscoveryFile(JSON.stringify(bad)), undefined);
     assert.equal(parseDiscoveryFile('{"__proto__":{}}'), undefined);
     assert.equal(dashboardUrl({ host: '::1', port: 4317 }), 'http://[::1]:4317/');

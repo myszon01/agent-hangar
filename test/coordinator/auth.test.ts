@@ -3,9 +3,9 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
-import { CredentialStore, LaunchCodes, isControlSecret } from '../../src/coordinator/auth.ts';
+import { ControlChallenges, CredentialStore, LaunchCodes, controlProof } from '../../src/coordinator/auth.ts';
 import { EventLog } from '../../src/coordinator/events.ts';
-import { HTTP_LIMITS } from '../../src/protocol/http.ts';
+import { CONTROL_LIMITS, HTTP_LIMITS } from '../../src/protocol/http.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'ah-auth-'));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -95,12 +95,43 @@ describe('dashboard credentials', () => {
   });
 });
 
-describe('the control secret', () => {
-  it('compares exactly', () => {
-    const secret = Buffer.alloc(32, 7);
-    assert.equal(isControlSecret(secret.toString('base64url'), secret), true);
-    assert.equal(isControlSecret(Buffer.alloc(32, 8).toString('base64url'), secret), false);
-    assert.equal(isControlSecret('short', secret), false);
+describe('the control handshake', () => {
+  const secret = Buffer.alloc(32, 7);
+  const nonce = (c: string) => c.repeat(64);
+
+  it('the coordinator proves the secret; the CLI proof is accepted once', () => {
+    const challenges = new ControlChallenges(secret);
+    const { serverNonce, proof } = challenges.answer(nonce('a'), 4317);
+    assert.equal(proof, controlProof(secret, 'coordinator', nonce('a'), serverNonce, 4317));
+    const cli = controlProof(secret, 'cli', serverNonce, nonce('a'), 4317);
+    assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce, proof: cli }, 4317), true);
+    assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce, proof: cli }, 4317), false, 'replayed');
+  });
+
+  it('refuses a wrong secret, a swapped role, another port, another client nonce, and burns the nonce', () => {
+    const challenges = new ControlChallenges(secret);
+    const attempt = (make: (serverNonce: string) => { clientNonce: string; proof: string }, port = 4317) => {
+      const { serverNonce } = challenges.answer(nonce('a'), 4317);
+      const { clientNonce, proof } = make(serverNonce);
+      const result = challenges.accept({ clientNonce, serverNonce, proof }, port);
+      // Whatever happened, the nonce is gone: the right proof no longer works either.
+      assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce, proof: controlProof(secret, 'cli', serverNonce, nonce('a'), 4317) }, 4317), false);
+      return result;
+    };
+    assert.equal(attempt((s) => ({ clientNonce: nonce('a'), proof: controlProof(Buffer.alloc(32, 8), 'cli', s, nonce('a'), 4317) })), false);
+    assert.equal(attempt((s) => ({ clientNonce: nonce('a'), proof: controlProof(secret, 'coordinator', nonce('a'), s, 4317) })), false, "the coordinator's own proof");
+    assert.equal(attempt((s) => ({ clientNonce: nonce('a'), proof: controlProof(secret, 'cli', s, nonce('a'), 4318) })), false);
+    assert.equal(attempt((s) => ({ clientNonce: nonce('b'), proof: controlProof(secret, 'cli', s, nonce('b'), 4317) })), false);
+  });
+
+  it('challenges expire, and at most maxChallenges stay open', () => {
+    let now = 0;
+    const challenges = new ControlChallenges(secret, () => now);
+    const { serverNonce } = challenges.answer(nonce('a'), 1);
+    now += CONTROL_LIMITS.challengeTtlMs;
+    assert.equal(challenges.accept({ clientNonce: nonce('a'), serverNonce, proof: controlProof(secret, 'cli', serverNonce, nonce('a'), 1) }, 1), false);
+    for (let i = 0; i < CONTROL_LIMITS.maxChallenges + 10; i++) challenges.answer(nonce('c'), 1);
+    assert.equal(challenges.size, CONTROL_LIMITS.maxChallenges);
   });
 });
 
