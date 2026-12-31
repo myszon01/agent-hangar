@@ -221,8 +221,12 @@ describe('coordinator HTTP: launch codes and credentials', () => {
     assert.notEqual(a.proof, expected);
     assert.equal((await ask({ id, nonce }, {})).status, 403, 'only from the dashboard origin');
     assert.equal((await ask({ id: 'x', nonce })).status, 400);
+    // The limit counts per second: a burst sent at once can't straddle two windows evenly enough to stay under it.
     let limited = false;
-    for (let i = 0; i < 150 && !limited; i++) limited = (await ask({ id, nonce })).status === 429;
+    for (let round = 0; round < 3 && !limited; round++) {
+      const statuses = await Promise.all(Array.from({ length: 250 }, () => ask({ id, nonce }).then((r) => r.status)));
+      limited = statuses.includes(429);
+    }
     assert.ok(limited, 'rate limited');
   });
 
