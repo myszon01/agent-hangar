@@ -1,5 +1,5 @@
 {
-  "_comment": "SYNTHETIC, not recorded: shaped by hand from @mariozechner/pi-coding-agent v0.73.1 sources (src/core/extensions/types.ts:494-690, packages/ai/src/types.ts:197-231). The ask_user tool is pi-ask-user 0.9.0. Replace with a scrubbed recording when the Founder runs the capture.",
+  "_comment": "SYNTHETIC, not recorded: shaped by hand from @mariozechner/pi-coding-agent v0.73.1 sources (src/core/extensions/types.ts:494-690, packages/ai/src/types.ts:197-231). The ask_user tool is pi-ask-user 0.9.0. Replace with a scrubbed recording when the maintainer runs the capture.",
   "sessionFile": "/home/u/.pi/agent/sessions/--w--/2026-12-31T09-00-00-000Z_01940000-0000-7000-8000-000000000000.jsonl",
   "events": [
     { "type": "session_start", "reason": "startup" },

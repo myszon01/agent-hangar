@@ -45,7 +45,7 @@ export interface HookResult {
   conversation?: ConversationRef;
   /**
    * Spend as the agent reports it, in US dollars, for this run of the agent (since this launch or resume),
-   * cumulative. Never an estimate by Hangar (Founder decision 2026-12-31); absent when the event carries none.
+   * cumulative. Never an estimate by Hangar (maintainer decision 2026-12-31); absent when the event carries none.
    */
   spendUsd?: number;
 }
@@ -66,7 +66,7 @@ export interface ModelHint {
 }
 
 /**
- * Where the agent reports spend, for the spend cap (Founder decision 2026-12-31): always shown as "as reported by
+ * Where the agent reports spend, for the spend cap (maintainer decision 2026-12-31): always shown as "as reported by
  * <agent>", never estimated. `reported` false disables the cap's field, with `source` as the reason.
  */
 export interface SpendSource {

@@ -118,7 +118,7 @@ Consequences:
 
 | Question | Why | Proposed next step |
 |---|---|---|
-| `Stop`/`Notification` (Claude), `notify` (Codex), OpenCode plugin and pi extension payloads | They need a logged-in agent and a model turn. CI has no credentials, and adding API keys to CI is a Founder decision (cost, secrets). | Record them once by hand in the adapter PRs (steps 5 and 7), or the Founder adds a CI key for a scheduled recording job. **Founder decision (2026-12-30): record them by hand**, under the five conditions in [architecture §14](../architecture.md#14-delivery-plan): a throwaway account the Founder sets up (no credentials ever pass through Hangar's agents), an empty temporary project with synthetic prompts, a scrubber for usernames, home directories, hostnames, absolute paths, emails and model output, a CI check over `test/fixtures` that fails on anything left, and fixtures written only by the extract script, with the agent version, the OS and "recorded by hand" in their README entry. The scrubber and check land first, in step 5 or 7. The current scrubber only knows the spike's temporary directories, so it isn't enough. |
+| `Stop`/`Notification` (Claude), `notify` (Codex), OpenCode plugin and pi extension payloads | They need a logged-in agent and a model turn. CI has no credentials, and adding API keys to CI is a maintainer decision (cost, secrets). | Record them once by hand in the adapter PRs (steps 5 and 7), or the maintainer adds a CI key for a scheduled recording job. **maintainer decision (2026-12-30): record them by hand**, under the five conditions in [architecture §14](../architecture.md#14-delivery-plan): a throwaway account the maintainer sets up (no credentials ever pass through Hangar's agents), an empty temporary project with synthetic prompts, a scrubber for usernames, home directories, hostnames, absolute paths, emails and model output, a CI check over `test/fixtures` that fails on anything left, and fixtures written only by the extract script, with the agent version, the OS and "recorded by hand" in their README entry. The scrubber and check land first, in step 5 or 7. The current scrubber only knows the spike's temporary directories, so it isn't enough. |
 | Claude subagents and `session_id` | Needs real turns. | Same as above, in step 5. |
 | Hooks in the interactive TUI | The spike saw hooks only in `claude -p` print mode, before it exited "Not logged in". | Step 5, with the fake-agent tests and one hand-recorded run. |
 | The Windows hook encoder | The Git Bash single-quote encoding is inferred from the shell markers, not tested with hostile paths. | Before the `$`/backtick refusal is dropped (step 5): real Claude hooks with paths containing spaces (`C:\Program Files\nodejs`), `'`, `$`, `%` and non-ASCII. |
@@ -129,7 +129,7 @@ Consequences:
 
 **Use `@homebridge/node-pty-prebuilt-multiarch`, pinned to an exact version, as the PTY backend.**
 
-**Decided by the Founder on 2026-12-30**, on the CTO's proposal, with these conditions:
+**Decided by the maintainer on 2026-12-30**, on the proposal below, with these conditions:
 
 - The exact version is pinned, and `node-addon-api` is pinned exactly too (or an `npm-shrinkwrap.json` is
   shipped), so `npx` users get exactly what we tested.
@@ -139,7 +139,7 @@ Consequences:
   `spawn-helper` mode, and switch back when it does ([architecture §14](../architecture.md#14-delivery-plan)).
 - `@lydell/node-pty` is a documented fallback only, not a dependency.
 
-The CTO's reasoning:
+The reasoning:
 
 - Upstream `node-pty@1.1.0` fails `npx agent-hangar` on two of the three OSes: Linux without build tools can't
   install it, and macOS can't spawn with it at all. That fails the go/no-go for the easy install.
@@ -161,10 +161,10 @@ resolves our dependencies' ranges afresh. The measures are:
   for `^8.9.0`; we add it as a direct dependency at the exact version so the range resolves to it). The shrinkwrap
   already pins it for npm, so the direct pin is redundant there, but it stays (security review of the step 3a
   PR). yarn and pnpm ignore `npm-shrinkwrap.json`. With npm and yarn's flat installs, a direct `8.9.2` makes the
-  PTY module's `^8.9.0` dedupe to it. It is also the form of the Founder's condition. (pnpm still resolves
+  PTY module's `^8.9.0` dedupe to it. It is also the form of the maintainer's condition. (pnpm still resolves
   the range for the PTY module on its own, so pnpm users get the newest 8.x.)
 - **`npm-shrinkwrap.json`** in the published package (npm honours a shrinkwrap under `npx`), with integrity hashes,
-  generated in the release job. Decided in step 3, when the dependency lands; this is a Founder-visible release
+  generated in the release job. Decided in step 3, when the dependency lands; this is a maintainer-visible release
   change, so it goes in that PR's approval request.
 - **Each bump's diff is reviewed**, the prebuilt binaries included (their hashes are recorded in the PR).
 - The native module is loaded **only in the session host**; the coordinator and `notify` never load it.

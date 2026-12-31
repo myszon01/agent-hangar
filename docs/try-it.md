@@ -358,7 +358,7 @@ Delete `settings.json` afterwards (it takes effect on the next host start).
 ## Optional: recording real hook payloads
 
 This is **separate** from the test above, and only needed if we ask for it. It records what Claude Code sends to
-its hooks, so our tests can use real payloads. It follows the Founder's decision of 2026-12-30, under all five of
+its hooks, so our tests can use real payloads. It follows the maintainer's decision of 2026-12-30, under all five of
 its conditions:
 
 1. a throwaway Claude account used only for this, never your own or a company account;
