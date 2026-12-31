@@ -1,5 +1,5 @@
 {
-  "_comment": "SYNTHETIC, not recorded: shaped by hand from opencode-ai v1.19.6 sources (packages/schema/src/v1/session.ts:543-657, v1/permission.ts:27-66, session-status-event.ts:35-49, session/processor.ts:452-470). Replace with a scrubbed recording when the Founder runs the capture.",
+  "_comment": "SYNTHETIC, not recorded: shaped by hand from opencode-ai v1.19.6 sources (packages/schema/src/v1/session.ts:543-657, v1/permission.ts:27-66, session-status-event.ts:35-49, session/processor.ts:452-470). Replace with a scrubbed recording when the maintainer runs the capture.",
   "events": [
     { "id": "evt_1", "type": "session.created", "properties": { "sessionID": "ses_7f3a2b1c0d9eAbCdEfGh123456", "info": { "id": "ses_7f3a2b1c0d9eAbCdEfGh123456", "slug": "x", "projectID": "p", "directory": "/w", "title": "New session", "version": "1.19.6", "time": { "created": 1, "updated": 1 } } } },
     { "id": "evt_2", "type": "message.updated", "properties": { "sessionID": "ses_7f3a2b1c0d9eAbCdEfGh123456", "info": { "id": "msg_01", "sessionID": "ses_7f3a2b1c0d9eAbCdEfGh123456", "role": "user", "time": { "created": 2 } } } },

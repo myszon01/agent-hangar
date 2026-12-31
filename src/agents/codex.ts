@@ -12,7 +12,7 @@
  * - Model: `--model=<name>`.
  * - Spend: none. The notify payload has no tokens and no cost (legacy_notify.rs:16-30); token counts are only in
  *   Codex's rollout files, not read in v0.1, and dollars only in the server-side account usage. Hangar never
- *   estimates (Founder decision 2026-12-31), so the spend cap is unavailable for Codex.
+ *   estimates (maintainer decision 2026-12-31), so the spend cap is unavailable for Codex.
  */
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
