@@ -245,7 +245,8 @@ describe('sessions: launch, stop, resume, remove', () => {
       h.control.extra = ['--exit', '3'];
       const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
       await eventually(async () => (await statusOf(h, s.id)) === 'crashed');
-      const log = await eventually(async () => (await h.api('GET', `/api/sessions/${s.id}/log`)).body['log'] as { text: string; fromStart: boolean } | null) as { text: string; fromStart: boolean };
+      // The log is written just after the exit is recorded: null until then.
+      const log = await eventually(async () => ((await h.api('GET', `/api/sessions/${s.id}/log`)).body['log'] as { text: string; fromStart: boolean } | null) ?? undefined);
       assert.match(log.text, /fake agent ready/);
       /* eslint-disable-next-line no-control-regex -- no terminal controls left */
       assert.doesNotMatch(log.text, /[\x00-\x08\x0b-\x1f\x7f]/);
@@ -968,6 +969,37 @@ describe('sessions: hooks and the inbox', () => {
       await h.coordinator.sessions.flush();
       await new Promise((r) => setTimeout(r, 100));
       assert.ok(!readFileSync(path.join(h.paths.state, 'tokens', 'hooks.json'), 'utf8').includes(s.id), 'revoked on disk');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a hook\'s status is saved on each hook, and a saved Running reads as unknown after a coordinator restart (section 8.2)', async () => {
+    const paths = fresh();
+    const first = await harness(paths);
+    first.control.hooks = true;
+    first.control.extra = ['--exit', '3'];
+    const s = sessionOf(await first.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+    try {
+      await eventually(async () => (await statusOf(first, s.id)) === 'crashed');
+      first.control.extra = [];
+      await first.api('POST', `/api/sessions/${s.id}/restart`, {});
+      const v = await viewer(first, s.id);
+      await eventually(() => v.output().includes('fake agent ready'));
+      v.ws.send(JSON.stringify({ type: 'input', data: 'prompt\r' }));
+      await eventually(async () => sessionOf(await first.api('GET', `/api/sessions/${s.id}`)).attention === 'running');
+      v.ws.close();
+      await v.closed;
+    } finally {
+      await first.close();
+    }
+    // Saved at once: no flush or debounce stands between the hook and inbox.json.
+    assert.equal((JSON.parse(readFileSync(path.join(paths.state, 'inbox.json'), 'utf8')) as { lifecycle: Record<string, string> }).lifecycle[s.id], 'running');
+    const h = await harness(paths);
+    try {
+      await eventually(async () => (await statusOf(h, s.id)) === 'running');
+      // Not trusted across a restart: the turn may have ended while no coordinator listened (its Stop hook lost).
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'unknown');
     } finally {
       await h.close();
     }
