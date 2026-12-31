@@ -43,8 +43,10 @@ export function envAfterLoad(dir: string, name: string, source: string): { left:
     probe,
     `await import(${JSON.stringify(pathToFileURL(file).href)});
 const { execFileSync } = await import('node:child_process');
-const left = Object.keys(process.env).filter((k) => k.startsWith('AGENT_HANGAR_'));
-const child = JSON.parse(execFileSync(process.execPath, ['-e', 'console.log(JSON.stringify(Object.keys(process.env).filter((k) => k.startsWith("AGENT_HANGAR_"))))'], { encoding: 'utf8' }));
+// Only the four hook variables: an unrelated AGENT_HANGAR_* the runner exports (e.g. AGENT_HANGAR_CHROMIUM) is not ours to take.
+const HOOK = ['AGENT_HANGAR_SESSION_ID', 'AGENT_HANGAR_URL', 'AGENT_HANGAR_DISCOVERY', 'AGENT_HANGAR_HOOK_TOKEN'];
+const left = Object.keys(process.env).filter((k) => HOOK.includes(k));
+const child = JSON.parse(execFileSync(process.execPath, ['-e', 'const HOOK = ' + JSON.stringify(HOOK) + '; console.log(JSON.stringify(Object.keys(process.env).filter((k) => HOOK.includes(k))))'], { encoding: 'utf8' }));
 console.log(JSON.stringify({ left, child }));
 `,
   );
