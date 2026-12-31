@@ -367,6 +367,22 @@ export function acknowledgeReview(state: SessionInboxState, principal: string, n
   return { state: { lifecycle: state.lifecycle, items }, created: [], updated, removed: [] };
 }
 
+/**
+ * The agent starts again (Resume, or a restart): what its previous run left open no longer applies. A finished
+ * turn is accepted (resuming carries on from it, as typing in the terminal does), and waits and errors are
+ * superseded, since the process they came from is gone. The lifecycle is unknown until the new run's first hook.
+ */
+export function restartSession(state: SessionInboxState, principal: string, now: number): TransitionResult {
+  const updated: InboxItem[] = [];
+  const items = state.items.map((item) => {
+    if (!isOpen(item)) return item;
+    const next = item.kind === 'review' ? resolve(item, 'acknowledged', 'terminal', principal, now) : resolve(item, 'superseded', 'agent', principal, now);
+    updated.push(next);
+    return next;
+  });
+  return { state: { lifecycle: 'unknown', items }, created: [], updated, removed: [] };
+}
+
 /** The outcomes `POST /api/inbox/:id/resolve` accepts in v0.1 (deciding from Hangar is the 6.9 seam). */
 export const V01_RESOLVE_OUTCOMES = ['acknowledged', 'dismissed'] as const;
 export type ResolveRequest = { outcome: (typeof V01_RESOLVE_OUTCOMES)[number] };
