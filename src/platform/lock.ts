@@ -3,8 +3,8 @@
  * the host log's rotation lock.
  *
  * - The lock is a file created with O_EXCL that holds the holder's PID and its *process identity*, a value that
- *   tells two processes with the same PID apart: the start time from `/proc/<pid>/stat` on Linux, from `ps` on
- *   macOS and the BSDs. Windows has no cheap equivalent, so there a live PID always counts as the holder.
+ *   tells two processes with the same PID apart: the start time from `/proc/<pid>/stat` on Linux (clock ticks),
+ *   from `ps -o lstart` on macOS and the BSDs (whole seconds, enough: a PID isn't reused within a second). Windows has no cheap equivalent, so there a live PID always counts as the holder.
  * - A lock is taken over only when its holder is gone: its PID is dead, or a live process with that PID has
  *   another identity (the PID was reused). Never on age: a suspended holder (a sleeping laptop) keeps its lock.
  *   A lock file that doesn't parse is taken over once it is a few seconds old (a holder writes it at once).

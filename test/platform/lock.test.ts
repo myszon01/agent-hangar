@@ -35,7 +35,11 @@ describe('the file lock', () => {
     assert.equal(processIdentity(process.pid), own);
     const other = liveChild();
     try {
-      assert.notEqual(processIdentity(other.pid), own);
+      const theirs = processIdentity(other.pid);
+      assert.ok(theirs !== undefined);
+      // Linux start times are in clock ticks; `ps` on macOS gives whole seconds, so two processes started in the
+      // same second share an identity there (a PID is not reused that fast).
+      if (process.platform === 'linux') assert.notEqual(theirs, own);
     } finally {
       other.stop();
     }
