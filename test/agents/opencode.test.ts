@@ -6,10 +6,12 @@ import { after, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { LaunchRefusedError } from '../../src/agents/adapter.ts';
 import { OPENCODE_CONFIG_FILE, OPENCODE_PLUGIN_FILE, opencodeAdapter, opencodePluginSource, parseOpencodeHook } from '../../src/agents/opencode.ts';
-import { importSource, recorder, waitForCalls } from './hook-script.ts';
+import { envAfterLoad, importSource, recorder, waitForCalls } from './hook-script.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'hangar-opencode-'));
 after(() => rmSync(root, { recursive: true, force: true }));
+// The generated module reports only when Hangar's hook variables are set (it takes them at load); a test value.
+process.env['AGENT_HANGAR_HOOK_TOKEN'] = 'test-token-not-a-secret-000000000000000000';
 const SES = 'ses_7f3a2b1c0d9eAbCdEfGh123456';
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/opencode-1.19.6-events.json', import.meta.url), 'utf8')) as { events: unknown[] };
 
@@ -86,5 +88,10 @@ describe('OpenCode adapter (opencode-ai 1.19.6, section 6.5)', () => {
     assert.ok(long.title.length <= 400);
     assert.equal(long.agentRequestId, undefined);
     assert.deepEqual(parseOpencodeHook('unknown', {}).signals, []);
+  });
+
+  it('the plugin takes Hangar\'s hook variables out of the agent\'s environment when it loads: tools and nested agents never get the token', () => {
+    const dir = mkdtempSync(path.join(root, 'env-'));
+    assert.deepEqual(envAfterLoad(dir, 'plugin.mjs', opencodePluginSource(['/n'])), { left: [], child: [] });
   });
 });

@@ -808,6 +808,18 @@ up. If the user has set `OPENCODE_CONFIG` themselves, it is kept and the plugin 
 instead (merged later; it holds only `plugin`). If both are set, the launch is refused rather than replace either.
 `OPENCODE_PURE` turns off every external plugin, and the launcher warns when it is set.
 
+**Hook variables stay out of tools.** When the plugin loads, it takes `AGENT_HANGAR_SESSION_ID`, `_URL`,
+`_DISCOVERY` and `_HOOK_TOKEN` out of `process.env`, keeping them for its own `notify` calls. The TUI runs
+OpenCode's server in a Worker whose environment is a copy of `process.env` at start (`cli/cmd/tui.ts:249-253`).
+Plugins load there, and the shell tool builds each command's environment from that Worker's `process.env` when
+it runs (`tool/shell.ts:416-425`; `session/prompt.ts:553-562` for `!` commands). So tools, and an `opencode`
+started inside the session, never get the token. Such a nested OpenCode still inherits `OPENCODE_CONFIG` and
+loads the plugin, but with no token the plugin reports nothing. `OPENCODE_CONFIG` is kept on purpose: OpenCode
+re-reads its config on reload (SIGUSR2, `tui.ts:258`), and without it Hangar's plugin would drop out. The taken
+values are kept on `globalThis`, so a re-import after a reload still has them. Not verified: that Bun gives the
+Worker its own `process.env` exactly as Node does (the TUI passes `env` explicitly, which in both runtimes makes
+the Worker's own copy).
+
 The plugin runs in OpenCode's Bun runtime. Its only export is the plugin, because OpenCode treats every export
 of a module as one. It spawns our `notify` with the event JSON as the last argument: no shell, stdio ignored,
 `unref`'d, never awaited. Event shapes follow the runtime (`packages/schema/src/v1/session.ts`,
@@ -856,6 +868,10 @@ paths are absolute.
 | `message_end` of an assistant message with `stopReason: "error"` | `pi:error` | `error` |
 | `agent_end` | `pi:agent-end` | `review` item, with this run's spend |
 
+- **Hook variables stay out of tools**, as for OpenCode: the extension takes Hangar's hook variables out of
+  `process.env` when it loads. pi's bash tool builds its environment from `process.env` each time it runs a
+  command (`getShellEnv`, `src/utils/shell.ts:108-120`, called from `src/core/tools/bash.ts:138`). Extensions
+  load before any tool runs, so tools and subagent processes (`pi -p` children) never get the token.
 - pi has no built-in permission prompt; only extensions gate, through `tool_call`. pi-ask-user 0.9.0 (the last
   for `@mariozechner`) emits no "question shown" event, so the tool's execution is the signal.
   `@gotgenes/pi-permission-system` 5.11.0 emits only decisions, not "prompt shown", so it isn't mapped; the
@@ -1017,6 +1033,9 @@ agent with none gets a disabled field with the reason. Sources verified at the p
 
 The hook reports this run's spend, cumulative. The coordinator keeps `spend.usd` on the session record for
 every run, with `earlierRunsUsd` covering the runs before a resume, because an agent reports each run from zero.
+A run's spend never goes down: both sources are cumulative within a run, so a lower report (out of order, or
+forged) is ignored, as are negative, non-finite and implausible (over $1,000,000) values. The cap is a
+convenience against runaway sessions, not a security control: an agent or project can misreport it.
 Step 8 adds the launcher field, the spend on the session, and the inbox item when the cap is reached.
 
 ## 7. Reconnect and resync

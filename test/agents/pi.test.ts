@@ -5,10 +5,12 @@ import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { LaunchRefusedError } from '../../src/agents/adapter.ts';
 import { PI_EXTENSION_FILE, checkPiSessionFile, parsePiHook, piAdapter, piExtensionSource } from '../../src/agents/pi.ts';
-import { importSource, recorder, waitForCalls } from './hook-script.ts';
+import { envAfterLoad, importSource, recorder, waitForCalls } from './hook-script.ts';
 
 const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'hangar-pi-')));
 after(() => rmSync(root, { recursive: true, force: true }));
+// The generated module reports only when Hangar's hook variables are set (it takes them at load); a test value.
+process.env['AGENT_HANGAR_HOOK_TOKEN'] = 'test-token-not-a-secret-000000000000000000';
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/pi-0.73.1-events.json', import.meta.url), 'utf8')) as { sessionFile: string; events: { type: string }[] };
 
 function piHome(): { env: NodeJS.ProcessEnv; file: string } {
@@ -89,5 +91,10 @@ describe('pi adapter (@mariozechner/pi-coding-agent 0.73.1, section 6.6)', () =>
     for (const sessionFile of ['--fork', 'relative.jsonl', '/etc/passwd', 5]) assert.equal(parsePiHook('session-start', { sessionFile }).conversation, undefined);
     assert.equal(parsePiHook('agent-end', { spendUsd: Number.NaN }).spendUsd, undefined);
     assert.deepEqual(parsePiHook('agent-end', {}).signals, [{ type: 'turn-finished', title: 'pi finished its turn' }]);
+  });
+
+  it('the extension takes Hangar\'s hook variables out of the agent\'s environment when it loads: tools and nested agents never get the token', () => {
+    const dir = mkdtempSync(path.join(root, 'env-'));
+    assert.deepEqual(envAfterLoad(dir, 'extension.mjs', piExtensionSource(['/n'])), { left: [], child: [] });
   });
 });

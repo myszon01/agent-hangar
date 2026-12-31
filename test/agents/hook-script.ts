@@ -1,4 +1,5 @@
 /** Runs a generated plugin/extension in this Node process, with a stand-in for `notify` that records its arguments. */
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -28,4 +29,25 @@ export async function waitForCalls(calls: () => string[][], n: number, ms = 10_0
     await new Promise((r) => setTimeout(r, 20));
   }
   return calls();
+}
+
+/**
+ * Loads a generated plugin/extension in a child Node process with Hangar's hook variables set, and reports what
+ * is left in process.env after the load, and what a process it spawns (like the agent's tools) inherits.
+ */
+export function envAfterLoad(dir: string, name: string, source: string): { left: string[]; child: string[] } {
+  const file = path.join(dir, name);
+  writeFileSync(file, source);
+  const probe = path.join(dir, `probe-${name}`);
+  writeFileSync(
+    probe,
+    `await import(${JSON.stringify(pathToFileURL(file).href)});
+const { execFileSync } = await import('node:child_process');
+const left = Object.keys(process.env).filter((k) => k.startsWith('AGENT_HANGAR_'));
+const child = JSON.parse(execFileSync(process.execPath, ['-e', 'console.log(JSON.stringify(Object.keys(process.env).filter((k) => k.startsWith("AGENT_HANGAR_"))))'], { encoding: 'utf8' }));
+console.log(JSON.stringify({ left, child }));
+`,
+  );
+  const env = { ...process.env, AGENT_HANGAR_SESSION_ID: 's_01JH0000000000000000000000', AGENT_HANGAR_URL: 'http://127.0.0.1:1/', AGENT_HANGAR_DISCOVERY: '/x/coordinator.json', AGENT_HANGAR_HOOK_TOKEN: 'x'.repeat(43) };
+  return JSON.parse(execFileSync(process.execPath, [probe], { env, encoding: 'utf8' })) as { left: string[]; child: string[] };
 }
