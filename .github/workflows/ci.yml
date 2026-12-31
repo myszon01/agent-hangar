@@ -8,20 +8,14 @@ on:
 
 permissions:
   contents: read
-  # The `changes` job reads the PR's current labels (`full-ci`), so a re-run sees a label added since the push.
-  pull-requests: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# What runs when (docs/architecture.md §13, "CI"). The repository is private, so macOS minutes bill at 10x and
-# Windows at 2x, rounded up per job:
-# - pull_request: ubuntu on Node 24 and 26, plus ui. Windows and macOS on Node 24 only when the PR touches a
-#   platform-sensitive path (scripts/ci-changes.mjs) or has the `full-ci` label. Adding the label doesn't start
-#   a run (no `labeled` trigger, so other labels cost nothing): add it, then push or Re-run all jobs. Docs only (docs/**, *.md):
-#   neither test nor ui; ci-ok still passes.
-# - push to main and workflow_dispatch: the full matrix, 3 OS x Node 24 and 26, plus ui.
+# What runs when (docs/architecture.md §13, "CI"). The repository is public, so GitHub-hosted runners are free:
+# - every pull request, push to main and workflow_dispatch: the full matrix, 3 OS x Node 24 and 26, plus ui.
+# - a pull request that changes docs only (docs/**, *.md) skips test and ui, purely to save time; ci-ok still passes.
 jobs:
   changes:
     name: changes
@@ -29,7 +23,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       run: ${{ steps.plan.outputs.run }}
-      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -38,20 +31,12 @@ jobs:
           fetch-depth: 2
       - id: plan
         env:
-          GH_TOKEN: ${{ github.token }}
           CI_FULL: ${{ github.event_name != 'pull_request' }}
-          PR: ${{ github.event.pull_request.number }}
         run: |
-          if [ "$CI_FULL" = "true" ]; then
-            labels='[]'
-            files=''
-          else
-            labels=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '[.[].name]')
-            files=$(git diff --name-only HEAD^1 HEAD)
-          fi
-          echo "labels: $labels"
+          files=''
+          if [ "$CI_FULL" != "true" ]; then files=$(git diff --name-only HEAD^1 HEAD); fi
           printf '%s\n' "$files"
-          printf '%s\n' "$files" | node scripts/ci-changes.mjs "$labels" | tee -a "$GITHUB_OUTPUT"
+          printf '%s\n' "$files" | node scripts/ci-changes.mjs | tee -a "$GITHUB_OUTPUT"
 
   test:
     name: test (${{ matrix.os }}, Node ${{ matrix.node }})
@@ -61,7 +46,9 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [24, 26]
     steps:
       - uses: actions/checkout@v5
         with:

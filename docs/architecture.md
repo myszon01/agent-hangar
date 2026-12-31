@@ -1401,37 +1401,18 @@ only `protocol` and `platform`; `host` doesn't import `coordinator` or `agents`;
 - **Isolation**: every test that touches disk uses a temporary `AGENT_HANGAR_HOME`; nothing touches the user's
   live coordinator.
 - **Reporting**: each PR says what was actually run and on which OS, and what remains unproven (per the brief).
-- **CI**: GitHub Actions; one aggregate `ci-ok` check for branch protection. The repository is private, so macOS
-  minutes bill at 10x and Windows at 2x, rounded up per job, and what runs depends on what changed:
+- **CI**: GitHub Actions; one aggregate `ci-ok` check for branch protection. The repository is public, so
+  GitHub-hosted runners are free, and every pull request runs the full matrix:
 
   | Event | test | ui |
   |---|---|---|
   | Pull request, docs only (`docs/**`, `*.md`) | skipped (`ci-ok` passes) | skipped |
-  | Pull request, other code | `ubuntu-latest` on Node 24 and 26 | yes |
-  | Pull request touching a platform-sensitive path, or labelled `full-ci` | as above, plus `windows-latest` and `macos-latest` on Node 24 | yes |
-  | Push to `main`, `workflow_dispatch` | `ubuntu-latest`, `macos-latest` and `windows-latest` on Node 24 and 26 | yes |
+  | Pull request, anything else | `ubuntu-latest`, `macos-latest` and `windows-latest` on Node 24 and 26 | yes |
+  | Push to `main`, `workflow_dispatch` | as above, whatever changed | yes |
 
-  Platform-sensitive paths: `src/host/**`, `src/platform/**`, `src/agents/**`, `src/cli/**`, the coordinator
-  files with platform branches (`terminal*`, `launcher`, `main`, `sessions`, `hosts`), `src/protocol/groups.ts`,
-  their tests, `test/coordinator/fixtures/**` (the stand-in agents), `scripts/**`, `.github/workflows/**`,
-  `package.json`, `package-lock.json` and `npm-shrinkwrap.json`. A first `changes` job decides, from `git diff`
-  of the PR's merge commit against its base, with `scripts/ci-changes.mjs`. Its test (`test/scripts`) scans
-  `src/**` and fails when a file with platform code (`process.platform`, `'win32'`, a named pipe or a file mode)
-  isn't on the list, so a new one gets listed in the same PR.
-  **Adding the `full-ci` label does not start CI by itself** (the workflow doesn't run on `labeled`, so other
-  labels cost nothing): add it, then push or use **Re-run all jobs**. The `changes` job reads the labels when it
-  runs. Anything the PR matrix skipped still runs after merge, on `main`.
-  The `ui` job uploads the `npm pack` tarball as the `agent-hangar-tarball` artifact, kept 7 days.
-
-  Billed minutes per push, from job times at step 7a (a test job takes about 2 min on ubuntu, 3 on Windows and
-  1 on macOS; `changes`, `ui` and `ci-ok` 1 each):
-
-  | Push | Before | Now |
-  |---|---|---|
-  | Docs only | 38 | 2 (`changes`, `ci-ok`) |
-  | `src/` or `web/` code that isn't platform-sensitive (e.g. `web/src`, `src/protocol`) | 38 | 7 (adds 2 ubuntu, `ui`) |
-  | `src/host` (platform-sensitive) | 38 | 23 (adds Windows 3x2 and macOS 1x10, Node 24) |
-  | Push to `main` | 38 | 39 |
+  A first `changes` job decides, from `git diff` of the PR's merge commit against its base, with
+  `scripts/ci-changes.mjs`; the docs-only skip only saves time. An empty diff, or one it can't read, runs
+  everything. The `ui` job uploads the `npm pack` tarball as the `agent-hangar-tarball` artifact, kept 7 days.
 
 ## 14. Delivery plan
 
