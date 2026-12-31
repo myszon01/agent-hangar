@@ -62,9 +62,28 @@ function selfIdentity(): string | undefined {
 function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+  // A zombie (exited, not yet reaped by its parent, e.g. just after a kill -9) still answers signal 0, but it is
+  // dead: it holds no lock and serves nothing.
+  return !processIsZombie(pid);
+}
+
+/** Whether `/proc/<pid>/stat` text (Linux) says the process has exited (zombie or dead). */
+export function statSaysExited(stat: string): boolean {
+  const state = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3);
+  return state === 'Z' || state === 'X' || state === 'x';
+}
+
+function processIsZombie(pid: number, platform: NodeJS.Platform = process.platform): boolean {
+  try {
+    if (platform === 'linux') return statSaysExited(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+    if (platform === 'win32') return false;
+    const state = execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return state.startsWith('Z');
+  } catch {
+    return false;
   }
 }
 

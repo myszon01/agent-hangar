@@ -1,5 +1,6 @@
 export * from './version.ts';
 export * from './terminal.ts';
+export * from './terminal-text.ts';
 export * from './json.ts';
 export * from './ids.ts';
 export * from './risk.ts';

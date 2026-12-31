@@ -48,12 +48,14 @@ function openLink(_event: MouseEvent, uri: string): void {
 }
 
 /**
- * `claimLaunch` says (once) whether this tab launched or resumed the session's current run: then its output from
- * the start is live here, so the agent's startup queries are answered by this tab.
+ * `claimLaunch` gives (once) the one-time launch token when this tab launched or resumed the session's current run:
+ * then its output from the start is live here, so the agent's startup queries are answered by this tab.
  */
-export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimLaunch?: () => boolean }) {
+export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimLaunch?: () => Promise<string | undefined> | undefined }) {
   const host = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<Status>('connecting');
+  /** The PTY's size and whether this tab has it (section 5.4): the header's readout and the footer say so. */
+  const [size, setSize] = useState<{ cols: number; rows: number; mine: boolean; readOnly: boolean }>();
   const [exit, setExit] = useState<string | undefined>();
   /** Keystrokes typed while not connected were dropped (never queued: section 7); shown until connected again. */
   const [dropped, setDropped] = useState(false);
@@ -105,7 +107,9 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
     const swallow = () => replaying || !owner;
     /** Output at or after this offset is live; before it, the replay of what the host had when we attached. */
     let liveFrom = Number.POSITIVE_INFINITY;
-    let launched = claimLaunch?.() ?? false;
+    /** The run's one-time launch token, when this tab launched or resumed it: presented on the first connection. */
+    let launchToken = claimLaunch?.();
+    let launched = false;
     /** Whether the last write queued to xterm is live (xterm parses writes in order, after we queue them). */
     let queuedLive = false;
     const writeAs = (isLive: boolean, data: Uint8Array) => {
@@ -182,16 +186,19 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
         }
         return;
       }
+      // A resumed run's token may still be on its way (the terminal mounts on the new run's event).
+      const launch = launchToken === undefined ? undefined : await launchToken.catch(() => undefined);
+      launchToken = undefined;
+      launched = launch !== undefined;
       inFlight = false;
       if (disposed) return;
       const url = new URL(`/api/sessions/${encodeURIComponent(sessionId)}/terminal`, location.href);
       url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
       if (offset !== null) url.searchParams.set('offset', String(offset));
-      if (launched) url.searchParams.set('launched', '1');
       const socket = new WebSocket(url, TERMINAL_SUBPROTOCOL);
       socket.binaryType = 'arraybuffer';
       ws = socket;
-      socket.onopen = () => socket.send(JSON.stringify({ type: 'auth', credential: currentCredential() ?? '' }));
+      socket.onopen = () => socket.send(JSON.stringify({ type: 'auth', credential: currentCredential() ?? '', ...(launch !== undefined && { launch }) }));
       socket.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
         if (typeof event.data !== 'string') {
           const frame = decodeOutputFrame(new Uint8Array(event.data));
@@ -207,8 +214,11 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
             // the run treats it all as live (its first connection only) and answers as owner until told otherwise.
             // The coordinator says where live starts (5.4); one from before that rule doesn't, and the tab decides.
             liveFrom = message.readOnly === true ? Number.POSITIVE_INFINITY : (message.liveFrom ?? (launched ? 0 : message.offset));
-            owner = message.readOnly !== true && (message.sizeOwner === true || launched);
+            // Who answers comes from the coordinator alone: two tabs that each thought they launched the run would
+            // both answer. (Only a coordinator from before 5.4's `liveFrom` leaves it to the launching tab.)
+            owner = message.readOnly !== true && (message.sizeOwner === true || (launched && message.liveFrom === undefined));
             launched = false;
+            setSize({ cols: message.cols, rows: message.rows, mine: owner, readOnly: message.readOnly === true });
             setStatus('live');
             live = true;
             attempts = 0;
@@ -234,6 +244,7 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
             break;
           case 'size':
             owner = message.sizeOwner === true;
+            setSize({ cols: message.cols, rows: message.rows, mine: owner, readOnly: false });
             // Another viewer owns the size: render at its size.
             if (!message.sizeOwner && (term.cols !== message.cols || term.rows !== message.rows)) term.resize(message.cols, message.rows);
             break;
@@ -334,6 +345,20 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
           </div>
         )}
       </div>
+      {size !== undefined && size.cols > 0 && (
+        <div className="terminal-footer" data-testid="terminal-footer">
+          {!size.readOnly && status === 'live' && (size.mine ? (
+            <span>
+              <strong>Typing on</strong> here · the agent's terminal follows this window's size
+            </span>
+          ) : (
+            <span>
+              <strong>Typing on</strong> in another window · shown at its size; type here to take over
+            </span>
+          ))}
+          <span className="terminal-size" aria-label={`${size.cols} columns by ${size.rows} rows`}>{size.cols}×{size.rows}</span>
+        </div>
+      )}
     </div>
   );
 }

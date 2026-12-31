@@ -164,6 +164,15 @@ describe('parseTerminalAuthFrame', () => {
     assert.deepEqual(parseTerminalAuthFrame(JSON.stringify({ type: 'auth', credential })), { ok: true, credential });
   });
 
+  it('accepts a launch token beside it, of the same shape, and nothing else', () => {
+    const launch = 'B'.repeat(43);
+    assert.deepEqual(parseTerminalAuthFrame(JSON.stringify({ type: 'auth', credential, launch })), { ok: true, credential, launch });
+    assert.equal(parseTerminalAuthFrame(JSON.stringify({ type: 'auth', credential, launch: 'short' })).ok, false);
+    assert.equal(parseTerminalAuthFrame(JSON.stringify({ type: 'auth', credential, launch: true })).ok, false);
+    assert.equal(parseTerminalAuthFrame(JSON.stringify({ type: 'auth', launch, extra: credential })).ok, false);
+    assert.equal(parseTerminalAuthFrame(JSON.stringify({ type: 'auth', credential, launch, extra: 1 })).ok, false);
+  });
+
   it('rejects malformed credentials and frames', () => {
     const reason = (raw: string) => {
       const r = parseTerminalAuthFrame(raw);

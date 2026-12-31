@@ -7,7 +7,7 @@
  * `npx playwright-core install chromium` installed.
  */
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -138,6 +138,8 @@ describe('dashboard (browser)', () => {
     await page.getByRole('button', { name: 'New session' }).waitFor();
     assert.equal(new URL(page.url()).hash, '');
 
+    // First run: no sessions yet, so the main pane offers the first one.
+    if (coordinator.sessions.views().length === 0) await page.getByRole('button', { name: 'Start your first session' }).waitFor();
     await page.getByRole('button', { name: 'New session' }).click();
     // Esc closes the launcher.
     await page.keyboard.press('Escape');
@@ -159,6 +161,9 @@ describe('dashboard (browser)', () => {
     await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
     assert.ok(coordinator.sessions.views().some((v) => v.name === 'ui-test' && coordinator.sessions.record(v.id)?.model === 'opus'), 'the model reached the session');
     await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+    // The header shows the PTY's size; the footer says this window types and sets it.
+    assert.match((await page.locator('.terminal-size').textContent()) ?? '', /^\d+×\d+$/);
+    await page.getByTestId('terminal-footer').filter({ hasText: /^Typing on here/ }).waitFor();
 
     // xterm.js's own <style> elements carry the page's nonce, so the CSP lets them apply.
     const styles = await page.evaluate(() => [...document.querySelectorAll('style')].map((s) => s.nonce !== ''));
@@ -250,6 +255,119 @@ describe('dashboard (browser)', () => {
     assert.deepEqual([...firstViolations, ...(await watched.violations())], [], 'no CSP violations');
     assert.deepEqual([...errors, ...watched.errors], [], 'no page errors');
     await context.close();
+  });
+
+  it('a crashed session: its card says so, Open full log shows its output as text, and Restart fresh runs it again', async () => {
+    const found = await findCoordinator(paths);
+    const link = await openDashboard(paths, found!, { print: true });
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      const { errors } = await watch(page);
+      await page.goto(link.codeUrl!);
+      control.extra = ['--exit', '137'];
+      await page.getByRole('button', { name: 'New session' }).click();
+      await page.getByLabel(/^Folder/).fill(work);
+      await page.getByLabel('Name (optional)').fill('crashes');
+      await page.getByRole('button', { name: 'Start session' }).click();
+      const card = page.getByRole('region', { name: /The agent stopped unexpectedly \(exit code 137\)/ });
+      await card.waitFor();
+      control.extra = [];
+      await card.getByText(/Tip from Hangar: Ended by SIGKILL/).waitFor();
+
+      await card.getByRole('button', { name: 'Open full log' }).click();
+      const log = card.getByRole('dialog', { name: 'Full log' });
+      await log.getByText("All of this run's output, as plain text.").waitFor();
+      assert.match((await log.locator('pre').textContent()) ?? '', /fake agent ready/);
+      await page.keyboard.press('Escape');
+      await log.waitFor({ state: 'detached' });
+
+      // A double-click starts one run, and this tab keeps its launch token: its terminal sends it.
+      const restarts: string[] = [];
+      page.on('request', (r) => {
+        if (r.method() === 'POST' && r.url().endsWith('/restart')) restarts.push(r.url());
+      });
+      const sentLaunch = new Promise<boolean>((resolve) => {
+        page.on('websocket', (ws) => ws.on('framesent', (f) => {
+          const text = typeof f.payload === 'string' ? f.payload : '';
+          if (text.includes('"type":"auth"')) resolve(/"launch":"[A-Za-z0-9_-]{43}"/.test(text));
+        }));
+      });
+      await card.getByRole('button', { name: 'Restart fresh' }).dblclick();
+      await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      assert.equal(await sentLaunch, true, 'the terminal sent the launch token');
+      assert.equal(restarts.length, 1, 'one start for a double-click');
+      await page.getByTestId('terminal-footer').filter({ hasText: /^Typing on here/ }).waitFor();
+      await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+      assert.equal(await card.count(), 0, 'running again: no card');
+      const id = coordinator.sessions.views().find((v) => v.name === 'crashes')!.id;
+      await coordinator.sessions.stop(id);
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('one owner when another tab types while the launching tab\'s start is still on its way: one answer per query', async () => {
+    const found = await findCoordinator(paths);
+    const context = await browser.newContext();
+    try {
+      const x = await context.newPage();
+      await x.goto((await openDashboard(paths, found!, { print: true })).codeUrl!);
+      await x.getByRole('button', { name: 'New session' }).click();
+      await x.getByLabel(/^Folder/).fill(work);
+      await x.getByLabel('Name (optional)').fill('two-owners');
+      await x.getByRole('button', { name: 'Start session' }).click();
+      await x.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      await x.locator('[data-testid="terminal"]').click();
+      await x.keyboard.type('quit');
+      await x.keyboard.press('Enter');
+      await x.getByRole('button', { name: 'Restart fresh' }).waitFor();
+      const id = coordinator.sessions.views().find((v) => v.name === 'two-owners')!.id;
+
+      // Y starts the new run, and its answer (with the launch token) is held back 2.5 s; X types into the new run meanwhile.
+      const y = await context.newPage();
+      await y.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
+      await y.locator('.sidebar').getByRole('button').filter({ hasText: 'two-owners' }).first().click();
+      await y.route('**/api/sessions/*/restart', async (route) => {
+        const response = await route.fetch();
+        await new Promise((r) => setTimeout(r, 2500));
+        await route.fulfill({ response });
+      });
+      await y.getByRole('button', { name: 'Restart fresh' }).click();
+      await x.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      await x.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+      await x.locator('[data-testid="terminal"]').click();
+      await x.keyboard.type('hello');
+      await x.keyboard.press('Enter');
+      await x.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got hello'));
+      // Y's terminal connects with its token now, after X took the size.
+      await y.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      await y.getByTestId('terminal-footer').filter({ hasText: /^Typing on in another window/ }).waitFor();
+      await x.getByTestId('terminal-footer').filter({ hasText: /^Typing on here/ }).waitFor();
+
+      await x.keyboard.type('queries');
+      await x.keyboard.press('Enter');
+      await x.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got queries'));
+      // The agent reads its terminal a line at a time: the replies reach it with the next Enter.
+      await new Promise((r) => setTimeout(r, 500));
+      await x.keyboard.type('end');
+      await x.keyboard.press('Enter');
+      await x.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got end'));
+      const footers = [...(await x.getByTestId('terminal-footer').allTextContents()), ...(await y.getByTestId('terminal-footer').allTextContents())];
+      assert.equal(footers.filter((f) => f.startsWith('Typing on here')).length, 1, `one owner: ${JSON.stringify(footers)}`);
+      // The new run's input: after its `queries`, each query answered exactly once.
+      const dir = path.join(paths.state, 'sessions', id);
+      const newest = readdirSync(dir).filter((f) => f.startsWith('input-')).map((f) => path.join(dir, f)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0]!;
+      const received = readFileSync(newest, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as string).join('');
+      const after = received.slice(received.indexOf('queries'), received.indexOf('end'));
+      /* eslint-disable-next-line no-control-regex -- terminal replies */
+      const replies = (after.match(/\x1b\[[0-9;?]*[Rc]|\x1b\]11;[^\x07\x1b]*(\x07|\x1b\\)/g) ?? []).map((r) => (r.endsWith('R') ? 'CPR' : r.endsWith('c') ? 'DA1' : 'OSC11'));
+      assert.deepEqual(replies, ['CPR', 'OSC11', 'DA1'], `each query answered once: ${JSON.stringify(after)}`);
+      await coordinator.sessions.stop(id);
+    } finally {
+      await context.close();
+    }
   });
 
   it('at 1440 px the shown session gets the window size, the one left keeps its own, and Resume reattaches', async () => {

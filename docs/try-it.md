@@ -129,11 +129,19 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    in"**: run `agent-hangar open` again (or paste an `agent-hangar open --print` link into that tab). The selection
    is kept per browser and address: if `agent-hangar open` opens a different browser (or profile) than the one you
    used, or Hangar is on another port, you see **Select a session** and pick it again.
-7. **Stop it**: select the session and click **Stop**. It shows **■ Exited**, with "This session has ended… Its
-   last output, as Hangar kept it, is below." Hangar keeps the last 64 KiB of output when a session ends (in
-   `sessions/<id>/last-output.json`, see section 5), so it is still there after a reload or after selecting
-   another session and coming back, and for a session that crashed. You can't type into it. Click **Resume** to continue the same Claude Code conversation, or **Close & remove** and then
-   **Remove** to remove it with its inbox items.
+7. **Stop it**: select the session and click **Stop**. It shows **■ Exited**, with a card saying "This session
+   has ended…" above its last output, as Hangar kept it. Hangar keeps the last 64 KiB of output when a session
+   ends (in `sessions/<id>/last-output.json`, see section 5), so it is still there after a reload or after selecting
+   another session and coming back, and for a session that crashed. You can't type into it. On the card:
+   **Resume** continues the same Claude Code conversation; **Restart fresh** starts Claude Code again in the same
+   folder with a new conversation; **Open full log** shows the last 256 KiB of output as plain text (Esc or
+   **Close** hides it). **Close & remove** and then **Remove** removes the session with its inbox items.
+   *Crashed*: start another session, then in another terminal find its Claude Code process (`pgrep -af claude` on
+   Linux, `ps -ef | grep claude` on macOS) and `kill -9` it (Windows: end it in Task Manager; the card then shows its exit code). The card says **✕ The agent stopped unexpectedly (ended by SIGKILL)**, with a tip
+   from Hangar that something outside the agent killed it.
+   *While it runs*, the terminal's header shows its size (`120×32`), and the line below the terminal says
+   **Typing on here** in the window that sets the size, or **Typing on in another window** in a second tab until
+   you type there.
 8. **Restart Hangar under a running session** (reconnect): start a new session, click its terminal and type a
    few characters. In the first terminal press Ctrl+C (or run `agent-hangar stop` in another). You should see:
    - the banner **Lost connection to Hangar**, and over the terminal **Reconnecting in 2s… Agents keep running.
@@ -339,9 +347,9 @@ collect this for you, comes in step 10.)
   stand-ins, not yet with live logins; please report anything that differs.
 - You answer permission prompts in the terminal, not in the Inbox (deciding from Hangar is planned for v0.2).
 - Not yet: renaming sessions or moving them between groups in the UI, the command palette, settings and themes.
-- After a session ends you see its last 64 KiB of output; a full log and **Open full log** come in step 8. If the
-  session host itself stopped (a crash, or the computer restarted), the session shows as lost and its output is
-  gone.
+- After a session ends you see its last 64 KiB of output, and **Open full log** shows the last 256 KiB as plain
+  text. If the session host itself stopped (a crash, or the computer restarted), the session shows as lost and its
+  output is gone.
 - Each running session keeps the last 2 MiB of output for a tab that reconnects or reloads. Past that, a strip
   above the terminal says earlier output is no longer available, and Hangar asks the program to redraw its
   screen.

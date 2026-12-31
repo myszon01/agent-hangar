@@ -287,8 +287,11 @@ Wording follows the UX review:
 - **Stop agent**: the coordinator asks the host to end the process tree (SIGHUP then SIGTERM then SIGKILL after
   timeouts on Unix; ConPTY close then process-tree kill on Windows). Metadata stays; the session is resumable if
   a conversation reference was reported.
-- **Restart fresh**: stop, then start the same agent in the same cwd with a *new* conversation (no resume). Kept
-  as a separate, explicit action so a fresh start is never what "Resume" silently does.
+- **Restart fresh** (`POST /api/sessions/:id/restart`, an ended session only; `409 still_running` otherwise):
+  start the same agent in the same cwd, as the same session, with a *new* conversation (no resume). The old
+  conversation reference is dropped (kept if the start fails), so Resume afterwards means the new conversation. Kept
+  as a separate, explicit action so a fresh start is never what "Resume" silently does. Like a launch and a Resume,
+  it returns a launch token for the tab that asked ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)).
 - **Close & remove**: stop, then delete metadata and the session directory (confirmation in the UI).
 - **Close & remove worktree** (v0.3, sessions launched in a Hangar worktree): stop, then check the worktree with
   `git status --porcelain` and `git log <base>..HEAD`; if anything is uncommitted or unpushed, the confirmation
@@ -298,9 +301,23 @@ Wording follows the UX review:
   ID, and `recreatedFromId` kept for lineage. Never silently starts a fresh conversation: no reference means no
   Resume button.
 
-Exit states are distinct: **exited** (exit code 0 after Stop or a normal quit), **crashed** (non-zero exit or a
+Exit states are distinct: **exited** (exit code 0 after Stop or a normal quit; a Stop from Hangar is recorded as
+`stoppedByHangar` and shown as "stopped from Hangar", not as the signal Hangar sent), **crashed** (non-zero exit or a
 signal Hangar didn't send; shows the exit code or signal and offers Resume / Restart fresh), and **lost** (the host
 went away; [7](#7-reconnect-and-resync)).
+
+The dashboard shows an ended session as a state card above its last output: what happened (exit code or signal),
+what is still there (its folder and its conversation, the only things Hangar knows for certain; never worded from
+the agent's output), and the actions: Resume (when a conversation was reported), Restart fresh, Open full log. A
+crashed one gets a tip from Hangar only where its exit code or signal says something certain (SIGKILL or 137, which
+is often the system running out of memory; 127, a command not found; SIGINT, SIGTERM, SIGSEGV). Open full log
+(`GET /api/sessions/:id/log`) is the last 256 KiB of the run's output (the host's largest tail), kept by the
+coordinator at exit next to the last output and served as plain text: `terminalText` in `src/protocol` drops escape
+sequences, OSC strings and controls, and a carriage return writes its line over. Bidi controls and invisible
+zero-width characters (the set `cleanText` removes) are written out as `<U+202E>` and shown muted, so the log stays
+faithful but can't display one name as another. It is shown in the dashboard, not
+a new tab, since a new tab has no credential; it says when output before those 256 KiB is gone. A dashboard with no
+sessions yet shows a first-run card in place of "Select a session".
 
 A termination failure leaves the session in place with the error shown. The host only signals processes it
 spawned. On Unix it signals the process group of a session leader it spawned (`kill(-pid)`), never PID 0, PID 1 or
@@ -415,7 +432,8 @@ the hook token instead. Every request must pass the `Host` check (L2). Dashboard
 | `GET /api/state` | Sessions, groups (with revision), session attention, open inbox and Ready-for-review items, settings, capabilities, `eventsSeq` |
 | `POST /api/sessions` | Launch |
 | `PATCH /api/sessions/:id` | Rename, colour, group move |
-| `POST /api/sessions/:id/stop` · `/resume` · `/attention/ack` | Lifecycle and attention actions |
+| `POST /api/sessions/:id/stop` · `/resume` · `/restart` · `/attention/ack` | Lifecycle and attention actions; `/resume` and `/restart` return `{session, launchToken}` |
+| `GET /api/sessions/:id/log` | An ended session's full log as plain text (`{log: {text, bytes, fromStart, limitBytes} \| null}`), [4.3](#43-close-stop-resume) |
 | `DELETE /api/sessions/:id` | Close & remove |
 | `GET /api/inbox` · `POST /api/inbox/:id/resolve` | Inbox and Ready-for-review items; v0.1 resolve takes only `acknowledged` (review items: Done) or `dismissed` |
 | `POST /api/control/stop` | `agent-hangar stop [--logout]`: the control handshake with its own proof role (`cli-stop`), so a launch-code proof can't stop the coordinator; refused with an `Origin`. `logout` revokes every dashboard credential. Sessions keep running |
@@ -485,9 +503,14 @@ is from another instance or older than the buffer, the server sends a single `re
   marker (`ESC[200~` … `ESC[201~` are sent whole), and sends them in order on the same socket. The server
   forwards them in order; a paste interrupted by a disconnect is not resent ([7](#7-reconnect-and-resync)).
   Pastes over 1 MiB ask for confirmation in the UI.
-- **Terminal size ownership**: the PTY has one size. The **size owner** is the most recently *focused writable*
-  viewer (keyboard focus or input in the terminal); only its `resize` frames change the PTY. Other viewers render
-  at the owner's size (scaled or scrolled). A remote viewer (v0.2 phone) never becomes size owner unless the user
+- **Terminal size ownership**: the PTY has one size. The **size owner** is the writable viewer that last typed in
+  the terminal; only its `resize` frames change the PTY. Opening or watching a session never takes the size from
+  another tab (the agent isn't resized because someone looked): a viewer's `resize` takes it only when no tab has
+  it (the first tab, or after the owner left). Focus alone doesn't take it in v0.1 (that would need a claim frame).
+  The launching tab (launch token) answers as owner only if no tab has the size when it attaches; one that
+  arrives after another tab typed is a viewer. A tab takes ownership only from the coordinator's `sizeOwner`
+  (in `hello` and `size`), never from having launched the run, so two tabs never both answer a query.
+  Other viewers render at the owner's size (scaled or scrolled). A remote viewer (v0.2 phone) never becomes size owner unless the user
   taps "Fit to this screen", which takes ownership until the desktop sends input again.
 - **Read-only**: when the session or global switch is read-only, input frames are dropped and counted, never
   forwarded; the change is announced with a `mode` frame.
@@ -515,11 +538,20 @@ is from another instance or older than the buffer, the server sends a single `re
     after it: a query the tab answered is never answered again, however long after it closes.
   - When a tab takes ownership and its live output starts above that offset, the queries in between were seen by
     nobody (no tab owned the terminal, and the host was waiting): the host answers them then, once.
-  - A new session starts with the host not answering, for `LAUNCH_GRACE_MS` (1.5 s). The tab that launched it says
-    so (`launched=1` on its first connection) and is live from offset 0, so it answers the startup queries in
-    order. If no tab owns the terminal when the grace ends, the host answers the DA1 queries read so far, then
-    each as it comes; if one does, nothing changes. A tab that attaches during the grace without having launched
-    the run sees the startup queries as replay, so the host answers their DA1 when that tab takes ownership.
+  - A new session starts with the host not answering, for `LAUNCH_GRACE_MS` (1.5 s). The tab that launched it is
+    live from offset 0, so it answers the startup queries in order. It proves that it launched the run with the
+    one-time **launch token** from the launch or resume response, sent in its first terminal connection's auth
+    frame (never in a URL, so never in history or logs). The token is 256 random bits, bound to the session, used
+    at most once, expires after 60 s, and is kept only as a hash in the coordinator's memory. A wrong, used or
+    expired token makes the tab an ordinary one, which treats what the host had as replay. If no tab owns the
+    terminal when the grace ends, the host answers the DA1 queries read so far, then each as it comes; if one
+    does, nothing changes. A tab that attaches during the grace without having launched the run sees the startup
+    queries as replay, so the host answers their DA1 when that tab takes ownership.
+  - A coordinator restart during the grace: the session record says whether the run's startup queries have been
+    dealt with (`startupQueriesPending`, set at spawn, cleared once the host or a tab has). A coordinator that
+    adopts a session with it still set has the host answer them; otherwise only queries from then on.
+  - An owner tab that never answers (a frozen or suspended browser tab) holds DA1 unanswered until it leaves, as
+    a hung terminal would; the host answers only once no tab owns the terminal.
   - Handover: the switch is one request to the host, sent when ownership changes, so a DA1 that arrives in the few
     milliseconds between the owner tab's change and the host's can be answered twice or not at all. A program
     that waits on DA1 at that moment is rare (it is at start, or when someone opens or closes the terminal).
@@ -1578,28 +1610,28 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | The "Why:" rationale on items | 8, from the risk classifier's reason ([6.10](#610-risk-classifier)); text from the agent itself is not shown as a reason |
 | Inbox keymap (`]` next, `⏎` open, `d` dismiss, `Esc`) | 8 (accessibility pass) |
 | Undo toast after Dismiss / Review | 8 (the resolve route needs an undo window) |
-| `cols×rows` readout in the terminal header | 8 (the `size` message already carries it) |
+| `cols×rows` readout in the terminal header | Done in 8a |
 | Model choice in the launcher | 7a (per adapter: each agent's own flag, in `src/agents/<kind>.ts`) |
 | Spend cap in the launcher | 7a (the source per adapter, [6.12](#612-spend-as-reported-by-the-agent)) and 8 (the launcher field, stopping or pausing the session at the cap, the inbox item saying why). maintainer decision 2026-12-31: enforced only from spend the agent reports |
 | Cost "as reported by agents" | 7a (recorded on the session) and 8 (shown on the session, labelled "as reported by <agent>"); never estimated |
 | The "git clean" check in the launcher | 8 (read-only `git status --porcelain` in the cwd, with a time limit) |
 | Snooze on inbox items | 8 |
 | "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint in 8 |
-| Last output and **Open full log** for a crashed session | Last output: done in 6 (the last 64 KiB, kept by the coordinator at exit, so it survives a reload and a coordinator restart; not when the host itself died). Full log: 8 |
-| The crash tip | 8 |
+| Last output and **Open full log** for a crashed session | Last output: done in 6 (the last 64 KiB, kept by the coordinator at exit, so it survives a reload and a coordinator restart; not when the host itself died). Full log: done in 8a (the last 256 KiB as plain text, [4.3](#43-close-stop-resume)) |
+| The crash tip | Done in 8a, only from the exit code or signal (the mock's "tests in watch mode" tip would need the agent's output read as fact, which Hangar doesn't do) |
 | Focus toggle (hide the sidebar and inbox) | 8 |
-| Terminal footer: "Typing on" (who has the size) and `cols×rows` | 8 (the `size` message carries both) |
+| Terminal footer: "Typing on" (who has the size) and `cols×rows` | Done in 8a |
 | The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | 8, with the group editing it needs |
 | The launcher's Group field | 8 (groups are automatic by git repository until then) |
-| The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | 8 (step 5 shows each as a word and shape; the list's layout comes with the dashboard) |
+| The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | Done in 8a as state cards: crashed, exited and lost sessions, and first run. The first-run card's "an agent is detected, and Hangar offers to install its hooks" is not in 8a: detection comes with `doctor` (10), and Hangar never installs hooks into the user's settings ([6.3](#63-claude-code)); sessions it starts get them. "Plan coordinator stopped" comes with the plan board (v0.3); "Hangar isn't running" is the existing banner |
 | Command palette Tab actions and the `>` command prefix | 8, with the palette |
 | Ctrl+N for New session | 8 (accessibility pass: every shortcut is listed and avoids keys the terminal needs) |
 | "1 new ↑" in the inbox when items arrive above the fold | 8 |
 | Install from a git URL (`npm install -g git+https://…#<sha>`) fails in npm's git-dependency prepare step (ENOTDIR), leaving a dangling global link (client acceptance B). Unsupported until then; try-it says so. Look at `prepack` and `files` first | 10 (packaging) |
 | A "Lost connection to Hangar" banner | Done in 5; reconnecting with resync (backoff, `Last-Event-ID`, terminals reattach at their offset, input dropped while disconnected) done in 6 |
-| **Restart fresh** for a crashed session (a new conversation in the same folder, [4.3](#43-close-stop-resume)) | 8 (Resume is in 5) |
+| **Restart fresh** for a crashed session (a new conversation in the same folder, [4.3](#43-close-stop-resume)) | Done in 8a, for any ended session |
 | **Hide from sidebar** (a running session too: it keeps running, only the sidebar row goes; section 4.3) | 8 |
-| The crash screen's reassurance line ("The worktree and conversation are safe…", with the last step saved) | 8, with Restart fresh; worded only from what Hangar knows (its folder and the stored conversation), never from the agent's own output |
+| The crash screen's reassurance line ("The worktree and conversation are safe…", with the last step saved) | Done in 8a, worded only from what Hangar knows (its folder and the stored conversation); no "last saved step", which only the agent knows |
 
 ### Follow-ups from the design review (2026-12-30)
 

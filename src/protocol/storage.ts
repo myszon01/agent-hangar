@@ -98,6 +98,7 @@ export function sanitizeSessionRecord(raw: unknown): SessionRecord | undefined {
   if (isSessionColour(raw.colour)) record.colour = raw.colour;
   if (isSessionId(raw.recreatedFromId)) record.recreatedFromId = raw.recreatedFromId;
   if (raw.hooksSilent === true) record.hooksSilent = true;
+  if (raw.startupQueriesPending === true) record.startupQueriesPending = true;
   if (isModelName(raw.model)) record.model = raw.model;
   const micro = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
   if (isRecord(raw.spend) && micro(raw.spend.microUsd) && micro(raw.spend.earlierRunsMicroUsd) && raw.spend.earlierRunsMicroUsd <= raw.spend.microUsd) {
@@ -115,6 +116,7 @@ export function sanitizeSessionRecord(raw: unknown): SessionRecord | undefined {
     const exit: NonNullable<SessionRecord['exit']> = {};
     if (typeof raw.exit.code === 'number' && Number.isInteger(raw.exit.code)) exit.code = raw.exit.code;
     if (typeof raw.exit.signal === 'string' && /^SIG[A-Z0-9]{1,10}$/.test(raw.exit.signal)) exit.signal = raw.exit.signal;
+    if (raw.exit.stoppedByHangar === true) exit.stoppedByHangar = true;
     if (Object.keys(exit).length > 0) record.exit = exit;
   }
   return record;

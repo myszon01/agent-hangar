@@ -4,6 +4,7 @@
  * Status is always written out, never colour only; amber is used only for "needs you".
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { nextLaunchToken } from './launch-token.ts';
 import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { AgentInfo } from '../../src/protocol/api.ts';
 import { MODEL_RULE, isAgentKind, isModelName, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
@@ -34,8 +35,96 @@ function statusText(session: SessionView): string {
 }
 
 function exitText(session: SessionView): string {
+  if (session.stoppedByHangar) return ' (stopped from Hangar)';
   if (session.exitSignal !== null) return ` (ended by ${session.exitSignal})`;
   return session.exitCode !== null ? ` (exit code ${session.exitCode})` : '';
+}
+
+/**
+ * A tip for an ended run, from what Hangar knows for certain (the exit code or signal); never a guess at what the
+ * agent was doing.
+ */
+export function crashTip(session: Pick<SessionView, 'exitCode' | 'exitSignal'>): string | undefined {
+  const signal = session.exitSignal;
+  if (signal === 'SIGKILL' || session.exitCode === 137) return 'Ended by SIGKILL: something outside the agent killed it, often the system when memory runs out.';
+  if (signal === 'SIGINT' || session.exitCode === 130) return 'Interrupted (Ctrl+C or SIGINT).';
+  if (signal === 'SIGTERM' || session.exitCode === 143) return 'Asked to stop (SIGTERM), by something other than Hangar.';
+  if (signal === 'SIGSEGV' || session.exitCode === 139) return 'The agent crashed (SIGSEGV). Updating it may help.';
+  if (session.exitCode === 127) return 'Exit code 127 usually means a command was not found: check the agent is installed and on PATH.';
+  if (session.exitCode === 126) return 'Exit code 126 usually means a command could not be run: check its permissions.';
+  return undefined;
+}
+
+/** What an ended session's run did, and what can be done now (the mocks' state cards). */
+function StateCard({ session, noResumeReason, onRun }: { session: SessionView; noResumeReason: string | undefined; onRun: (action: 'resume' | 'restart') => Promise<void> }) {
+  // One start at a time: a double-click sends one request (the ref, before React re-renders), and the buttons say so.
+  const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false);
+  const start = (action: 'resume' | 'restart') => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    void onRun(action).finally(() => {
+      inFlight.current = false;
+      setBusy(false);
+    });
+  };
+  const [log, setLog] = useState<{ text: string; bytes: number; fromStart: boolean; limitBytes: number } | null | 'loading'>();
+  const crashed = session.status === 'crashed';
+  const lost = session.status === 'lost';
+  const title = crashed ? `✕ The agent stopped unexpectedly${exitText(session)}` : lost ? 'Hangar lost this session' : `This session has ended${exitText(session)}`;
+  const tip = crashed ? crashTip(session) : undefined;
+  const openLog = async () => {
+    setLog('loading');
+    try {
+      setLog((await api<{ log: { text: string; bytes: number; fromStart: boolean; limitBytes: number } | null }>('GET', `/api/sessions/${session.id}/log`)).log);
+    } catch {
+      setLog(null);
+    }
+  };
+  return (
+    <section className={`state-card${crashed ? ' crashed' : ''}`} aria-labelledby={`state-${session.id}`}>
+      <h3 id={`state-${session.id}`}>{title}</h3>
+      <p>
+        {lost
+          ? 'The session host that ran it went away (it stopped, or the computer restarted), so the agent ended with it.'
+          : 'Its last output, as Hangar kept it, is below.'}{' '}
+        {session.resumable
+          ? 'Its folder and its conversation are as the agent left them: Resume continues the conversation; Restart fresh starts a new one in the same folder.'
+          : (noResumeReason ?? "Nothing to resume: the agent hadn't reported a conversation.")}
+      </p>
+      <div className="actions">
+        {session.resumable && <button type="button" className="primary" disabled={busy} onClick={() => start('resume')}>Resume</button>}
+        <button type="button" className={session.resumable ? undefined : 'primary'} disabled={busy} onClick={() => start('restart')}>Restart fresh</button>
+        {!lost && <button type="button" onClick={() => void openLog()} aria-expanded={log !== undefined}>Open full log</button>}
+      </div>
+      {tip !== undefined && <p className="note">Tip from Hangar: {tip}</p>}
+      {log !== undefined && (
+        <div
+          className="full-log"
+          role="dialog"
+          aria-label="Full log"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setLog(undefined);
+          }}
+        >
+          <div className="full-log-head">
+            <strong>Full log</strong>
+            <span className="note">
+              {log === 'loading' ? 'Loading…' : log === null ? 'No log was kept for this run.' : log.fromStart ? 'All of this run\'s output, as plain text.' : `The last ${Math.round(log.limitBytes / 1024)} KiB of this run's output, as plain text; earlier output is not kept.`}
+            </span>
+            <button type="button" autoFocus onClick={() => setLog(undefined)}>Close</button>
+          </div>
+          {log !== 'loading' && log !== null && (
+            <pre tabIndex={0}>
+              {/* Invisible format characters come written out (<U+202E>): shown muted, so they read as marks. */}
+              {log.text.split(/(<U\+[0-9A-F]{4}>)/).map((part, i) => (i % 2 === 1 ? <span key={i} className="invisible-mark">{part}</span> : part))}
+            </pre>
+          )}
+        </div>
+      )}
+    </section>
+  );
 }
 
 const SELECTED_KEY = 'agent-hangar.selected';
@@ -158,7 +247,9 @@ export function App() {
   const runs = useRef(new Map<string, { live: boolean; run: number }>());
   // Sessions this tab launched or resumed: its terminal treats that run's output from the start as live, so the
   // agent's startup queries (cursor position, device attributes) get their one answer from here.
-  const launchedHere = useRef(new Set<string>());
+  // Each holds the run's one-time launch token (section 5.4), from the launch or resume response; a resumed run's
+  // terminal may mount before that response, so it waits for it.
+  const launchedHere = useRef(new Map<string, Promise<string | undefined>>());
   for (const s of sessions.values()) {
     const live = s.status === 'running' || s.status === 'starting';
     const seen = runs.current.get(s.id);
@@ -247,14 +338,24 @@ export function App() {
           </div>
         )}
         {launching && <Launcher onCancel={() => setLaunching(false)} onLaunch={(body) => run(async () => {
-          const res = await api<{ session: SessionView }>('POST', '/api/sessions', body);
-          launchedHere.current.add(res.session.id);
+          const res = await api<{ session: SessionView; launchToken?: string }>('POST', '/api/sessions', body);
+          launchedHere.current.set(res.session.id, Promise.resolve(res.launchToken));
           setLaunching(false);
           setSelected(res.session.id);
         })} />}
         {current === undefined ? (
           <div className="center">
-            <p>{state?.sessions.length ? 'Select a session.' : 'Start a session with New session.'}</p>
+            {state?.sessions.length ? (
+              <p>Select a session.</p>
+            ) : (
+              <section className="state-card" aria-labelledby="first-run">
+                <h2 id="first-run">No sessions yet</h2>
+                <p>Pick a folder and an agent: Hangar starts it in a terminal here, with its hooks, and tells you when it needs you.</p>
+                <div className="actions">
+                  <button type="button" className="primary" onClick={() => setLaunching(true)}>Start your first session</button>
+                </div>
+              </section>
+            )}
           </div>
         ) : (
           <>
@@ -265,13 +366,6 @@ export function App() {
               </div>
               <span className="badge">{statusText(current)}</span>
               {current.status === 'running' && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/stop`, {}))}>Stop</button>}
-              {current.resumable && <button type="button" onClick={() => void run(async () => {
-                launchedHere.current.add(current.id);
-                await api('POST', `/api/sessions/${current.id}/resume`, {});
-              })}>Resume</button>}
-              {!running && !current.resumable && (
-                <p className="note no-resume">{agents?.find((a) => a.kind === current.kind)?.noResumeReason ?? 'Nothing to resume: the agent hadn\'t reported a conversation.'}</p>
-              )}
               {!running && !confirmRemove && (
                 <button type="button" onClick={() => setConfirmRemove(true)}>
                   Close &amp; remove
@@ -301,8 +395,24 @@ export function App() {
                 Status unknown: no Hangar hooks heard from this agent. Its hooks may not be installed or may be failing; the terminal still works.
               </p>
             )}
-            {!running && <p className="note">This session has ended{exitText(current)}. Its last output, as Hangar kept it, is below.</p>}
-            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} claimLaunch={() => launchedHere.current.delete(current.id)} />
+            {!running && (
+              <StateCard
+                session={current}
+                noResumeReason={agents?.find((a) => a.kind === current.kind)?.noResumeReason}
+                onRun={(action) => run(async () => {
+                  const started = api<{ launchToken?: string }>('POST', `/api/sessions/${current.id}/${action}`, {});
+                  // A failed start (a second click, a 409) never replaces a token still on its way for this tab.
+                  const before = launchedHere.current.get(current.id);
+                  launchedHere.current.set(current.id, nextLaunchToken(before, started));
+                  await started;
+                })}
+              />
+            )}
+            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} claimLaunch={() => {
+              const token = launchedHere.current.get(current.id);
+              launchedHere.current.delete(current.id);
+              return token;
+            }} />
           </>
         )}
       </main>

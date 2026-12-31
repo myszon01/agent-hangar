@@ -25,7 +25,7 @@ import {
   type TerminalServerMessage,
 } from '../protocol/terminal.ts';
 import type { ConnectedHost } from './hosts.ts';
-import type { SessionManager } from './sessions.ts';
+import type { RunningHow, SessionManager } from './sessions.ts';
 
 export const VIEWER_BUFFER_LIMIT = 8 * 1024 * 1024;
 
@@ -123,22 +123,22 @@ export class TerminalHub {
     this.#o = options;
     this.#onSignal = options.onSignal ?? ((id, signal) => options.sessions.fallback(id, signal));
     this.#now = options.now ?? Date.now;
-    options.sessions.onRunning((id, fromStart) => void this.watch(id, fromStart));
+    options.sessions.onRunning((id, how) => void this.watch(id, how));
   }
 
   /**
    * Keeps session `id` attached while it runs, viewers or not, and runs its output through the fallback detector:
-   * from its first byte (`fromStart`, a session just spawned) or from where it is now (one adopted after a restart).
+   * from its first byte (a session just spawned) or from where it is now (one adopted after a restart).
    */
-  async watch(id: string, fromStart: boolean): Promise<void> {
+  async watch(id: string, how: RunningHow): Promise<void> {
     const target = this.#o.sessions.terminalTarget(id);
     if (target === undefined || !target.running) return;
     this.#listen(target.host);
     const stream = this.#stream(id, target.hostId, target.host.client);
     if (stream.watched) return;
     stream.watched = true;
-    stream.scanned = fromStart ? 0 : undefined;
-    if (fromStart) {
+    stream.scanned = how === 'spawned' ? 0 : undefined;
+    if (how === 'spawned') {
       // The tab that launched it answers its startup queries, DA1 included, in order (5.4); if none comes, the host.
       stream.da1.grace = true;
       setTimeout(() => {
@@ -146,8 +146,9 @@ export class TerminalHub {
         if (stream.sizeOwner === undefined) this.#da1Host(stream);
       }, LAUNCH_GRACE_MS).unref();
     } else if (stream.sizeOwner === undefined) {
-      // Adopted: from now on (what it sent before this coordinator watched was a past coordinator's to answer).
-      stream.da1.handled = ALL;
+      // Adopted: from now on, as what it sent before was a past coordinator's to answer; but if that coordinator
+      // stopped during the launch grace with no tab, nobody answered the startup queries, so the host does now.
+      stream.da1.handled = how === 'adopted-startup-pending' ? 0 : ALL;
       this.#da1Host(stream);
     }
     await this.#reattach(stream, undefined);
@@ -170,6 +171,7 @@ export class TerminalHub {
     const from = da1.handled;
     da1.host = true;
     da1.handled = ALL;
+    this.#o.sessions.startupQueriesHandled(stream.sessionId);
     this.#da1Request(stream, async () => (await stream.client.da1(stream.hostId, true, from, ALL)) !== undefined);
   }
 
@@ -178,6 +180,8 @@ export class TerminalHub {
     const da1 = stream.da1;
     const from = viewer.liveFrom;
     if (this.#da1Unsupported.has(stream.client) || from === ALL) return;
+    // From here every query is dealt with: the tab's live ones by it, any before its live output by the host.
+    this.#o.sessions.startupQueriesHandled(stream.sessionId);
     if (da1.host) {
       // The tab answers what it sees live; until the host has the switch, it answers too (the handover window).
       da1.host = false;
@@ -334,11 +338,19 @@ export class TerminalHub {
     viewer.pending = undefined;
     // Live from here: what the host had is replay, except for the launching tab, live from what nobody has dealt with.
     // (A host from before 5.4's DA1 rule never answers: there the launching tab answers all, as it did then.)
+    // The launching tab claims the run only while no tab has the size: one that typed first owns it, answers what
+    // came after, and the late launching tab is a viewer like any other (one owner, so one answer per query).
     const unanswered = this.#da1Unsupported.has(stream.client) ? 0 : stream.da1.handled;
-    viewer.liveFrom = viewer.launched ? Math.min(unanswered, endOffset) : endOffset;
-    if (viewer.launched && stream.sizeOwner === undefined) stream.da1.claimant = viewer;
+    const claims = viewer.launched && stream.sizeOwner === undefined;
+    viewer.liveFrom = claims ? Math.min(unanswered, endOffset) : endOffset;
+    if (claims) {
+      stream.da1.claimant = viewer;
+      if (viewer.liveFrom === 0) this.#o.sessions.startupQueriesHandled(stream.sessionId);
+    }
     viewer.launched = false;
-    send(viewer.ws, { type: 'hello', offset: endOffset, cols: stream.cols, rows: stream.rows, readOnly: false, sizeOwner: stream.sizeOwner === viewer, liveFrom: viewer.liveFrom });
+    // `sizeOwner` says who answers: the owner, or the claimant until a tab takes the size. The tab trusts only this.
+    const owns = stream.sizeOwner === viewer || stream.da1.claimant === viewer;
+    send(viewer.ws, { type: 'hello', offset: endOffset, cols: stream.cols, rows: stream.rows, readOnly: false, sizeOwner: owns, liveFrom: viewer.liveFrom });
     // Still ahead (output can't shrink, so only if the list above failed): start again from what the ring holds.
     if (viewer.sent > endOffset) viewer.sent = startOffset;
     if (startOffset > viewer.sent) this.#gap(stream, viewer, startOffset);
@@ -465,12 +477,12 @@ export class TerminalHub {
       stream.client.write(stream.hostId, frame.data).catch(() => {});
       return;
     }
-    // Only the size owner resizes the PTY. A viewer's first resize takes the size (the viewer just opened is the
-    // one in front of someone), as does typing; later resizes count only from the owner. A viewer smaller than
-    // usable asks for the usable minimum (it scrolls), so a phone can't squeeze the agent to 2 columns.
-    const first = viewer.size === undefined;
+    // Only the size owner resizes the PTY. Opening or watching a session never takes the size from another tab
+    // (the agent's terminal isn't resized just because someone looked); typing does. A resize takes it only
+    // when no tab has it. A viewer smaller than usable asks for the usable minimum (it scrolls), so a phone can't
+    // squeeze the agent to 2 columns.
     viewer.size = { cols: Math.max(frame.cols, TERMINAL_LIMITS.usableCols), rows: Math.max(frame.rows, TERMINAL_LIMITS.usableRows) };
-    if (first || stream.sizeOwner === undefined) this.#takeSize(stream, viewer);
+    if (stream.sizeOwner === undefined) this.#takeSize(stream, viewer);
     else if (stream.sizeOwner === viewer) this.#applySize(stream, viewer);
   }
 
