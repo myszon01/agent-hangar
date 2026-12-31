@@ -23,14 +23,16 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && vite build --config web/vite.config.ts --logLevel warn",
     "prepack": "npm run build",
-    "typecheck": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p web/tsconfig.json && tsc -p test/ui/tsconfig.json",
     "lint": "eslint .",
     "test": "node --test \"test/**/*.test.ts\"",
     "check": "npm run lint && npm run typecheck && npm test && npm run build",
     "dev": "node src/cli/main.ts",
-    "pack:smoke": "node scripts/pack-smoke.mjs"
+    "pack:smoke": "node scripts/pack-smoke.mjs",
+    "dev:web": "vite --config web/vite.config.ts",
+    "test:ui": "node --test --test-timeout=120000 \"test/ui/*.ui.ts\""
   },
   "keywords": [
     "agents",
@@ -45,12 +47,25 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@types/ws": "8.18.2",
+    "@vitejs/plugin-react": "6.4.0",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/addon-unicode11": "0.9.0",
+    "@xterm/addon-web-links": "0.12.0",
+    "@xterm/xterm": "6.0.0",
     "eslint": "^10.17.0",
+    "playwright-core": "1.66.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.79.0"
+    "typescript-eslint": "^8.79.0",
+    "vite": "8.4.6"
   },
   "dependencies": {
     "@homebridge/node-pty-prebuilt-multiarch": "0.15.0",
-    "node-addon-api": "8.9.2"
+    "node-addon-api": "8.9.2",
+    "ws": "8.23.4"
   }
 }

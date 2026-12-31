@@ -1,0 +1,200 @@
+/**
+ * One session's terminal: xterm.js over the terminal WebSocket (docs/architecture.md, section 5.4).
+ * - Authenticates with the first frame, then renders replay and live output, tracking the stream offset so a
+ *   reconnect resumes exactly where it left off (`?offset=`).
+ * - Input is split into frames of at most 8 KiB (never inside a bracketed-paste marker).
+ * - Links open only for http(s), after showing the target, with noopener (L6).
+ * - Every key goes to the agent (Tab and Esc included), except F6, which leaves the terminal (Shift+F6 goes back
+ *   to the sidebar): the keyboard is never trapped.
+ * - It never asks for less than TERMINAL_LIMITS.usable*: a narrow window scrolls the terminal instead.
+ */
+import { FitAddon } from '@xterm/addon-fit';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
+import { WebLinksAddon } from '@xterm/addon-web-links';
+import { Terminal as XTerm } from '@xterm/xterm';
+import '@xterm/xterm/css/xterm.css';
+import { useEffect, useRef, useState } from 'react';
+import { TERMINAL_CLOSE, TERMINAL_LIMITS, chunkInput, decodeOutputFrame, type TerminalServerMessage } from '../../src/protocol/terminal.ts';
+import { TERMINAL_SUBPROTOCOL } from '../../src/protocol/version.ts';
+import { currentCredential, ensureServer, resetServerCheck } from './api.ts';
+
+type Status = 'connecting' | 'live' | 'exited' | 'closed' | 'reconnecting' | 'signed-out';
+
+/** xterm.js injects <style> elements; the page's CSP allows them only with this nonce. */
+function withStyleNonce<T>(fn: () => T): T {
+  const nonce = document.querySelector<HTMLMetaElement>('meta[name="csp-nonce"]')?.content ?? '';
+  const original = document.createElement.bind(document);
+  document.createElement = ((tag: string, options?: ElementCreationOptions) => {
+    const element = original(tag, options);
+    if (tag.toLowerCase() === 'style') element.nonce = nonce;
+    return element;
+  }) as typeof document.createElement;
+  try {
+    return fn();
+  } finally {
+    document.createElement = original as typeof document.createElement;
+  }
+}
+
+function openLink(_event: MouseEvent, uri: string): void {
+  let url: URL;
+  try {
+    url = new URL(uri);
+  } catch {
+    return;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+  if (window.confirm(`Open this link in a new tab?\n\n${url.href}`)) window.open(url.href, '_blank', 'noopener,noreferrer');
+}
+
+export function Terminal({ sessionId }: { sessionId: string }) {
+  const host = useRef<HTMLDivElement>(null);
+  const [status, setStatus] = useState<Status>('connecting');
+  const [exit, setExit] = useState<string | undefined>();
+
+  useEffect(() => {
+    const element = host.current;
+    if (element === null) return;
+    const term = new XTerm({ allowProposedApi: true, cursorBlink: true, scrollback: 5000, fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: 13, screenReaderMode: false });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.loadAddon(new Unicode11Addon());
+    term.unicode.activeVersion = '11';
+    term.loadAddon(new WebLinksAddon(openLink));
+    withStyleNonce(() => term.open(element));
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.key !== 'F6') return true;
+      if (event.type === 'keydown') {
+        event.preventDefault();
+        const target = event.shiftKey ? document.querySelector<HTMLElement>('.sidebar button') : document.querySelector<HTMLElement>('.session-head button');
+        target?.focus();
+      }
+      return false;
+    });
+
+    let ws: WebSocket | undefined;
+    let offset: number | null = null;
+    let disposed = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+
+    const send = (message: unknown) => {
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+    };
+    const sendSize = () => {
+      const proposed = fit.proposeDimensions();
+      if (proposed === undefined || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows)) return;
+      const cols = Math.max(proposed.cols, TERMINAL_LIMITS.usableCols);
+      const rows = Math.max(proposed.rows, TERMINAL_LIMITS.usableRows);
+      if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows);
+      send({ type: 'resize', cols, rows });
+    };
+
+    const connect = async () => {
+      // The credential goes in the first frame: only to a server that has just proven it is Hangar.
+      try {
+        await ensureServer();
+      } catch {
+        // Signed out (the credential was refused, or an impostor answered): nothing to reconnect with.
+        if (!disposed && currentCredential() === undefined) return setStatus((s) => (s === 'exited' ? s : 'signed-out'));
+        if (!disposed) {
+          setStatus((s) => (s === 'exited' ? s : 'reconnecting'));
+          retry = setTimeout(() => void connect(), 2000);
+        }
+        return;
+      }
+      if (disposed) return;
+      const url = new URL(`/api/sessions/${encodeURIComponent(sessionId)}/terminal`, location.href);
+      url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      if (offset !== null) url.searchParams.set('offset', String(offset));
+      const socket = new WebSocket(url, TERMINAL_SUBPROTOCOL);
+      socket.binaryType = 'arraybuffer';
+      ws = socket;
+      socket.onopen = () => socket.send(JSON.stringify({ type: 'auth', credential: currentCredential() ?? '' }));
+      socket.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
+        if (typeof event.data !== 'string') {
+          const frame = decodeOutputFrame(new Uint8Array(event.data));
+          if (frame === undefined) return;
+          term.write(frame.data);
+          offset = frame.offset + frame.data.length;
+          return;
+        }
+        const message = JSON.parse(event.data) as TerminalServerMessage;
+        switch (message.type) {
+          case 'hello':
+            setStatus('live');
+            if (offset === null) offset = 0;
+            sendSize();
+            // Once more after layout settles (the pane may have just been mounted).
+            requestAnimationFrame(() => requestAnimationFrame(() => !disposed && sendSize()));
+            break;
+          case 'replay-start':
+            // The server replays from before what this screen holds (it couldn't use our offset): start clean.
+            if (offset !== null && message.from < offset) term.reset();
+            offset = message.from;
+            break;
+          case 'gap':
+            term.write(`\r\n\x1b[2m[${message.to - message.from} bytes of earlier output are no longer available]\x1b[0m\r\n`);
+            offset = message.to;
+            break;
+          case 'size':
+            // Another viewer owns the size: render at its size.
+            if (!message.sizeOwner && (term.cols !== message.cols || term.rows !== message.rows)) term.resize(message.cols, message.rows);
+            break;
+          case 'exit':
+            setStatus('exited');
+            setExit(message.signal !== null ? `signal ${message.signal}` : `code ${message.code ?? '?'}`);
+            break;
+          default:
+            break;
+        }
+      };
+      socket.onclose = (event) => {
+        if (disposed || ws !== socket) return;
+        const again = event.code === TERMINAL_CLOSE.restart || event.code === TERMINAL_CLOSE.tryAgain || event.code === 1006;
+        setStatus((s) => (s === 'exited' ? s : again ? 'reconnecting' : 'closed'));
+        if (again) {
+          resetServerCheck();
+          retry = setTimeout(() => void connect(), 1000);
+        }
+      };
+    };
+
+    const input = term.onData((data) => {
+      for (const chunk of chunkInput(data)) send({ type: 'input', data: chunk });
+    });
+    const observer = new ResizeObserver(() => sendSize());
+    observer.observe(element);
+    // Measure again when the font has loaded (a fallback font's cells are a different width) and when the window
+    // changes size: the element's own size may not change, but what fits in it does.
+    void document.fonts?.ready.then(() => !disposed && sendSize());
+    const onWindowResize = () => sendSize();
+    window.addEventListener('resize', onWindowResize);
+    void connect();
+    term.focus();
+
+    return () => {
+      disposed = true;
+      clearTimeout(retry);
+      observer.disconnect();
+      window.removeEventListener('resize', onWindowResize);
+      input.dispose();
+      ws?.close();
+      term.dispose();
+    };
+  }, [sessionId]);
+
+  return (
+    <div className="terminal-pane">
+      <div className="terminal-status" role="status">
+        <span className="terminal-hint">F6 leaves the terminal</span>
+        {status === 'live' && 'Connected'}
+        {status === 'connecting' && 'Connecting…'}
+        {status === 'reconnecting' && 'Reconnecting…'}
+        {status === 'closed' && 'Disconnected'}
+        {status === 'signed-out' && 'Signed out'}
+        {status === 'exited' && `Exited (${exit ?? ''})`}
+      </div>
+      <div className="terminal" ref={host} data-testid="terminal" />
+    </div>
+  );
+}

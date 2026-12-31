@@ -61,6 +61,15 @@ describe('applySignal', () => {
     assert.equal(deriveSessionAttention(h.state.items, h.state.lifecycle), 'needs-you');
   });
 
+  it('a dismissed permission leaves the session idle, not running (it was waiting)', () => {
+    const h = harness();
+    h.apply({ type: 'prompt-submitted' });
+    const { created } = h.apply({ type: 'permission', title: 'p' });
+    const dismissed = resolveItem(h.state, created[0]!.id, { outcome: 'dismissed' }, 'local-owner', Date.parse('2026-12-30T10:00:01.000Z'));
+    assert.ok(dismissed.ok);
+    if (dismissed.ok) assert.equal(deriveSessionAttention(dismissed.result.state.items, dismissed.result.state.lifecycle), 'idle');
+  });
+
   it('labels display-only events unknown', () => {
     const h = harness();
     const { created } = h.apply({ type: 'permission', title: 'Claude needs your permission to use Bash' });
@@ -225,7 +234,7 @@ describe('review fixes (PR #2)', () => {
     h.apply({ type: 'question', title: 'q' });
     const { updated } = h.apply({ type: 'prompt-submitted' });
     const byKind = Object.fromEntries(updated.map((u) => [u.kind, u.resolution?.outcome]));
-    assert.deepEqual(byKind, { review: 'accepted', question: 'superseded' });
+    assert.deepEqual(byKind, { review: 'acknowledged', question: 'superseded' });
   });
 
   it('marks a detail cut to the length limit as truncated', () => {
@@ -265,14 +274,14 @@ describe('dashboard resolution', () => {
     const h = harness();
     h.apply({ type: 'turn-finished' });
     const { updated, state } = acknowledgeReview(h.state, 'local-owner', h.now);
-    assert.equal(updated[0]!.resolution?.outcome, 'accepted');
+    assert.equal(updated[0]!.resolution?.outcome, 'acknowledged');
     assert.equal(updated[0]!.resolution?.resolvedBy.via, 'desktop');
     assert.equal(deriveSessionAttention(state.items, state.lifecycle), 'idle');
   });
 
   it('parseResolveRequest accepts only v0.1 outcomes, exactly', () => {
     assert.deepEqual(parseResolveRequest({ outcome: 'dismissed' }), { outcome: 'dismissed' });
-    assert.deepEqual(parseResolveRequest({ outcome: 'accepted' }), { outcome: 'accepted' });
+    assert.deepEqual(parseResolveRequest({ outcome: 'acknowledged' }), { outcome: 'acknowledged' });
     for (const bad of [{ outcome: 'allowed' }, { outcome: 'denied' }, { outcome: 'dismissed', by: 'x' }, {}, null, 'dismissed']) {
       assert.equal(parseResolveRequest(bad), undefined);
     }
@@ -281,7 +290,7 @@ describe('dashboard resolution', () => {
   it('resolveItem refuses accepting a permission and resolving twice', () => {
     const h = harness();
     const id = h.apply({ type: 'permission', title: 'p' }).created[0]!.id;
-    assert.deepEqual(resolveItem(h.state, id, { outcome: 'accepted' }, 'local-owner', h.now), { ok: false, error: 'outcome_not_allowed' });
+    assert.deepEqual(resolveItem(h.state, id, { outcome: 'acknowledged' }, 'local-owner', h.now), { ok: false, error: 'outcome_not_allowed' });
     const done = resolveItem(h.state, id, { outcome: 'dismissed' }, 'local-owner', h.now);
     assert.ok(done.ok);
     if (!done.ok) return;

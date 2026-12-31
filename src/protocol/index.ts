@@ -12,3 +12,4 @@ export * from './events.ts';
 export * from './host.ts';
 export * from './http.ts';
 export * from './api.ts';
+export * from './argv.ts';

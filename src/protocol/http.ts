@@ -223,3 +223,28 @@ export function dashboardUrl(discovery: Pick<DiscoveryFile, 'host' | 'port'>): s
 }
 
 export { HTTP_API_VERSION };
+
+// ---------------------------------------------------------------------------------------------------------
+// Dashboard server proof (section 5.6): the SPA sends its credential only to a server that proves it holds the
+// credential's hash. Whatever answers on the tab's origin may not be our coordinator (it moved to another port
+// and something else bound this one).
+
+export const SPA_PROOF_PROTOCOL = 'agent-hangar/spa/v1';
+export const SPA_ID_PATTERN = /^[0-9a-f]{64}$/;
+export const SPA_NONCE_PATTERN = /^[A-Za-z0-9_-]{22,64}$/;
+
+/**
+ * Names the credential without revealing anything usable: `id = hex(SHA-256(hex(SHA-256(credential))))`. The
+ * proof key is the raw inner hash, which the coordinator stores and a squatter never sees.
+ * `proof = HMAC(SHA-256(credential), SPA_PROOF_PROTOCOL ‖ id ‖ nonce ‖ port)`, port being the coordinator's own.
+ */
+export function spaProofInput(id: string, nonce: string, port: number): string {
+  return `${SPA_PROOF_PROTOCOL}\0${id}\0${nonce}\0${port}`;
+}
+
+export function parseSpaChallenge(body: unknown): { id: string; nonce: string } | undefined {
+  if (!isRecord(body) || Object.keys(body).length !== 2) return undefined;
+  const { id, nonce } = body;
+  if (typeof id !== 'string' || !SPA_ID_PATTERN.test(id) || typeof nonce !== 'string' || !SPA_NONCE_PATTERN.test(nonce)) return undefined;
+  return { id, nonce };
+}

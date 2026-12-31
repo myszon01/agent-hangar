@@ -105,6 +105,10 @@ export function packageCopyFiles(options: { distRoot?: string; platform?: NodeJS
   if (hostEntryName(distRoot) === undefined) throw new VersionInstallError(`no host entry under ${distRoot}; run \`npm run build\` first`);
   const files: CopyFile[] = [];
   for (const part of ['host', 'platform', 'protocol']) walk(path.join(distRoot, part), part, () => true, files);
+  // notify runs from the copy, so a cache clean or an upgrade can't break a running session's hooks (section 6.2).
+  for (const name of ['notify.js', 'notify.ts']) {
+    if (existsSync(path.join(distRoot, 'cli', name))) files.push({ relative: `cli/${name}`, source: path.join(distRoot, 'cli', name) });
+  }
 
   const require = createRequire(path.join(distRoot, 'host', 'entry'));
   let ptyRoot: string;
@@ -193,6 +197,13 @@ function readManifest(paths: HangarPaths, id: string): VersionManifest | undefin
 
 function hostEntryName(root: string): string | undefined {
   return ['entry.js', 'entry.ts'].find((name) => existsSync(path.join(root, 'host', name)));
+}
+
+/** The `notify` script of an installed copy, or undefined if the copy has none (an older or partial one). */
+export function copyNotifyEntry(paths: HangarPaths, id: string): string | undefined {
+  if (!isId(id)) return undefined;
+  const dir = path.join(versionsDirectory(paths), id);
+  return ['notify.js', 'notify.ts'].map((name) => path.join(dir, 'cli', name)).find((file) => existsSync(file));
 }
 
 function installed(paths: HangarPaths, id: string, hash: string): InstalledVersion {

@@ -328,6 +328,23 @@ describe('sessions', () => {
 });
 
 describe('limits from the security review of PR #4', () => {
+  it('on Windows, refuses a .cmd or .bat argv with a cmd.exe metacharacter (defence in depth)', async () => {
+    const own = new HostServer({ backend, secret, platform: 'win32' });
+    const at = freshEndpoint();
+    await own.listen(at);
+    try {
+      const d = await HostClient.connect(at, secret);
+      clients.push(d);
+      for (const arg of ['100%', 'a"b', 'hi!', 'x^y', 'a&b', 'a|b', 'a<b', 'a>b', 'a\nb']) {
+        await assert.rejects(d.spawn({ ...spawnReq, argv: ['C:\\tools\\agent.cmd', arg] }), (e: HostRequestError) => e.code === 'spawn_failed', arg);
+      }
+      await d.spawn({ ...spawnReq, argv: ['C:\\tools\\agent.CMD', '--settings', 'C:\\x y\\s.json'] });
+      await d.spawn({ ...spawnReq, argv: ['C:\\tools\\agent.exe', '100%'] });
+    } finally {
+      await own.close();
+    }
+  });
+
   it('the socket is owner-only', { skip: process.platform === 'win32' }, () => {
     assert.equal(statSync(endpoint).mode & 0o777, 0o600);
   });

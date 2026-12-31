@@ -3,8 +3,9 @@
 Run, watch and steer real terminal coding agents (Claude Code, Codex, OpenCode and pi) from one local
 dashboard, on macOS, Linux and Windows.
 
-> **Status: pre-alpha, nothing usable yet.** This repository holds the architecture and the project scaffold.
-> v0.1 is being built in small pull requests; see [docs/architecture.md](docs/architecture.md#14-delivery-plan).
+> **Status: pre-alpha.** v0.1 is being built in small pull requests; see
+> [docs/architecture.md](docs/architecture.md#14-delivery-plan). The current build runs Claude Code in the
+> dashboard with its terminal and the attention inbox: **[try it on your machine](docs/try-it.md)**.
 
 ## What it will do (v0.1)
 
@@ -29,7 +30,8 @@ Later: a shared browser for you and your agents, a phone app, connectors and a p
 
 ## Usage
 
-Not published yet. Once released, it will start with:
+Not published yet: to run it from a clone, follow [docs/try-it.md](docs/try-it.md). Once released, it will
+start with:
 
 ```bash
 npx agent-hangar

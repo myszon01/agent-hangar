@@ -43,6 +43,23 @@ describe('agent-hangar CLI', () => {
     }
   });
 
+  it('`<command> --help` prints the help; status and doctor say they come later', async () => {
+    const { runAsync } = await import('../../src/cli/main.ts');
+    for (const argv of [['start', '--help'], ['stop', '-h'], ['open', '--print', '--help'], ['host', '--help'], ['paths', '--help']]) {
+      let out = '';
+      assert.equal(await runAsync(argv, { out: (t) => (out += t), err: () => {} }), 0, argv.join(' '));
+      assert.match(out, new RegExp(`^Usage: agent-hangar ${argv[0]}\\b`), 'that command\'s own help');
+    }
+    let err = '';
+    assert.equal(await runAsync(['status', '--help'], { out: () => {}, err: (t) => (err += t) }), 2, 'an unknown command errors, --help or not');
+    assert.match(err, /not in this build yet/);
+    for (const command of ['status', 'doctor']) {
+      const result = capture([command]);
+      assert.equal(result.code, 2);
+      assert.match(result.err, /not in this build yet \(planned for step 10\)/);
+    }
+  });
+
   it('exits 2 on an unknown command', () => {
     const result = capture(['frobnicate']);
     assert.equal(result.code, 2);
@@ -106,7 +123,7 @@ describe('agent-hangar start and open', () => {
       const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
       const stopped = await open(['stop', '--logout']);
       assert.equal(stopped.code, 0, stopped.err);
-      assert.match(stopped.out, /Stopped the coordinator .* signed out every dashboard\. Sessions keep running/);
+      assert.match(stopped.out, /Stopped the coordinator .* signed out every dashboard\. Any sessions still running keep running/);
       assert.equal(await exited, 0);
       assert.ok(!existsSync(join(home, 'state', 'coordinator.json')));
       assert.match((await open(['stop'])).out, /No coordinator is running/);
@@ -125,7 +142,7 @@ describe('agent-hangar start and open', () => {
         again.stdout.on('data', () => /running at/.test(againOut) && (clearTimeout(timer), resolve()));
       });
       const againExited = new Promise<number | null>((resolve) => again.once('exit', resolve));
-      again.kill('SIGTERM');
+      again.kill(process.platform === 'win32' ? 'SIGTERM' : 'SIGHUP'); // a closed terminal
       const code = await againExited;
       if (process.platform !== 'win32') {
         assert.equal(code, 0);

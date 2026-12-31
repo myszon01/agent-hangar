@@ -23,10 +23,10 @@ Commands:
   paths       Print the state, runtime and config directories
   host        Run the session host in the foreground (normally started by the coordinator)
   --version   Print the version
-  --help      Print this help
+  --help      Print this help (also \`<command> --help\`)
 
-The dashboard itself, agent support and notify are not built yet.
-See docs/architecture.md.
+This build supports Claude Code; Codex, OpenCode and pi come in later steps.
+To try it: https://github.com/myszon01/agent-hangar/blob/main/docs/try-it.md
 `;
 
 function readVersion(): string {
@@ -137,12 +137,49 @@ async function stop(paths: HangarPaths, io: Io, logout: boolean): Promise<number
     return 0;
   }
   await stopCoordinator(paths, running, { logout });
-  io.out(`Stopped the coordinator (pid ${running.discovery.pid})${logout ? ' and signed out every dashboard' : ''}. Sessions keep running; \`agent-hangar start\` picks them up again.\n`);
+  io.out(`Stopped the coordinator (pid ${running.discovery.pid})${logout ? ' and signed out every dashboard' : ''}. Any sessions still running keep running; \`agent-hangar start\` picks them up again.\n`);
   return 0;
 }
 
+/** `<command> --help`: that command's own lines from HELP. */
+export const COMMAND_HELP: Record<string, string> = {
+  start: `Usage: agent-hangar start [--no-open | --print] [--port <n>]
+
+Start the coordinator (or find the running one) and open the dashboard.
+  --no-open     don't open a browser
+  --print       print a one-time dashboard link (valid 60 s) instead of opening a browser
+  --port <n>    listen on this port (default 4317, or config/settings.json). If the port is in use by another
+                program, Hangar says so and listens on another one.
+`,
+  open: `Usage: agent-hangar open [--print]
+
+Open the dashboard of the running coordinator.
+  --print       print a one-time dashboard link (valid 60 s) instead of opening a browser
+`,
+  stop: `Usage: agent-hangar stop [--logout]
+
+Stop the coordinator. Sessions keep running in the session host; \`agent-hangar start\` picks them up again.
+  --logout      also sign out every dashboard (revokes all credentials)
+`,
+  paths: `Usage: agent-hangar paths
+
+Print the state, runtime and config directories.
+`,
+  host: `Usage: agent-hangar host
+
+Run the session host in the foreground (normally started by the coordinator).
+`,
+  help: HELP,
+};
+const KNOWN_COMMANDS = new Set(Object.keys(COMMAND_HELP));
+
 /** Commands that run until stopped. Everything else is synchronous (`run`). */
 export async function runAsync(argv: readonly string[], io: Io): Promise<number> {
+  // `<command> --help` (or -h) prints the help, whatever the command.
+  if (argv.length > 1 && KNOWN_COMMANDS.has(argv[0]!) && (argv.includes('--help') || argv.includes('-h'))) {
+    io.out(COMMAND_HELP[argv[0]!]!);
+    return 0;
+  }
   if (argv[0] === 'start' || argv[0] === 'open') {
     const flags = parseDashboardFlags(argv.slice(1), argv[0] === 'start');
     if (typeof flags === 'string') {
@@ -211,6 +248,10 @@ export function run(argv: readonly string[], io: Io): number {
       io.out(`${JSON.stringify(resolved, null, 2)}\n`);
       return 0;
     }
+    case 'status':
+    case 'doctor':
+      io.err(`agent-hangar ${command}: not in this build yet (planned for step 10). For now, \`agent-hangar open\` shows the dashboard and \`agent-hangar paths\` where Hangar keeps its files.\n`);
+      return 2;
     default:
       io.err(`agent-hangar: unknown command "${command}"\n\n${HELP}`);
       return 2;

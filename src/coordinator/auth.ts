@@ -14,8 +14,47 @@
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
-import { CONTROL_LIMITS, HTTP_LIMITS, controlProofInput, type ControlRole } from '../protocol/http.ts';
+import { CONTROL_LIMITS, HTTP_LIMITS, controlProofInput, spaProofInput, type ControlRole } from '../protocol/http.ts';
 import { isIsoTime, isRecord, parseJsonStrict } from '../protocol/json.ts';
+import { isSessionId } from '../protocol/ids.ts';
+import { hookProofInput } from '../protocol/events.ts';
+
+/** Keys the answers to challenges about credentials or sessions that don't exist; new on every start. */
+const DUMMY_PROOF_KEY = randomBytes(32);
+
+/**
+ * Limits challenge answers on one route. Each key (a credential id, a session id) gets a few a second, so a
+ * flood about one key can't starve the others; the total bounds the work (each answer costs an HMAC per stored
+ * credential). Nothing legitimate asks more than a few times a second.
+ */
+export class ChallengeRate {
+  readonly #perKey: number;
+  readonly #total: number;
+  readonly #now: () => number;
+  #window = 0;
+  #count = 0;
+  readonly #keys = new Map<string, number>();
+
+  constructor(perKey = 10, total = 1000, now: () => number = Date.now) {
+    this.#perKey = perKey;
+    this.#total = total;
+    this.#now = now;
+  }
+
+  take(key: string): boolean {
+    const window = Math.floor(this.#now() / 1000);
+    if (window !== this.#window) {
+      [this.#window, this.#count] = [window, 0];
+      this.#keys.clear();
+    }
+    if (this.#count >= this.#total) return false;
+    const used = this.#keys.get(key) ?? 0;
+    if (used >= this.#perKey) return false;
+    this.#count++;
+    this.#keys.set(key, used + 1);
+    return true;
+  }
+}
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const base64url = (bytes: Buffer) => bytes.toString('base64url');
@@ -85,6 +124,11 @@ interface StoredCredential {
   hash: string;
   createdAt: number;
   lastUsedAt: number;
+  /**
+   * The port it was issued on. A browser keeps the credential per origin, and whatever serves that port next
+   * owns the origin's storage: a credential works only on the port it was issued for (section 5.6).
+   */
+  port: number;
 }
 
 export const CREDENTIALS_SCHEMA_VERSION = 1;
@@ -108,6 +152,32 @@ export class CredentialStore {
     return this.#credentials.size;
   }
 
+  #port: number | undefined;
+
+  /**
+   * The port this coordinator listens on. Every credential issued for another port is revoked: its origin's
+   * storage may now belong to whatever took that port, and a new origin needs `agent-hangar open` anyway.
+   * Returns how many were revoked.
+   */
+  bindPort(port: number): number {
+    this.#port = port;
+    let revoked = 0;
+    for (const [hash, stored] of this.#credentials) {
+      if (stored.port === port) continue;
+      this.#credentials.delete(hash);
+      revoked++;
+    }
+    if (revoked > 0) {
+      void this.#persist();
+      for (const listener of this.#revokeListeners) listener();
+    }
+    return revoked;
+  }
+
+  #usable(stored: StoredCredential | undefined): stored is StoredCredential {
+    return stored !== undefined && stored.port === this.#port && !this.#expired(stored);
+  }
+
   /** Loads the persisted hashes. A damaged or oversized file is ignored: the user logs in again. */
   load(): void {
     const read = readFileBounded(this.#file, 256 * 1024);
@@ -119,7 +189,10 @@ export class CredentialStore {
     for (const entry of list.slice(0, HTTP_LIMITS.maxCredentials)) {
       if (!isRecord(entry) || typeof entry['hash'] !== 'string' || !/^[0-9a-f]{64}$/.test(entry['hash'])) continue;
       if (!isIsoTime(entry['createdAt']) || !isIsoTime(entry['lastUsedAt'])) continue;
-      const credential = { hash: entry['hash'], createdAt: Date.parse(entry['createdAt']), lastUsedAt: Date.parse(entry['lastUsedAt']) };
+      // One saved without a port (an older build) can't be tied to an origin: it is dropped, and the user signs in again.
+      const port = entry['port'];
+      if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) continue;
+      const credential = { hash: entry['hash'], createdAt: Date.parse(entry['createdAt']), lastUsedAt: Date.parse(entry['lastUsedAt']), port };
       if (!this.#expired(credential)) this.#credentials.set(credential.hash, credential);
     }
   }
@@ -133,7 +206,8 @@ export class CredentialStore {
     }
     const credential = base64url(randomBytes(32));
     const now = this.#now();
-    this.#credentials.set(sha256(credential), { hash: sha256(credential), createdAt: now, lastUsedAt: now });
+    if (this.#port === undefined) throw new Error('credentials are issued only once the coordinator listens (bindPort)');
+    this.#credentials.set(sha256(credential), { hash: sha256(credential), createdAt: now, lastUsedAt: now, port: this.#port });
     await this.#persist();
     return { credential, expiresAt: now + HTTP_LIMITS.credentialMaxAgeMs };
   }
@@ -141,7 +215,7 @@ export class CredentialStore {
   /** Whether `credential` is valid now; a valid one counts as used. */
   verify(credential: string): boolean {
     const stored = this.#credentials.get(sha256(credential));
-    if (stored === undefined) return false;
+    if (stored === undefined || stored.port !== this.#port) return false;
     if (this.#expired(stored)) {
       this.#credentials.delete(stored.hash);
       void this.#persist();
@@ -159,8 +233,21 @@ export class CredentialStore {
    * mustn't keep an otherwise idle credential alive.
    */
   isValid(credential: string): boolean {
-    const stored = this.#credentials.get(sha256(credential));
-    return stored !== undefined && !this.#expired(stored);
+    return this.#usable(this.#credentials.get(sha256(credential)));
+  }
+
+  /**
+   * The answer to the dashboard's server check (section 5.6). `id` names a credential by the hash of its stored
+   * hash. For an unknown or expired one the answer is keyed by this process's secret instead: as stable as a real
+   * one for the same input, so it doesn't reveal which credentials exist.
+   */
+  proof(id: string, nonce: string, port: number): string {
+    const input = spaProofInput(id, nonce, port);
+    for (const stored of this.#credentials.values()) {
+      if (!this.#usable(stored) || sha256(stored.hash) !== id) continue;
+      return createHmac('sha256', Buffer.from(stored.hash, 'hex')).update(input).digest('hex');
+    }
+    return createHmac('sha256', DUMMY_PROOF_KEY).update(input).digest('hex');
   }
 
   /** Runs `listener` after credentials are revoked (open streams then close). */
@@ -197,6 +284,7 @@ export class CredentialStore {
           hash: c.hash,
           createdAt: new Date(c.createdAt).toISOString(),
           lastUsedAt: new Date(c.lastUsedAt).toISOString(),
+          port: c.port,
         }));
         return writeFileAtomic(this.#file, `${JSON.stringify({ schemaVersion: CREDENTIALS_SCHEMA_VERSION, credentials }, null, 2)}\n`, { ensureDir: true });
       })
@@ -268,5 +356,79 @@ export class ControlChallenges {
   #prune(): void {
     const now = this.#now();
     for (const [nonce, expiresAt] of this.#used) if (expiresAt <= now) this.#used.delete(nonce);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Hook tokens (section 5.5)
+
+/**
+ * One random token per spawn of a session, put in the agent's environment as AGENT_HANGAR_HOOK_TOKEN. Only its
+ * SHA-256 is kept, in `tokens/hooks.json` (0600), so an agent still running after a coordinator restart keeps
+ * reporting. A token reaches only its own session's hook route (section 6.11).
+ */
+export class HookTokens {
+  readonly #file: string;
+  readonly #hashes = new Map<string, string>();
+  #writing: Promise<void> = Promise.resolve();
+
+  constructor(file: string) {
+    this.#file = file;
+  }
+
+  load(): void {
+    const read = readFileBounded(this.#file, 1024 * 1024);
+    if (!read.ok) return;
+    try {
+      const parsed = JSON.parse(read.text) as { hooks?: unknown };
+      if (typeof parsed.hooks !== 'object' || parsed.hooks === null) return;
+      for (const [id, hash] of Object.entries(parsed.hooks as Record<string, unknown>)) {
+        if (isSessionId(id) && typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)) this.#hashes.set(id, hash);
+      }
+    } catch {
+      // A damaged file: the running agents' hooks are refused until they are restarted.
+    }
+  }
+
+  /** A new token for a session's next spawn; the previous one stops working. */
+  issue(sessionId: string): string {
+    const token = randomBytes(32).toString('base64url');
+    this.#hashes.set(sessionId, sha256(token));
+    this.#persist();
+    return token;
+  }
+
+  /** Constant-time check of a presented token against the session's. */
+  check(sessionId: string, token: string): boolean {
+    const stored = this.#hashes.get(sessionId);
+    const presented = Buffer.from(sha256(token), 'hex');
+    const expected = Buffer.from(stored ?? '0'.repeat(64), 'hex');
+    return timingSafeEqual(presented, expected) && stored !== undefined;
+  }
+
+  revoke(sessionId: string): void {
+    if (this.#hashes.delete(sessionId)) this.#persist();
+  }
+
+  /**
+   * The answer to a hook's challenge (section 5.5), keyed by the token's hash. For a session with no token it is
+   * keyed by this process's secret, so the route reveals nothing and a hook that hears it sends nothing.
+   */
+  proof(sessionId: string, nonce: string, port: number): string {
+    const stored = this.#hashes.get(sessionId);
+    const input = hookProofInput(sessionId, nonce, port);
+    // No token: an answer as stable as a real one, so asking twice doesn't tell which sessions have one.
+    if (stored === undefined) return createHmac('sha256', DUMMY_PROOF_KEY).update(`hook\0${input}`).digest('hex');
+    return createHmac('sha256', Buffer.from(stored, 'hex')).update(input).digest('hex');
+  }
+
+  #persist(): void {
+    this.#writing = this.#writing
+      .then(() => writeFileAtomic(this.#file, `${JSON.stringify({ schemaVersion: 1, hooks: Object.fromEntries(this.#hashes) }, null, 2)}\n`, { ensureDir: true }))
+      .catch(() => {});
+  }
+
+  flush(): Promise<void> {
+    return this.#writing;
   }
 }

@@ -1,0 +1,349 @@
+/**
+ * The v0.1 dashboard, minimal (step 5): sessions by project group with their attention, a launcher, the
+ * terminal, the inbox and Ready for review. State comes from GET /api/state, refreshed on every event (2.5).
+ * Status is always written out, never colour only; amber is used only for "needs you".
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { InboxItem } from '../../src/protocol/inbox.ts';
+import type { SessionView } from '../../src/protocol/session.ts';
+import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
+import { Terminal } from './Terminal.tsx';
+
+/** Shape and word for each state (section 6.1): never colour alone. */
+const ATTENTION_LABEL: Record<SessionView['attention'], string> = {
+  'needs-you': '◆ Needs you',
+  review: '✓ Ready for review',
+  error: '✕ Failed',
+  running: '◌ Running',
+  idle: '○ Idle',
+  unknown: '? Status unknown',
+};
+
+const STATUS_LABEL: Record<SessionView['status'], string> = {
+  starting: '◌ Starting',
+  running: '◌ Running',
+  exited: '■ Exited',
+  crashed: '✕ Crashed',
+  lost: '? Lost',
+};
+
+function statusText(session: SessionView): string {
+  if (session.status !== 'running') return STATUS_LABEL[session.status];
+  return session.hooksSilent ? '? Status unknown' : ATTENTION_LABEL[session.attention];
+}
+
+function exitText(session: SessionView): string {
+  if (session.exitSignal !== null) return ` (ended by ${session.exitSignal})`;
+  return session.exitCode !== null ? ` (exit code ${session.exitCode})` : '';
+}
+
+const SELECTED_KEY = 'agent-hangar.selected';
+
+type Phase = 'signing-in' | 'signed-out' | 'ready';
+
+export function App() {
+  const [phase, setPhase] = useState<Phase>('signing-in');
+  const [state, setState] = useState<DashboardState | undefined>();
+  // The selection is kept per origin (localStorage), so a new tab opens where you were. It is only a session ID,
+  // used as a lookup key and never rendered or trusted: an unknown one selects nothing.
+  const [selected, setSelectedState] = useState<string | undefined>(() => localStorage.getItem(SELECTED_KEY) ?? undefined);
+  const setSelected = useCallback((id: string | undefined) => {
+    setSelectedState(id);
+    if (id === undefined) localStorage.removeItem(SELECTED_KEY);
+    else localStorage.setItem(SELECTED_KEY, id);
+  }, []);
+  // The session whose terminal is open: it stays on screen (last output) after the session ends.
+  const [shown, setShown] = useState<string | undefined>();
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [error, setError] = useState<string | undefined>();
+  const [launching, setLaunching] = useState(false);
+  const [connection, setConnection] = useState<'ok' | 'lost' | 'impostor'>('ok');
+
+  const refresh = useCallback(async () => {
+    try {
+      setState(await api<DashboardState>('GET', '/api/state'));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) setPhase('signed-out');
+    }
+  }, []);
+
+  useEffect(() => {
+    void signIn().then((ok) => setPhase(ok ? 'ready' : 'signed-out'));
+    // Pasting the link from `agent-hangar open --print` into this tab changes only the hash: sign in with it.
+    const onHash = () => {
+      if (location.hash.length > 1) void signIn().then((ok) => ok && setPhase('ready'));
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+
+  useEffect(() => {
+    if (phase !== 'ready') return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = followEvents(
+      (type) => {
+        if (type === 'disconnected') return setConnection('lost');
+        if (type === 'impostor') return setConnection('impostor');
+        if (type === 'connected') setConnection('ok');
+        clearTimeout(timer);
+        timer = setTimeout(() => void refresh(), 50);
+      },
+      () => setPhase('signed-out'),
+    );
+    void refresh();
+    return () => {
+      clearTimeout(timer);
+      stop();
+    };
+  }, [phase, refresh]);
+
+  const run = useCallback(
+    async (fn: () => Promise<unknown>) => {
+      setError(undefined);
+      try {
+        await fn();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+      await refresh();
+    },
+    [refresh],
+  );
+
+  const sessions = useMemo(() => new Map((state?.sessions ?? []).map((s) => [s.id, s])), [state]);
+  // Each run of a session (a Resume starts a new one) gets a fresh terminal, attached to the new run.
+  const runs = useRef(new Map<string, { live: boolean; run: number }>());
+  for (const s of sessions.values()) {
+    const live = s.status === 'running' || s.status === 'starting';
+    const seen = runs.current.get(s.id);
+    if (seen === undefined) runs.current.set(s.id, { live, run: 0 });
+    else if (live !== seen.live) runs.current.set(s.id, { live, run: live ? seen.run + 1 : seen.run });
+  }
+  const current = selected === undefined ? undefined : sessions.get(selected);
+
+  const select = (id: string) => {
+    setSelected(id);
+    setConfirmRemove(false);
+    // Looking at a running session accepts its finished turn (6.1). An ended one keeps it, to review later.
+    const s = sessions.get(id);
+    if (s?.attention === 'review' && s.status === 'running') void run(() => api('POST', `/api/sessions/${id}/attention/ack`, {}));
+  };
+  const running = current !== undefined && (current.status === 'running' || current.status === 'starting');
+  useEffect(() => {
+    if (running) setShown(current.id);
+  }, [running, current?.id]);
+
+  if (phase === 'signing-in') return <main className="center">Signing in…</main>;
+  if (phase === 'signed-out') {
+    return (
+      <main className="center">
+        <h1>Agent Hangar</h1>
+        <p>This tab is not signed in. To sign in, run this in a terminal:</p>
+        <p>
+          <code className="command">agent-hangar open</code>{' '}
+          <button type="button" onClick={() => void navigator.clipboard?.writeText('agent-hangar open')}>
+            Copy
+          </button>
+        </p>
+        <p className="note">
+          For your safety, Hangar keeps your sign-in only in this tab, so a reload or a new tab asks again. Use{' '}
+          <code>agent-hangar open --print</code> to get a link you can paste here.
+        </p>
+      </main>
+    );
+  }
+
+  return (
+    <div className="app">
+      <aside className="sidebar" aria-label="Sessions">
+        <div className="sidebar-head">
+          <h1>Agent Hangar</h1>
+          <button type="button" onClick={() => setLaunching(true)}>
+            New session
+          </button>
+        </div>
+        {state?.host.connected === false && <p className="note">The session host is not running yet; it starts with the first session.</p>}
+        {(state?.warnings ?? []).map((w) => (
+          <p className="note" key={w.file}>
+            {w.file} could not be restored ({w.reason}){w.backup !== undefined && `; a copy is at ${w.backup}`}.
+          </p>
+        ))}
+        {(state?.sidebar ?? []).map((group) => (
+          <section key={group.id} className="group" aria-label={group.name}>
+            <h2>{group.name}</h2>
+            <ul>
+              {group.sessionIds.map((id) => {
+                const s = sessions.get(id);
+                if (s === undefined) return null;
+                return (
+                  <li key={id}>
+                    <button type="button" className={`session${id === selected ? ' selected' : ''}`} aria-current={id === selected} onClick={() => select(id)}>
+                      <span className="session-name">{s.name}</span>
+                      <span className={`badge attention-${s.status === 'running' ? s.attention : s.status}`}>{statusText(s)}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        ))}
+        {state?.sessions.length === 0 && <p className="note">No sessions yet.</p>}
+      </aside>
+
+      <main className="main">
+        {connection === 'lost' && (
+          <div className="error" role="alert">
+            Lost connection to Hangar; what you see may be out of date. This tab reconnects if Hangar comes back at this address ({location.host}). If it
+            restarted on another one, run <code>agent-hangar open</code>.
+          </div>
+        )}
+        {connection === 'impostor' && (
+          <div className="error" role="alert">
+            This tab&apos;s sign-in no longer works here (Hangar restarted, or something else is answering at {location.host}), so it has signed
+            out and sent nothing. Run <code>agent-hangar open</code>.
+          </div>
+        )}
+        {error !== undefined && (
+          <div className="error" role="alert">
+            {error} <button type="button" onClick={() => setError(undefined)}>Dismiss</button>
+          </div>
+        )}
+        {launching && <Launcher onCancel={() => setLaunching(false)} onLaunch={(body) => run(async () => {
+          const res = await api<{ session: SessionView }>('POST', '/api/sessions', body);
+          setLaunching(false);
+          setSelected(res.session.id);
+        })} />}
+        {current === undefined ? (
+          <div className="center">
+            <p>{state?.sessions.length ? 'Select a session.' : 'Start a session with New session.'}</p>
+          </div>
+        ) : (
+          <>
+            <header className="session-head">
+              <div>
+                <h2>{current.name}</h2>
+                <p className="cwd">{current.cwd}</p>
+              </div>
+              <span className="badge">{statusText(current)}</span>
+              {current.status === 'running' && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/stop`, {}))}>Stop</button>}
+              {current.resumable && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/resume`, {}))}>Resume</button>}
+              {!running && !confirmRemove && (
+                <button type="button" onClick={() => setConfirmRemove(true)}>
+                  Close &amp; remove
+                </button>
+              )}
+              {!running && confirmRemove && (
+                <span
+                  className="confirm"
+                  role="group"
+                  aria-label="Confirm removal"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setConfirmRemove(false);
+                  }}
+                >
+                  Remove this session and its inbox items?
+                  <button type="button" className="danger" autoFocus onClick={() => void run(async () => {
+                    await api('DELETE', `/api/sessions/${current.id}`);
+                    setConfirmRemove(false);
+                    setSelected(undefined);
+                  })}>Remove</button>
+                  <button type="button" onClick={() => setConfirmRemove(false)}>Keep</button>
+                </span>
+              )}
+            </header>
+            {current.hooksSilent && running && (
+              <p className="note warn" role="status">
+                Status unknown: no Hangar hooks heard from this agent. Its hooks may not be installed or may be failing; the terminal still works.
+              </p>
+            )}
+            {!running && <p className="note">This session has ended{exitText(current)}.{shown === current.id ? ' Its last output is below.' : ''}</p>}
+            {running || shown === current.id ? <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} /> : null}
+          </>
+        )}
+      </main>
+
+      <aside className="inbox" aria-label="Inbox">
+        <h2>Inbox</h2>
+        <ItemList items={state?.inbox ?? []} sessions={sessions} empty="Nothing needs you." onOpen={select} onResolve={(item) => run(() => api('POST', `/api/inbox/${item.id}/resolve`, { outcome: 'dismissed' }))} action="Dismiss" />
+        <h2>Ready for review</h2>
+        <ItemList items={state?.review ?? []} sessions={sessions} empty="No finished turns." onOpen={select} onResolve={(item) => {
+          setSelected(item.sessionId);
+          void run(() => api('POST', `/api/inbox/${item.id}/resolve`, { outcome: 'acknowledged' }));
+        }} action="Review" />
+      </aside>
+    </div>
+  );
+}
+
+function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView>; empty: string; action: string; onOpen: (id: string) => void; onResolve: (item: InboxItem) => void }) {
+  if (props.items.length === 0) return <p className="note">{props.empty}</p>;
+  return (
+    <ul className="items">
+      {props.items.map((item) => (
+        <li key={item.id} className={`item item-${item.kind}`}>
+          <button type="button" className="item-open" onClick={() => props.onOpen(item.sessionId)}>
+            <span className="item-title">{item.title}</span>
+            <span className="item-session">{props.sessions.get(item.sessionId)?.name ?? 'removed session'}</span>
+          </button>
+          <button type="button" onClick={() => props.onResolve(item)}>
+            {props.action}
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Launcher(props: { onCancel: () => void; onLaunch: (body: { kind: 'claude'; cwd: string; name?: string }) => void }) {
+  const [cwd, setCwd] = useState('');
+  const [name, setName] = useState('');
+  // A modal <dialog> in the top layer: above every pane on any screen size, with focus kept inside it.
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const d = dialog.current;
+    if (d !== null && !d.open) d.showModal();
+  }, []);
+  return (
+    <dialog
+      ref={dialog}
+      className="launcher-dialog"
+      aria-label="New session"
+      onCancel={(e) => {
+        e.preventDefault();
+        props.onCancel();
+      }}
+    >
+    <form
+      className="launcher"
+      aria-label="New session"
+      onSubmit={(e) => {
+        e.preventDefault();
+        props.onLaunch({ kind: 'claude', cwd: cwd.trim(), ...(name.trim() !== '' && { name: name.trim() }) });
+      }}
+    >
+      <h2>New session</h2>
+      <p className="note">Esc cancels.</p>
+      <label>
+        Agent
+        <select value="claude" disabled>
+          <option value="claude">Claude Code</option>
+        </select>
+      </label>
+      <label>
+        Folder (absolute path, or starting with ~)
+        <input value={cwd} onChange={(e) => setCwd(e.target.value)} required autoFocus spellCheck={false} placeholder="~/project" />
+      </label>
+      <label>
+        Name (optional)
+        <input value={name} onChange={(e) => setName(e.target.value)} />
+      </label>
+      <div className="row">
+        <button type="submit">Start session</button>
+        <button type="button" onClick={props.onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+    </dialog>
+  );
+}

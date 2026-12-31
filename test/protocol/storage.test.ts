@@ -105,7 +105,7 @@ describe('fitSessionRecords', () => {
 
   it('keeps records that fit as they are', () => {
     const records = [rec(1), rec(2)];
-    assert.deepEqual(fitSessionRecords(records), { kept: records, evicted: [] });
+    assert.deepEqual(fitSessionRecords(records), { kept: records, evicted: [], over: { count: false, bytes: false } });
   });
 
   it('forgets the oldest ended sessions first, by count', () => {

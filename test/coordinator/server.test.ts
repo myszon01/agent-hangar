@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, afterEach, beforeEach, describe, it } from 'node:test';
-import { CredentialStore, LaunchCodes, controlProof } from '../../src/coordinator/auth.ts';
+import { ChallengeRate, CredentialStore, LaunchCodes, controlProof } from '../../src/coordinator/auth.ts';
 import { EventLog } from '../../src/coordinator/events.ts';
 import { CoordinatorServer } from '../../src/coordinator/server.ts';
-import { HTTP_LIMITS } from '../../src/protocol/http.ts';
+import { HTTP_LIMITS, spaProofInput } from '../../src/protocol/http.ts';
 import { raw, sse } from './helpers.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'ah-coord-'));
@@ -37,6 +37,8 @@ beforeEach(async () => {
     controlSecret: control,
     removeLauncher: (name) => removed.push(name),
     state: () => ({ hello: 'state', eventsSeq: events.seq }),
+    // Small limits on a clock that only the test moves: the rate-limit test is deterministic on every runner.
+    challengeRates: { spa: new ChallengeRate(5, 20, () => clock), hook: new ChallengeRate(5, 20, () => clock) },
   });
   port = await server.listen('127.0.0.1', 0);
 });
@@ -115,9 +117,13 @@ describe('coordinator HTTP: every request', () => {
     }
   });
 
-  it('unknown routes are 404, and dashboard routes need a credential', async () => {
+  it('unknown routes are 404, the page is public, and dashboard routes need a credential', async () => {
     assert.equal((await raw(port, { path: '/api/nope' })).status, 404);
-    assert.equal((await raw(port, { path: '/' })).status, 404);
+    assert.equal((await raw(port, { path: '/nope' })).status, 404);
+    // The dashboard page needs no credential: it holds none, and it signs in with a launch code.
+    const page = await raw(port, { path: '/' });
+    if (page.status === 200) assert.match(String(page.headers['content-security-policy']), /^default-src 'self'; script-src 'self';/);
+    else assert.equal(page.status, 404, 'without a build there is no dashboard');
     assert.equal((await raw(port, { path: '/api/state' })).status, 401);
     assert.equal((await raw(port, { path: '/api/state', headers: { Authorization: `Bearer ${'A'.repeat(43)}` } })).status, 401);
     assert.equal((await raw(port, { path: '/api/events' })).status, 401);
@@ -195,6 +201,37 @@ describe('coordinator HTTP: launch codes and credentials', () => {
     assert.equal((await raw(port, { method: 'POST', path: '/api/auth/exchange', headers: { ...base, ...json }, body: '{"__proto__":{}}' })).status, 400);
     const big = JSON.stringify({ code: 'x'.repeat(HTTP_LIMITS.maxBodyBytes) });
     assert.equal((await raw(port, { method: 'POST', path: '/api/auth/exchange', headers: { ...base, ...json }, body: big })).status, 413);
+  });
+
+  it('proves itself to the dashboard with the credential hash, says nothing about unknown ones, and rate limits', async () => {
+    const cred = await credential();
+    const inner = createHash('sha256').update(cred).digest();
+    const id = createHash('sha256').update(inner.toString('hex')).digest('hex');
+    const ask = (body: unknown, headers: Record<string, string> = { Origin: origin() }) =>
+      raw(port, { method: 'POST', path: '/api/auth/verify', headers: { ...json, ...headers }, body: JSON.stringify(body) });
+    const nonce = randomBytes(24).toString('base64url');
+    const res = await ask({ id, nonce });
+    assert.equal(res.status, 200, res.body);
+    const expected = createHmac('sha256', inner).update(spaProofInput(id, nonce, port)).digest('hex');
+    assert.equal((res.json() as { proof: string }).proof, expected, 'keyed by the stored hash, bound to its own port');
+    assert.ok(!res.body.includes(cred) && !res.body.includes(inner.toString('hex')));
+    // An unknown credential: a proof as stable as a real one (no oracle), but not the real one's.
+    const unknown = createHash('sha256').update('nope').digest('hex');
+    const a = (await ask({ id: unknown, nonce })).json() as { proof: string };
+    const b = (await ask({ id: unknown, nonce })).json() as { proof: string };
+    assert.equal(a.proof, b.proof);
+    assert.notEqual(a.proof, expected);
+    assert.equal((await ask({ id, nonce }, {})).status, 403, 'only from the dashboard origin');
+    assert.equal((await ask({ id: 'x', nonce })).status, 400);
+    // Here 5 a second per id and 20 in all (10 and 1000 in use), on the test's clock.
+    const statuses: number[] = [];
+    for (let i = 0; i < 6; i++) statuses.push((await ask({ id, nonce })).status);
+    assert.equal(statuses.at(-1), 429, 'one id is limited');
+    assert.equal((await ask({ id: 'b'.repeat(64), nonce })).status, 200, 'without starving another');
+    for (let i = 0; i < 20; i++) await ask({ id: i.toString(16).padStart(64, 'c'), nonce });
+    assert.equal((await ask({ id: 'd'.repeat(64), nonce })).status, 429, 'and the total is bounded');
+    clock += 1000;
+    assert.equal((await ask({ id, nonce })).status, 200, 'answered again the next second');
   });
 
   it('a credential opens the dashboard routes', async () => {

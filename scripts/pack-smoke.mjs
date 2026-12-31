@@ -21,9 +21,11 @@ const work = mkdtempSync(join(tmpdir(), 'agent-hangar-pack-'));
 try {
   const packed = JSON.parse(run('npm', ['pack', '--json', '--pack-destination', quote(work)], root));
   const files = packed[0].files.map((f) => f.path);
-  for (const required of ['dist/cli/main.js', 'dist/host/main.js', 'dist/host/entry.js', 'dist/host/launch.js', 'dist/platform/versions.js', 'npm-shrinkwrap.json', 'package.json', 'LICENSE', 'README.md']) {
+  for (const required of ['dist/cli/main.js', 'dist/host/main.js', 'dist/host/entry.js', 'dist/host/launch.js', 'dist/platform/versions.js', 'dist/cli/notify.js', 'dist/web/index.html', 'npm-shrinkwrap.json', 'package.json', 'LICENSE', 'README.md']) {
     if (!files.includes(required)) throw new Error(`packed tarball is missing ${required}`);
   }
+  if (!files.some((f) => /^dist\/web\/assets\/index-[A-Za-z0-9_-]+\.js$/.test(f))) throw new Error('packed tarball is missing the dashboard bundle');
+  if (files.some((f) => f.endsWith('.map') && f.startsWith('dist/web/'))) throw new Error('the dashboard bundle ships source maps');
   const tarball = join(work, packed[0].filename);
 
   const app = join(work, 'app');
@@ -34,7 +36,7 @@ try {
 
   // The shrinkwrap must pin what gets installed (docs/spikes/pty.md, "Supply chain").
   const shrinkwrap = JSON.parse(readFileSync(new URL('npm-shrinkwrap.json', root), 'utf8'));
-  for (const dep of ['@homebridge/node-pty-prebuilt-multiarch', 'node-addon-api']) {
+  for (const dep of ['@homebridge/node-pty-prebuilt-multiarch', 'node-addon-api', 'ws']) {
     const pinned = shrinkwrap.packages[`node_modules/${dep}`]?.version;
     const installed = JSON.parse(readFileSync(join(app, 'node_modules', dep, 'package.json'), 'utf8')).version;
     if (pinned === undefined || installed !== pinned) throw new Error(`${dep}: installed ${installed}, shrinkwrap pins ${pinned}`);

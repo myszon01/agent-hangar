@@ -10,7 +10,7 @@
  *    nothing answers), adopts what the host still runs, then tidies unused copies. A coordinator that can't reach
  *    the host still serves; launches answer `host_unavailable` and the link keeps retrying.
  *
- * Stopping the coordinator (`agent-hangar stop`, SIGINT, SIGTERM) never stops sessions: they keep running in
+ * Stopping the coordinator (`agent-hangar stop`, SIGINT, SIGTERM, SIGHUP) never stops sessions: they keep running in
  * the host and the next coordinator adopts them.
  */
 import { randomBytes } from 'node:crypto';
@@ -23,18 +23,27 @@ import { loadOrCreateSecret } from '../platform/secret.ts';
 import { DISCOVERY_SCHEMA_VERSION, HTTP_API_VERSION, HTTP_CAPABILITIES } from '../protocol/http.ts';
 import { resolveSettings, type Settings, type SettingsLayer } from '../protocol/settings.ts';
 import { STORAGE_LIMITS, loadSettingsFile } from '../protocol/storage.ts';
-import { CredentialStore, LaunchCodes } from './auth.ts';
+import { CredentialStore, HookTokens, LaunchCodes } from './auth.ts';
+import { InboxManager } from './inbox.ts';
 import { removeDiscovery, writeDiscovery } from './discovery.ts';
 import { EventLog } from './events.ts';
 import { removeLauncherPage, sweepLauncherPages } from './launcher.ts';
 import { CoordinatorServer } from './server.ts';
 import type { AgentAdapters } from '../agents/adapter.ts';
+import { claudeAdapter } from '../agents/claude.ts';
+
+/** The agents this version supports (section 2.4); the other adapters land in step 7. */
+function defaultAdapters(): AgentAdapters {
+  return new Map([['claude', claudeAdapter()]]);
+}
 import { HostLink, HostNotRunningError, defaultHostConnector, tidyCopies, type HostConnector } from './hosts.ts';
 import { SessionManager } from './sessions.ts';
 
 export interface CoordinatorOptions {
   version: string;
   log: (line: string) => void;
+  /** Hook liveness timeout (section 14); tests shorten it. */
+  hookSilenceMs?: number;
   /** How long to wait for the coordinator lock (COORDINATOR_LOCK_WAIT_MS). */
   lockWaitMs?: number;
   /** CLI flags, the last settings layer. */
@@ -124,11 +133,21 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
     connect: options.hostConnector ?? defaultHostConnector(paths, { version: options.version, log, ...(options.distRoot !== undefined && { distRoot: options.distRoot }) }),
     log,
   });
+  const inbox = new InboxManager({ state: paths.state, events, log });
+  inbox.load();
+  const hookTokens = new HookTokens(path.join(paths.state, 'tokens', 'hooks.json'));
+  hookTokens.load();
+  // Known once the server listens; agents launched after that get it in AGENT_HANGAR_URL.
+  const hook: { url?: string } = {};
   const sessions = new SessionManager({
     paths,
     events,
     hosts,
-    adapters: options.adapters ?? new Map(),
+    inbox,
+    hookTokens,
+    hookUrl: () => hook.url,
+    ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),
+    adapters: options.adapters ?? defaultAdapters(),
     maxSessions: settings.maxSessions,
     log,
     ...(options.agentEnv !== undefined && { env: options.agentEnv }),
@@ -138,6 +157,8 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
   const stopRequested = new Promise<{ logout: boolean }>((resolve) => (requestStop = resolve));
   const server = new CoordinatorServer({
     sessions,
+    inbox,
+    hookTokens,
     onStop: (value) => requestStop(value),
     version: options.version,
     events,
@@ -153,7 +174,11 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
       sessions: sessions.views(),
       groups: sessions.groups,
       sidebar: sessions.sidebar(),
+      inbox: inbox.inbox(),
+      review: inbox.review(),
       unknownSessions: sessions.unknownSessions.length,
+      // Files that could not be restored, so the dashboard can say "sessions could not be restored; see <backup>".
+      warnings: sessions.warnings.map((w) => ({ ...w })),
       host: hosts.current === undefined ? { connected: false } : { connected: true, versionId: hosts.current.info.versionId },
       eventsSeq: events.seq,
     }),
@@ -167,9 +192,10 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE' || settings.bind.port === 0) throw error;
     port = await server.listen(settings.bind.host, 0);
-    log(`port ${settings.bind.port} is taken; listening on ${port} instead (the dashboard address changes)`);
+    log(`WARNING: port ${settings.bind.port} is in use by another program, so this coordinator listens on ${port} instead. The dashboard address changes; running sessions' hooks find the new port through coordinator.json.`);
   }
 
+  hook.url = `http://${settings.bind.host === '::1' ? '[::1]' : settings.bind.host}:${port}/`;
   const identity = processIdentity(process.pid);
   await writeDiscovery(paths, {
     schemaVersion: DISCOVERY_SCHEMA_VERSION,
@@ -211,6 +237,8 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
       await server.close();
       hosts.close();
       await sessions.flush();
+      await inbox.flush();
+      await hookTokens.flush();
       await credentials.flush();
       removeDiscovery(paths, instanceId);
       await lock.release();
@@ -232,6 +260,8 @@ export async function runCoordinator(paths: HangarPaths, options: CoordinatorOpt
   };
   process.once('SIGINT', handler);
   process.once('SIGTERM', handler);
+  // A closed terminal sends SIGHUP: stop cleanly too (remove coordinator.json), not die in place.
+  if (process.platform !== 'win32') process.once('SIGHUP', handler);
   try {
     const coordinator = await startCoordinator(paths, options);
     const stopped = new Promise<void>((resolve) => {
@@ -249,5 +279,6 @@ export async function runCoordinator(paths: HangarPaths, options: CoordinatorOpt
   } finally {
     process.removeListener('SIGINT', handler);
     process.removeListener('SIGTERM', handler);
+    process.removeListener('SIGHUP', handler);
   }
 }

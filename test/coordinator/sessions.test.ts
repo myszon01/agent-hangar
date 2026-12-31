@@ -3,6 +3,7 @@
  * adapter, a real session host started from an installed copy of this checkout, and the HTTP routes.
  */
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -16,12 +17,14 @@ import { loadOrCreateHostSecret } from '../../src/platform/secret.ts';
 import { installVersion, packageCopyFiles, readRefs } from '../../src/platform/versions.ts';
 import { defaultHostConnector } from '../../src/coordinator/hosts.ts';
 import { CoordinatorRunningError, startCoordinator, type CoordinatorOptions, type RunningCoordinator } from '../../src/coordinator/main.ts';
-import { isUncOrDevicePath } from '../../src/coordinator/sessions.ts';
+import { expandHome, isRefusedWindowsCwd } from '../../src/coordinator/sessions.ts';
 import type { HostConnector } from '../../src/coordinator/hosts.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { bucketId, bucketKeyFor } from '../../src/protocol/groups.ts';
 import { fakeAdapters, type FakeAgentControl } from './fake-adapter.ts';
 import { raw } from './helpers.ts';
+import { WebSocket } from 'ws';
+import { decodeOutputFrame } from '../../src/protocol/terminal.ts';
 
 const SRC = fileURLToPath(new URL('../../src', import.meta.url));
 const root = mkdtempSync(path.join(tmpdir(), 'ah-sessions-'));
@@ -65,19 +68,21 @@ interface Harness {
   paths: Paths;
   coordinator: RunningCoordinator;
   control: FakeAgentControl;
-  api: (method: string, route: string, body?: unknown, headers?: Record<string, string>) => Promise<{ status: number; body: Record<string, unknown> }>;
+  credential: string;
+  api: (method: string, route: string, body?: unknown, headers?: Record<string, string>) => Promise<{ status: number; body: Record<string, unknown>; headers: Record<string, string | string[] | undefined> }>;
   close: () => Promise<void>;
 }
 
-async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector } = {}): Promise<Harness> {
+async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; log?: (line: string) => void } = {}): Promise<Harness> {
   const { adapters, control } = fakeAdapters();
   const base = defaultHostConnector(paths, { version: options.version ?? '0.0.0', log: quiet, distRoot: SRC });
   const connect = options.wrap?.(base) ?? base;
   const coordinator = await startCoordinator(paths, {
     version: options.version ?? '0.0.0',
-    log: quiet,
+    log: options.log ?? quiet,
     flags: { bind: { port: 0 } },
     adapters,
+    ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),
     // Every host a test connects to is killed at the end, even one connected before this function returns.
     hostConnector: async (o) => {
       const host = await connect(o);
@@ -99,9 +104,9 @@ async function harness(paths: Paths = fresh(), options: { version?: string; wrap
       headers: { Authorization: `Bearer ${credential}`, Origin: origin, ...(body !== undefined && { 'Content-Type': 'application/json' }), ...headers },
       ...(body !== undefined && { body: JSON.stringify(body) }),
     });
-    return { status: res.status, body: res.body === '' ? {} : (res.json() as Record<string, unknown>) };
+    return { status: res.status, headers: res.headers, body: res.body === '' ? {} : (res.json() as Record<string, unknown>) };
   };
-  return { paths, coordinator, control, api, close: () => coordinator.close() };
+  return { paths, coordinator, control, credential, api, close: () => coordinator.close() };
 }
 
 const sessionOf = (res: { body: Record<string, unknown> }) => res.body['session'] as SessionView;
@@ -122,14 +127,14 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal(view.name, 'first');
       assert.equal(view.cwd, work);
       assert.equal(view.resumable, false);
-      assert.deepEqual(Object.keys(view).sort(), ['attention', 'colour', 'createdAt', 'cwd', 'exitCode', 'groupId', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status'].sort());
+      assert.deepEqual(Object.keys(view).sort(), ['attention', 'colour', 'createdAt', 'cwd', 'exitCode', 'exitSignal', 'groupId', 'hooksSilent', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status'].sort());
       // The automatic bucket of a cwd outside any repository (case-folded on Windows, whose paths compare that way).
       assert.equal(view.groupId, bucketId(bucketKeyFor({ cwd: work, platform: process.platform })));
 
       const started = await eventually(() => startedFiles(h.paths, view.id)[0]);
       assert.equal(started.cwd, work);
       assert.equal(started.sessionId, view.id);
-      assert.deepEqual(started.secretSeen, [], 'no AGENT_HANGAR_* variable but the session ID reaches the agent');
+      assert.deepEqual(started.secretSeen, [], 'no AGENT_HANGAR_* variable reaches the agent but the session ID, the URL and its hook token');
 
       // Persisted with its host target; never in the view.
       await h.coordinator.sessions.flush();
@@ -191,6 +196,31 @@ describe('sessions: launch, stop, resume, remove', () => {
     }
   });
 
+  it('an exit that reaches the coordinator before the spawn reply is applied once the spawn claims it', async () => {
+    // The host can send the spawn reply and an immediate exit in one socket read; the exit is then handled before
+    // the spawn's await resumes. Holding the reply until after the agent has exited makes that order certain.
+    const h = await harness(fresh(), {
+      wrap: (connect) => async (o) => {
+        const host = await connect(o);
+        const spawn = host.client.spawn.bind(host.client);
+        host.client.spawn = async (request) => {
+          const info = await spawn(request);
+          await new Promise<void>((resolve) => host.client.once('exit', () => setTimeout(resolve, 50)));
+          return info;
+        };
+        return host;
+      },
+    });
+    try {
+      h.control.extra = ['--exit', '3'];
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(async () => (await statusOf(h, s.id)) === 'crashed');
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).exitCode, 3);
+    } finally {
+      await h.close();
+    }
+  });
+
   it('renames, colours and moves sessions between groups, with revisions on the group model', async () => {
     const h = await harness();
     try {
@@ -198,7 +228,12 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal((await h.api('PUT', '/api/groups', { groups: [{ id: 'g_01JH0000000000000000000000', name: 'Mine' }] })).status, 428, 'If-Match is required');
       const put = await h.api('PUT', '/api/groups', { groups: [{ id: 'g_01JH0000000000000000000000', name: 'Mine' }] }, { 'If-Match': '0' });
       assert.equal(put.status, 200);
-      assert.equal((await h.api('PUT', '/api/groups', { groups: [] }, { 'If-Match': '0' })).status, 409, 'a stale revision');
+      assert.equal(put.headers['etag'], '"1"', 'the new revision as a strong ETag');
+      assert.equal((await h.api('GET', '/api/groups')).headers['etag'], '"1"');
+      const stale = await h.api('PUT', '/api/groups', { groups: [] }, { 'If-Match': '0' });
+      assert.equal(stale.status, 409, 'a stale revision');
+      assert.equal(stale.headers['etag'], '"1"', 'a refusal carries the current revision');
+      assert.equal((await h.api('PUT', '/api/groups', { groups: [] }, { 'If-Match': 'W/"1"' })).status, 409, 'a weak tag never matches');
 
       const moved = await h.api('PATCH', `/api/sessions/${s.id}`, { name: 'renamed', colour: 'teal', groupId: 'g_01JH0000000000000000000000' });
       assert.equal(moved.status, 200, JSON.stringify(moved.body));
@@ -346,12 +381,17 @@ describe('sessions: launch, stop, resume, remove', () => {
     }
   });
 
-  it('refuses UNC and device paths as a cwd on Windows (L7)', () => {
-    for (const p of ['\\\\server\\share', '//server/share', '\\\\?\\C:\\x', '\\\\.\\pipe\\x', '\\\\?\\UNC\\server\\share']) {
-      assert.equal(isUncOrDevicePath(p, 'win32'), true, p);
-    }
-    for (const p of ['C:\\Users\\me', 'C:/Users/me', '\\Users\\me']) assert.equal(isUncOrDevicePath(p, 'win32'), false, p);
-    assert.equal(isUncOrDevicePath('//srv/x', 'linux'), false, 'a POSIX path with a double slash is a local path');
+  it('accepts only drive-letter paths as a cwd on Windows, before touching them (L7)', () => {
+    const refused = ['\\\\server\\share', '//server/share', '\\\\?\\C:\\x', '\\\\.\\pipe\\x', '\\\\?\\UNC\\server\\share', '\\??\\UNC\\host\\share', '\\??\\C:\\x', 'C:foo', 'C:', '\\Users\\me', '/Users/me', 'relative'];
+    for (const p of refused) assert.equal(isRefusedWindowsCwd(p, 'win32'), true, p);
+    for (const p of ['C:\\Users\\me', 'C:/Users/me', 'd:\\']) assert.equal(isRefusedWindowsCwd(p, 'win32'), false, p);
+    assert.equal(isRefusedWindowsCwd('//srv/x', 'linux'), false, 'not applied on POSIX');
+  });
+
+  it('expands ~ and ~/x to the home directory, and nothing else', () => {
+    assert.equal(expandHome('~', '/home/u'), '/home/u');
+    assert.equal(expandHome('~/src/app', '/home/u'), path.join('/home/u', 'src/app'));
+    for (const p of ['~other/x', '/abs/~/x', 'rel/~']) assert.equal(expandHome(p, '/home/u'), p);
   });
 });
 
@@ -383,6 +423,42 @@ describe('sessions: adoption, lost hosts and stopping the coordinator', () => {
       await eventually(async () => (await statusOf(second, keep.id)) === 'exited');
       const host = second.coordinator.hosts.current!;
       assert.equal((await host.client.list()).filter((s) => s.running).length, 1, 'the unknown session still runs');
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('an exit that reaches the coordinator before adoption\'s list reply is not overwritten by that list', async () => {
+    const paths = fresh();
+    const first = await harness(paths);
+    const s = sessionOf(await first.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+    await first.close();
+
+    // The host's list says "running"; the agent then exits and that exit is handled before adoption reads the
+    // list, as when both arrive in one socket read.
+    const second = await harness(paths, {
+      wrap: (connect) => async (o) => {
+        const host = await connect(o);
+        const list = host.client.list.bind(host.client);
+        let once = true;
+        host.client.list = async () => {
+          const result = await list();
+          if (once && result.length > 0) {
+            once = false;
+            const exited = new Promise<void>((r) => host.client.once('exit', () => r()));
+            await host.client.kill(result[0]!.hostId);
+            await exited;
+          }
+          return result;
+        };
+        return host;
+      },
+    });
+    try {
+      await eventually(async () => (await statusOf(second, s.id)) !== 'running' && (await statusOf(second, s.id)) !== 'lost');
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(await statusOf(second, s.id), 'crashed', 'killed, not stopped from Hangar');
+      assert.equal((await second.api('DELETE', `/api/sessions/${s.id}`)).status, 200, 'and it can be removed');
     } finally {
       await second.close();
     }
@@ -518,9 +594,26 @@ describe('sessions: adoption, lost hosts and stopping the coordinator', () => {
       assert.equal(ids.size, 1000);
       assert.ok(ids.has(reconnectable.id), 'the session that may still run is kept');
       for (let i = 0; i < 6; i++) assert.ok(!ids.has(ended[i]!.id), `the oldest ended session ${i} is forgotten`);
-      assert.ok(lines.some((l) => /forgot the 6 oldest/.test(l)), lines.join('\n'));
+      assert.ok(lines.some((l) => /forgot the 6 oldest .* its limit of 1000 records$/.test(l)), lines.join('\n'));
     } finally {
       await coordinator.close();
+    }
+  });
+
+  it('a sessions.json that cannot be restored is kept as a backup and reported in /api/state', async () => {
+    const paths = fresh();
+    mkdirSync(paths.state, { recursive: true });
+    writeFileSync(path.join(paths.state, 'sessions.json'), '{"schemaVersion": 1, "sessions": [' + ' '.repeat(6 * 1024 * 1024) + ']}');
+    const h = await harness(paths);
+    try {
+      const warnings = (await h.api('GET', '/api/state')).body['warnings'] as { code: string; file: string; reason: string; backup?: string }[];
+      assert.equal(warnings.length, 1, JSON.stringify(warnings));
+      assert.equal(warnings[0]!.code, 'not_restored');
+      assert.equal(warnings[0]!.reason, 'too_large');
+      assert.equal(path.basename(warnings[0]!.file), 'sessions.json');
+      assert.ok(warnings[0]!.backup !== undefined && existsSync(warnings[0]!.backup), 'the backup is kept where it says');
+    } finally {
+      await h.close();
     }
   });
 
@@ -533,6 +626,359 @@ describe('sessions: adoption, lost hosts and stopping the coordinator', () => {
       const proof = controlProof(secret, 'cli', found!.serverNonce, found!.clientNonce, h.coordinator.port);
       const res = await raw(h.coordinator.port, { method: 'POST', path: '/api/control/stop', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientNonce: found!.clientNonce, serverNonce: found!.serverNonce, proof }) });
       assert.equal(res.status, 401);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+describe('sessions: hooks and the inbox', () => {
+  const hostIdOf = (paths: Paths, id: string) =>
+    (JSON.parse(readFileSync(path.join(paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; hostTarget: { hostId: string } }[] }).sessions.find((s) => s.id === id)!.hostTarget.hostId;
+  type Item = { id: string; sessionId: string; kind: string; title: string; confidence: string; resolution?: { outcome: string; resolvedBy: { via: string } } };
+
+  it('the agent reports through notify: conversation, attention, inbox and Ready for review', async () => {
+    const h = await harness();
+    try {
+      h.control.hooks = true;
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      // session-start records the conversation (so it can be resumed) and the session is idle.
+      await eventually(async () => sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
+      await h.coordinator.sessions.flush();
+      const stored = (JSON.parse(readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; conversationRef?: { kind: string; value: string } }[] }).sessions.find((r) => r.id === s.id);
+      assert.equal(stored?.conversationRef?.kind, 'claude');
+      assert.match(stored?.conversationRef?.value ?? '', /^[0-9a-f-]{36}$/);
+
+      const host = h.coordinator.hosts.current!;
+      const type = (word: string) => host.client.write(hostIdOf(h.paths, s.id), `${word}\r`);
+      await type('permission');
+      const inbox = await eventually(async () => {
+        const items = (await h.api('GET', '/api/inbox')).body['inbox'] as Item[];
+        return items.length === 1 ? items : undefined;
+      });
+      assert.equal(inbox[0]!.kind, 'permission');
+      assert.equal(inbox[0]!.title, 'Fake agent needs your permission to use Bash');
+      assert.equal(inbox[0]!.confidence, 'hook');
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'needs-you');
+      assert.equal(((await h.api('GET', '/api/state')).body['inbox'] as Item[]).length, 1, '/api/state carries the inbox');
+
+      // The agent carried on (the user answered in the terminal): the permission is superseded, the turn is for review.
+      await type('stop');
+      await eventually(async () => ((await h.api('GET', '/api/inbox')).body['inbox'] as Item[]).length === 0);
+      const review = await eventually(async () => {
+        const items = (await h.api('GET', '/api/inbox')).body['review'] as Item[];
+        return items.length === 1 ? items : undefined;
+      });
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'review');
+      assert.equal((await h.api('POST', `/api/inbox/${review[0]!.id}/resolve`, { outcome: 'denied' })).status, 400, 'v0.1 resolves only acknowledged or dismissed');
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/attention/ack`, {})).status, 200);
+      assert.equal(((await h.api('GET', '/api/inbox')).body['review'] as Item[]).length, 0);
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'idle');
+      assert.equal((await h.api('POST', `/api/inbox/${review[0]!.id}/resolve`, { outcome: 'dismissed' })).status, 409, 'already resolved');
+
+      // Persisted, so attention survives a restart; the token only as a hash.
+      await h.coordinator.sessions.flush();
+      await new Promise((r) => setTimeout(r, 100));
+      const inboxFile = JSON.parse(readFileSync(path.join(h.paths.state, 'inbox.json'), 'utf8')) as { items: Item[] };
+      assert.equal(inboxFile.items.length, 2);
+      const hooksFile = readFileSync(path.join(h.paths.state, 'tokens', 'hooks.json'), 'utf8');
+      assert.match(hooksFile, new RegExp(`"${s.id}": "[0-9a-f]{64}"`));
+      assert.ok(!readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8').includes('AGENT_HANGAR'), 'no token in sessions.json');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('the hook route takes only the session\'s own token, never a browser request, and only valid bodies', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      const port = h.coordinator.port;
+      const body = JSON.stringify({ v: 1, agent: 'claude', event: 'permission', payload: { message: 'forged' } });
+      const post = (id: string, token: string, extra: Record<string, string> = {}, text = body) =>
+        raw(port, { method: 'POST', path: `/api/hooks/${id}`, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...extra }, body: text });
+      assert.equal((await post(s.id, 'x'.repeat(43))).status, 401, 'a wrong token');
+      assert.equal((await post('s_01JH0000000000000000000000', 'x'.repeat(43))).status, 401, 'an unknown session looks the same');
+      assert.equal((await post(s.id, 'x'.repeat(43), { Origin: `http://127.0.0.1:${port}` })).status, 403, 'never from a browser');
+      assert.equal((await raw(port, { method: 'POST', path: `/api/hooks/${s.id}`, headers: { 'Content-Type': 'application/json' }, body })).status, 401);
+      // A body that isn't a valid hook event is refused before any token is looked at.
+      assert.equal((await post(s.id, 'y'.repeat(43), {}, JSON.stringify({ v: 2, agent: 'claude', event: 'stop' }))).status, 422, 'an unknown body version');
+      assert.equal((await post(s.id, 'y'.repeat(43), {}, '{"v":1,"agent":"claude","event":"stop","extra":1}')).status, 400);
+      assert.equal(((await h.api('GET', '/api/inbox')).body['inbox'] as unknown[]).length, 0, 'nothing forged got in');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('after a restart on another port, hooks reach the new coordinator; a squatter on the old port gets no token', async () => {
+    const paths = fresh();
+    const first = await harness(paths);
+    first.control.hooks = true;
+    const s = sessionOf(await first.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+    await eventually(async () => sessionOf(await first.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
+    const oldPort = first.coordinator.port;
+    await first.close();
+
+    const seen: { url: string; authorization?: string; body: string }[] = [];
+    const squatter = createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', () => {
+        seen.push({ url: req.url ?? '', ...(req.headers.authorization !== undefined && { authorization: req.headers.authorization }), body });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ proof: '0'.repeat(64) }));
+      });
+    });
+    await new Promise<void>((r) => squatter.listen(oldPort, '127.0.0.1', r));
+    const second = await harness(paths);
+    try {
+      assert.notEqual(second.coordinator.port, oldPort);
+      await eventually(async () => (await statusOf(second, s.id)) === 'running');
+      await second.coordinator.hosts.current!.client.write(hostIdOf(paths, s.id), 'permission\r');
+      await eventually(async () => ((await second.api('GET', '/api/inbox')).body['inbox'] as unknown[]).length === 1);
+      assert.ok(seen.every((r) => r.authorization === undefined && r.url.endsWith('/challenge')), JSON.stringify(seen));
+    } finally {
+      await second.close();
+      squatter.close();
+    }
+  });
+
+  it('a hook token stops working when its session exits', async () => {
+    const h = await harness();
+    try {
+      h.control.hooks = true;
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(async () => sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
+      const token = (startedFiles(h.paths, s.id)[0] as unknown as { hookToken: string }).hookToken;
+      const post = () =>
+        raw(h.coordinator.port, {
+          method: 'POST',
+          path: `/api/hooks/${s.id}`,
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ v: 1, agent: 'claude', event: 'permission', payload: { message: 'late' } }),
+        });
+      assert.equal((await post()).status, 204, 'valid while it runs');
+      await eventually(async () => ((await h.api('GET', '/api/inbox')).body['inbox'] as unknown[]).length === 1);
+      await h.api('POST', `/api/inbox/${(((await h.api('GET', '/api/inbox')).body['inbox'] as { id: string }[])[0]!).id}/resolve`, { outcome: 'dismissed' });
+      await h.api('POST', `/api/sessions/${s.id}/stop`, {});
+      await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+      assert.equal((await post()).status, 401, 'refused after the exit');
+      assert.equal(((await h.api('GET', '/api/inbox')).body['inbox'] as unknown[]).length, 0, 'and it created nothing');
+      await h.coordinator.sessions.flush();
+      await new Promise((r) => setTimeout(r, 100));
+      assert.ok(!readFileSync(path.join(h.paths.state, 'tokens', 'hooks.json'), 'utf8').includes(s.id), 'revoked on disk');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a session that sends no hook soon after it starts is reported as possibly broken', async () => {
+    const lines: string[] = [];
+    const paths = fresh();
+    const first = await harness(paths, { hookSilenceMs: 300, log: (l) => lines.push(l) });
+    const s = sessionOf(await first.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+    await eventually(() => lines.some((l) => l.includes(`session ${s.id} sent no hook`)));
+    assert.equal(sessionOf(await first.api('GET', `/api/sessions/${s.id}`)).attention, 'unknown');
+    assert.equal(sessionOf(await first.api('GET', `/api/sessions/${s.id}`)).hooksSilent, true, 'the view says so, for the dashboard');
+    await first.close();
+    const h = await harness(paths, { hookSilenceMs: 300 });
+    try {
+      await eventually(async () => (await statusOf(h, s.id)) === 'running');
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).hooksSilent, true, 'and still after a coordinator restart');
+      await h.api('POST', `/api/sessions/${s.id}/stop`, {});
+      await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).hooksSilent, false, 'only while it runs');
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+/** A terminal viewer for tests: collects JSON messages and output (checking offsets are contiguous). */
+interface Viewer {
+  ws: WebSocket;
+  messages: Record<string, unknown>[];
+  output: () => string;
+  /** The offset one past the last byte received. */
+  offset: () => number;
+  closed: Promise<{ code: number; reason: string }>;
+}
+
+function viewer(h: Harness, id: string, options: { offset?: number; origin?: string; credential?: string | null; protocol?: string } = {}): Promise<Viewer> {
+  const port = h.coordinator.port;
+  const url = `ws://127.0.0.1:${port}/api/sessions/${id}/terminal${options.offset !== undefined ? `?offset=${options.offset}` : ''}`;
+  const ws = new WebSocket(url, options.protocol ?? 'agent-hangar.terminal.v1', { origin: options.origin ?? `http://127.0.0.1:${port}` });
+  const messages: Record<string, unknown>[] = [];
+  const chunks: Buffer[] = [];
+  let next: number | undefined;
+  const closed = new Promise<{ code: number; reason: string }>((resolve) => ws.on('close', (code, reason) => resolve({ code, reason: String(reason) })));
+  ws.on('message', (data, isBinary) => {
+    if (!isBinary) {
+      const message = JSON.parse(String(data)) as Record<string, unknown>;
+      messages.push(message);
+      if (message['type'] === 'replay-start') next ??= message['from'] as number;
+      if (message['type'] === 'gap') next = message['to'] as number;
+      return;
+    }
+    const frame = decodeOutputFrame(new Uint8Array(data as Buffer));
+    assert.ok(frame !== undefined);
+    assert.equal(frame.offset, next, 'output frames are contiguous, never repeated');
+    next = frame.offset + frame.data.length;
+    chunks.push(Buffer.from(frame.data));
+  });
+  return new Promise((resolve, reject) => {
+    ws.once('open', () => {
+      if (options.credential !== null) ws.send(JSON.stringify({ type: 'auth', credential: options.credential ?? h.credential }));
+      resolve({ ws, messages, output: () => Buffer.concat(chunks).toString('utf8'), offset: () => next ?? 0, closed });
+    });
+    ws.once('unexpected-response', (_req, res) => reject(new Error(`upgrade refused: ${res.statusCode}`)));
+    ws.once('error', reject);
+  });
+}
+
+describe('sessions: terminal WebSocket', () => {
+  it('replays, then streams live output; input reaches the agent; a second viewer and a reconnect get no duplicates', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, cols: 100, rows: 30 }));
+      const a = await viewer(h, s.id);
+      await eventually(() => a.output().includes('fake agent ready'));
+      const types = a.messages.map((m) => m['type']);
+      assert.deepEqual(types.slice(0, 2), ['hello', 'replay-start']);
+      assert.ok(types.includes('replay-end'));
+      assert.deepEqual([a.messages[0]!['cols'], a.messages[0]!['rows'], a.messages[0]!['readOnly']], [100, 30, false]);
+
+      a.ws.send(JSON.stringify({ type: 'input', data: 'one\r' }));
+      await eventually(() => a.output().includes('got one'));
+
+      // A second viewer from the start: the hub attaches again from 0; the first viewer sees nothing twice.
+      const b = await viewer(h, s.id, { offset: 0 });
+      await eventually(() => b.output().includes('got one'));
+      b.ws.send(JSON.stringify({ type: 'input', data: 'two\r' }));
+      await eventually(() => a.output().includes('got two') && b.output().includes('got two'));
+      assert.equal(a.output(), b.output());
+
+      // Reconnect from where it was: only what came after.
+      const at = a.offset();
+      a.ws.close();
+      await a.closed;
+      b.ws.send(JSON.stringify({ type: 'input', data: 'three\r' }));
+      await eventually(() => b.output().includes('got three'));
+      const c = await viewer(h, s.id, { offset: at });
+      await eventually(() => c.output().includes('got three'));
+      assert.ok(!c.output().includes('got two'), 'nothing before its offset');
+      assert.equal(c.messages.find((m) => m['type'] === 'replay-start')!['from'], at);
+
+      // Resize: a viewer's first resize takes the size (it was just opened); then only the owner resizes, and
+      // typing takes the size back.
+      c.ws.send(JSON.stringify({ type: 'resize', cols: 90, rows: 20 }));
+      await eventually(() => b.messages.some((m) => m['type'] === 'size' && m['cols'] === 90 && m['sizeOwner'] === false));
+      b.ws.send(JSON.stringify({ type: 'resize', cols: 120, rows: 40 }));
+      await eventually(() => c.messages.some((m) => m['type'] === 'size' && m['cols'] === 120 && m['sizeOwner'] === false));
+      c.ws.send(JSON.stringify({ type: 'resize', cols: 91, rows: 21 }));
+      await new Promise((r) => setTimeout(r, 200));
+      assert.ok(!b.messages.some((m) => m['type'] === 'size' && m['cols'] === 91), 'a later resize from a viewer that does not own the size does nothing');
+      c.ws.send(JSON.stringify({ type: 'input', data: 'x' }));
+      await eventually(() => b.messages.some((m) => m['type'] === 'size' && m['cols'] === 91 && m['rows'] === 21 && m['sizeOwner'] === false));
+
+      // An invalid frame closes that socket only.
+      c.ws.send(JSON.stringify({ type: 'input', data: 'x', extra: 1 }));
+      assert.equal((await c.closed).code, 1008);
+      b.ws.close();
+      await b.closed;
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a too-small viewer never squeezes the PTY below usable, and the size returns to the remaining viewer', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      // The PTY's size as the host holds it (what the coordinator sets; how an agent reads it varies by OS).
+      const sizeIs = async (_from: Viewer, expected: string) =>
+        eventually(async () => {
+          const info = (await h.coordinator.hosts.current!.client.list())[0];
+          return info !== undefined && `${info.cols}x${info.rows}` === expected;
+        });
+      const desk = await viewer(h, s.id);
+      await eventually(() => desk.output().includes('fake agent ready'));
+      desk.ws.send(JSON.stringify({ type: 'resize', cols: 120, rows: 40 }));
+      await sizeIs(desk, '120x40');
+      const phone = await viewer(h, s.id);
+      phone.ws.send(JSON.stringify({ type: 'resize', cols: 2, rows: 3 }));
+      phone.ws.send(JSON.stringify({ type: 'input', data: 'hi\r' })); // typing takes the size
+      await sizeIs(phone, '40x10');
+      phone.ws.close();
+      await phone.closed;
+      await eventually(() => desk.messages.some((m) => m['type'] === 'size' && m['cols'] === 120 && m['sizeOwner'] === true));
+      await sizeIs(desk, '120x40');
+      desk.ws.close();
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a viewer whose offset is ahead of the stream is replayed from the start', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      const first = await viewer(h, s.id);
+      await eventually(() => first.output().includes('fake agent ready'));
+      first.ws.close();
+      const ahead = await viewer(h, s.id, { offset: 1_000_000 });
+      await eventually(() => ahead.output().includes('fake agent ready'));
+      assert.equal(ahead.messages.find((m) => m['type'] === 'replay-start')!['from'], 0);
+      ahead.ws.close();
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('refuses a foreign Origin, a missing subprotocol and a bad offset; reveals nothing before a valid credential', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await assert.rejects(viewer(h, s.id, { origin: 'http://evil.example' }), /403/);
+      await assert.rejects(viewer(h, s.id, { protocol: 'other' }), /400/);
+      await assert.rejects(
+        new Promise((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${h.coordinator.port}/api/sessions/${s.id}/terminal?offset=01`, 'agent-hangar.terminal.v1', { origin: `http://127.0.0.1:${h.coordinator.port}` });
+          ws.once('open', resolve);
+          ws.once('unexpected-response', (_q, res) => reject(new Error(`upgrade refused: ${res.statusCode}`)));
+        }),
+        /400/,
+      );
+      // An unknown session upgrades like a real one; only a valid credential learns it doesn't exist.
+      const wrong = await viewer(h, 's_01JH0000000000000000000000', { credential: 'x'.repeat(43) });
+      assert.equal((await wrong.closed).code, 1008);
+      assert.deepEqual(wrong.messages, []);
+      const unknown = await viewer(h, 's_01JH0000000000000000000000');
+      assert.equal((await unknown.closed).code, 4404);
+      // Any first frame but auth closes it.
+      const early = await viewer(h, s.id, { credential: null });
+      early.ws.send(JSON.stringify({ type: 'input', data: 'x' }));
+      assert.equal((await early.closed).code, 1008);
+      assert.deepEqual(early.messages, []);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('tells viewers when the session exits, and a later viewer that it is not running', async () => {
+    const h = await harness();
+    try {
+      h.control.extra = ['--exit', '3'];
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      const a = await viewer(h, s.id);
+      const closed = await a.closed;
+      assert.equal(closed.code, 1000);
+      const exit = a.messages.find((m) => m['type'] === 'exit');
+      assert.equal(exit?.['code'], 3);
+      await eventually(async () => (await statusOf(h, s.id)) === 'crashed');
+      const later = await viewer(h, s.id);
+      await later.closed;
+      assert.deepEqual(later.messages.map((m) => m['type']), ['hello', 'exit']);
     } finally {
       await h.close();
     }

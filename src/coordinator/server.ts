@@ -15,8 +15,9 @@
  * credential expires or is revoked.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { encodeSseEvent, parseLastEventId } from '../protocol/events.ts';
+import type { AddressInfo, Socket } from 'node:net';
+import { WebSocketServer, type WebSocket } from 'ws';
+import { encodeSseEvent, parseHookChallenge, parseHookIngress, parseLastEventId } from '../protocol/events.ts';
 import {
   HTTP_API_VERSION,
   HTTP_LIMITS,
@@ -27,13 +28,20 @@ import {
   parseChallengeRequest,
   parseExchangeRequest,
   parseLaunchCodeRequest,
+  parseSpaChallenge,
   parseStopRequest,
   type HealthResponse,
 } from '../protocol/http.ts';
 import { parseJsonStrict } from '../protocol/json.ts';
-import { CREDENTIAL_PATTERN } from '../protocol/terminal.ts';
-import { ControlChallenges, type CredentialStore, type LaunchCodes } from './auth.ts';
+import { TERMINAL_SUBPROTOCOL } from '../protocol/version.ts';
+import { CREDENTIAL_PATTERN, TERMINAL_CLOSE, parseResumeOffset, parseTerminalAuthFrame } from '../protocol/terminal.ts';
+import { TerminalHub } from './terminal.ts';
+import { defaultWebRoot, serveStatic } from './static.ts';
+import { ChallengeRate, ControlChallenges, type CredentialStore, type HookTokens, type LaunchCodes } from './auth.ts';
 import type { EventLog } from './events.ts';
+import { InboxError, type InboxManager } from './inbox.ts';
+import { parseResolveRequest } from '../protocol/inbox.ts';
+import { isInboxItemId } from '../protocol/ids.ts';
 import { SessionError, type SessionManager } from './sessions.ts';
 import { SESSION_ERRORS, parseLaunchRequest, parseSessionPatch, sessionIdFromPath } from '../protocol/api.ts';
 import { revisionTag } from '../protocol/groups.ts';
@@ -48,9 +56,16 @@ export const SERVER_LIMITS = {
   idleTimeoutMs: 10_000,
   headersTimeoutMs: 10_000,
   requestTimeoutMs: 30_000,
+  /** A terminal socket must authenticate this soon after the upgrade. */
+  terminalAuthMs: 5_000,
+  /** How often open terminal sockets' credentials are re-checked for expiry. */
+  credentialCheckMs: 60_000,
 } as const;
 
-export type ServerTimings = Partial<Record<'heartbeatMs' | 'maxConnections' | 'idleTimeoutMs' | 'headersTimeoutMs' | 'requestTimeoutMs', number>>;
+/** Section 5.4. */
+export const TERMINAL_WS_LIMITS = { maxPayloadBytes: 64 * 1024, maxUnauthenticated: 16 } as const;
+
+export type ServerTimings = Partial<Record<'heartbeatMs' | 'maxConnections' | 'idleTimeoutMs' | 'headersTimeoutMs' | 'requestTimeoutMs' | 'terminalAuthMs' | 'credentialCheckMs', number>>;
 
 export interface CoordinatorServerOptions {
   version: string;
@@ -68,6 +83,14 @@ export interface CoordinatorServerOptions {
   /** Shorter limits, for tests. */
   timings?: ServerTimings;
   now?: () => number;
+  /** The built dashboard; default dist/web; null serves none. */
+  webRoot?: string | null;
+  /** Per-session hook tokens, for the hook challenge. */
+  hookTokens?: HookTokens;
+  /** Limit challenge answers, one per route (dashboard and hook); tests give them a fixed clock. */
+  challengeRates?: { spa: ChallengeRate; hook: ChallengeRate };
+  /** The attention inbox; without it the inbox routes answer 503. */
+  inbox?: InboxManager;
   /** The session registry; without it the session and group routes answer 503. */
   sessions?: SessionManager;
   /** `POST /api/control/stop` succeeded: the coordinator should stop (after the answer is sent). */
@@ -107,7 +130,16 @@ function sendError(res: ServerResponse, status: number, code: string, message: s
 }
 
 /** Reads a JSON body of at most 64 KiB; `Content-Type: application/json` required. */
-function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const text = await readBodyText(req);
+  if (text === '') return {};
+  const parsed = parseJsonStrict(text);
+  if (!parsed.ok) throw new HttpError(400, 'bad_json', 'the body is not acceptable JSON');
+  return parsed.value;
+}
+
+/** Reads a body of at most 64 KiB as text; `Content-Type: application/json` required. */
+function readBodyText(req: IncomingMessage): Promise<string> {
   const type = req.headers['content-type'];
   if (type === undefined || !/^application\/json(\s*;\s*charset=utf-8)?$/i.test(type)) {
     return Promise.reject(new HttpError(415, 'unsupported_media_type', 'requests with a body must be application/json'));
@@ -129,11 +161,7 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
     });
     req.on('error', () => reject(new HttpError(400, 'bad_request', 'the request body could not be read')));
     req.on('end', () => {
-      const text = Buffer.concat(chunks).toString('utf8');
-      if (text === '') return resolve({});
-      const parsed = parseJsonStrict(text);
-      if (!parsed.ok) return reject(new HttpError(400, 'bad_json', 'the body is not acceptable JSON'));
-      resolve(parsed.value);
+      resolve(Buffer.concat(chunks).toString('utf8'));
     });
   });
 }
@@ -146,12 +174,30 @@ export class CoordinatorServer {
   readonly #limits: Required<ServerTimings>;
   #port = 0;
   #origins: string[] = [];
+  readonly #wss: WebSocketServer;
+  readonly #webRoot: string | undefined;
+  readonly #terminals: TerminalHub | undefined;
+  /** Authenticated terminal sockets and the credential each used, so a revoke closes them. */
+  readonly #sockets = new Map<WebSocket, string>();
+  #unauthenticated = 0;
+  readonly #challengeRates: { spa: ChallengeRate; hook: ChallengeRate };
+  readonly #credentialCheck: ReturnType<typeof setInterval>;
 
   constructor(options: CoordinatorServerOptions) {
     this.#options = options;
+    this.#challengeRates = options.challengeRates ?? { spa: new ChallengeRate(), hook: new ChallengeRate() };
     this.#limits = { ...SERVER_LIMITS, ...options.timings };
+    this.#webRoot = options.webRoot === undefined ? defaultWebRoot() : options.webRoot ?? undefined;
     this.#challenges = new ControlChallenges(options.controlSecret, options.now);
     options.credentials.onRevoke(() => this.#recheckStreams());
+    // maxPayload refuses an oversized message while it is still arriving (the ws default is 100 MiB).
+    this.#wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: TERMINAL_WS_LIMITS.maxPayloadBytes,
+      perMessageDeflate: false,
+      handleProtocols: (protocols) => (protocols.has(TERMINAL_SUBPROTOCOL) ? TERMINAL_SUBPROTOCOL : false),
+    });
+    this.#terminals = options.sessions === undefined ? undefined : new TerminalHub({ sessions: options.sessions, log: (l) => this.#log(l) });
     this.#server = createServer({ connectionsCheckingInterval: Math.min(1000, this.#limits.headersTimeoutMs) }, (req, res) => {
       this.#handle(req, res).catch((error: unknown) => {
         if (error instanceof HttpError) return sendError(res, error.status, error.code, error.message);
@@ -169,6 +215,10 @@ export class CoordinatorServer {
     this.#server.on('connection', (socket) => {
       socket.setTimeout(this.#limits.idleTimeoutMs, () => socket.destroy());
     });
+    this.#server.on('upgrade', (req, socket: Socket, head: Buffer) => this.#upgrade(req, socket, head));
+    // Credentials also expire (idle, absolute): terminal sockets are re-checked, as event streams are on heartbeat.
+    this.#credentialCheck = setInterval(() => this.#recheckStreams(), this.#limits.credentialCheckMs);
+    this.#credentialCheck.unref();
   }
 
   get port(): number {
@@ -186,11 +236,16 @@ export class CoordinatorServer {
       });
     });
     this.#port = (this.#server.address() as AddressInfo).port;
+    const revoked = this.#options.credentials.bindPort(this.#port);
+    if (revoked > 0) this.#options.log?.(`signed out ${revoked} dashboard tab(s) from another port; run \`agent-hangar open\` to sign in at this one`);
     this.#origins = ownOrigins(this.#port, { dev: this.#options.dev === true });
     return this.#port;
   }
 
   async close(): Promise<void> {
+    clearInterval(this.#credentialCheck);
+    this.#terminals?.closeAll();
+    for (const ws of this.#wss.clients) ws.terminate();
     for (const res of this.#streams.keys()) res.end();
     this.#streams.clear();
     await new Promise<void>((resolve) => {
@@ -212,7 +267,10 @@ export class CoordinatorServer {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const method = req.method ?? 'GET';
     if (method === 'OPTIONS') throw new HttpError(405, 'method_not_allowed', 'cross-origin requests are not supported');
-    if (!url.pathname.startsWith('/api/')) throw new HttpError(404, 'not_found', 'the dashboard is not built yet');
+    if (!url.pathname.startsWith('/api/')) {
+      if ((method === 'GET' || method === 'HEAD') && serveStatic(this.#webRoot, url.pathname, res)) return;
+      throw new HttpError(404, 'not_found', this.#webRoot === undefined ? 'the dashboard is not built (npm run build)' : 'not found');
+    }
 
     const route = `${method} ${url.pathname}`;
     switch (route) {
@@ -222,6 +280,14 @@ export class CoordinatorServer {
       }
       case 'POST /api/auth/challenge':
         return this.#challenge(req, res);
+      case 'POST /api/auth/verify': {
+        // The SPA asks before it sends its credential anywhere (section 5.6); unauthenticated by design.
+        this.#requireOwnOrigin(req);
+        const challenge = parseSpaChallenge(await readJsonBody(req));
+        if (challenge === undefined) throw new HttpError(400, 'bad_request', 'expected {id, nonce}');
+        if (!this.#challengeRates.spa.take(challenge.id)) throw new HttpError(429, 'too_many_requests', 'too many challenges; try again shortly');
+        return sendJson(res, 200, { proof: this.#options.credentials.proof(challenge.id, challenge.nonce, this.#port) });
+      }
       case 'POST /api/auth/launch-code':
         return this.#launchCode(req, res);
       case 'POST /api/auth/exchange':
@@ -233,7 +299,12 @@ export class CoordinatorServer {
         return this.#eventStream(req, res, this.#requireCredential(req));
       case 'POST /api/control/stop':
         return this.#stop(req, res);
+      case 'GET /api/inbox':
+        this.#requireCredential(req);
+        return sendJson(res, 200, { inbox: this.#inbox().inbox(), review: this.#inbox().review() });
       default:
+        if (url.pathname.startsWith('/api/hooks/')) return this.#hook(req, res, method, url.pathname);
+        if (url.pathname.startsWith('/api/inbox/')) return this.#inboxRoutes(req, res, method, url.pathname);
         return this.#sessionRoutes(req, res, method, url.pathname);
     }
   }
@@ -241,9 +312,9 @@ export class CoordinatorServer {
   /** `/api/sessions…` and `/api/groups` (section 5.2). */
   async #sessionRoutes(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
     const notFound = () => new HttpError(404, 'not_found', `no route ${method} ${pathname.slice(0, 100)}`);
-    const parts = pathname.split('/'); // ['', 'api', 'sessions', id?, action?]
+    const parts = pathname.split('/'); // ['', 'api', 'sessions', id?, action?, 'ack'?]
     if (parts[2] !== 'sessions' && parts[2] !== 'groups') throw notFound();
-    if (parts.length > 5 || (parts[2] === 'groups' && parts.length !== 3)) throw notFound();
+    if (parts.length > 6 || (parts[2] === 'groups' && parts.length !== 3)) throw notFound();
     this.#requireCredential(req);
     if (method !== 'GET') this.#requireOwnOrigin(req);
     const sessions = this.#options.sessions;
@@ -252,6 +323,8 @@ export class CoordinatorServer {
       if (parts[2] === 'groups') {
         if (method === 'GET') return sendJson(res, 200, { groups: sessions.groups }, { ETag: revisionTag(sessions.groups) });
         if (method !== 'PUT') throw notFound();
+        // A refusal (428, 409) carries the current revision too, so the client can reload and retry.
+        res.setHeader('ETag', revisionTag(sessions.groups));
         const ifMatch = req.headers['if-match'];
         const groups = sessions.putGroups(typeof ifMatch === 'string' ? ifMatch : undefined, await readJsonBody(req));
         return sendJson(res, 200, { groups }, { ETag: revisionTag(groups) });
@@ -265,7 +338,9 @@ export class CoordinatorServer {
       }
       const id = sessionIdFromPath(parts[3]);
       if (id === undefined) throw notFound();
-      const action = parts[4];
+      // Actions: stop, resume, attention/ack (the only two-part one).
+      const action = parts.length === 6 ? (parts[4] === 'attention' && parts[5] === 'ack' ? 'attention/ack' : undefined) : parts[4];
+      if (parts.length === 6 && action === undefined) throw notFound();
       if (action === undefined) {
         if (method === 'GET') return sendJson(res, 200, { session: sessions.view(id) });
         if (method === 'DELETE') {
@@ -277,12 +352,126 @@ export class CoordinatorServer {
         if (patch === undefined) throw new HttpError(400, 'bad_request', 'expected one or more of {name, colour, groupId}');
         return sendJson(res, 200, { session: sessions.patch(id, patch) });
       }
-      if (method !== 'POST' || (action !== 'stop' && action !== 'resume')) throw notFound();
+      if (method !== 'POST' || (action !== 'stop' && action !== 'resume' && action !== 'attention/ack')) throw notFound();
       await readJsonBody(req);
+      if (action === 'attention/ack') {
+        sessions.acknowledge(id);
+        return sendJson(res, 200, { session: sessions.view(id) });
+      }
       return sendJson(res, 200, { session: action === 'stop' ? await sessions.stop(id) : await sessions.resume(id) });
     } catch (error) {
       if (error instanceof SessionError) throw new HttpError(SESSION_ERRORS[error.code], error.code, error.message);
       throw error;
+    }
+  }
+
+  /**
+   * `GET /api/sessions/:id/terminal?offset=<n>` upgrades (section 5.4). Checked before the upgrade: our Host, our
+   * Origin, the subprotocol, the offset and the unauthenticated cap. Nothing about the session is looked at until
+   * the first frame carries a valid credential.
+   */
+  #upgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
+    const refuse = (status: number, reason: string) => {
+      socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      socket.destroy();
+    };
+    socket.on('error', () => socket.destroy());
+    if (!isAllowedHost(req.headers.host, this.#port)) return refuse(421, 'Misdirected Request');
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const parts = url.pathname.split('/'); // ['', 'api', 'sessions', id, 'terminal']
+    const id = parts.length === 5 && parts[1] === 'api' && parts[2] === 'sessions' && parts[4] === 'terminal' ? sessionIdFromPath(parts[3]) : undefined;
+    if (id === undefined || this.#terminals === undefined) return refuse(404, 'Not Found');
+    if (!isOwnOrigin(req.headers.origin, this.#origins)) return refuse(403, 'Forbidden');
+    const protocols = (req.headers['sec-websocket-protocol'] ?? '').split(',').map((p) => p.trim());
+    if (!protocols.includes(TERMINAL_SUBPROTOCOL)) return refuse(400, 'Bad Request');
+    const offset = parseResumeOffset(url.searchParams.get('offset'));
+    if (offset === undefined || [...url.searchParams.keys()].some((k) => k !== 'offset')) return refuse(400, 'Bad Request');
+    if (this.#unauthenticated >= TERMINAL_WS_LIMITS.maxUnauthenticated) {
+      this.#log('terminal: refused an upgrade, too many sockets waiting to authenticate');
+      return refuse(503, 'Service Unavailable');
+    }
+    socket.setTimeout(0);
+    this.#wss.handleUpgrade(req, socket, head, (ws) => this.#authenticate(ws, id, offset.offset));
+  }
+
+  #authenticate(ws: WebSocket, id: string, offset: number | null): void {
+    this.#unauthenticated++;
+    let waiting = true;
+    const done = () => {
+      if (!waiting) return;
+      waiting = false;
+      this.#unauthenticated--;
+      clearTimeout(timer);
+    };
+    const timer = setTimeout(() => {
+      done();
+      ws.close(TERMINAL_CLOSE.policy, 'authenticate first');
+    }, this.#limits.terminalAuthMs);
+    ws.on('close', done);
+    ws.on('error', () => ws.terminate());
+    ws.once('message', (data, isBinary) => {
+      done();
+      const auth = isBinary ? undefined : parseTerminalAuthFrame(String(data));
+      if (auth === undefined || !auth.ok || !this.#options.credentials.verify(auth.credential)) return ws.close(TERMINAL_CLOSE.policy, 'a dashboard credential is required');
+      this.#sockets.set(ws, auth.credential);
+      ws.on('close', () => this.#sockets.delete(ws));
+      this.#terminals!.open(id, ws, offset).catch((error: unknown) => {
+        this.#log(`terminal: ${error instanceof Error ? error.message : String(error)}`);
+        ws.close(TERMINAL_CLOSE.restart, 'internal error');
+      });
+    });
+  }
+
+  #inbox(): InboxManager {
+    const inbox = this.#options.inbox;
+    if (inbox === undefined) throw new HttpError(503, 'host_unavailable', 'the inbox is not available');
+    return inbox;
+  }
+
+  /**
+   * `POST /api/hooks/:sessionId` (section 5.5): from `notify`, never a browser, so any Origin is refused. The
+   * hook token is checked against that session's in constant time; an unknown session and a wrong token get the
+   * same 401. A valid event is answered 204.
+   */
+  async #hook(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
+    const parts = pathname.split('/'); // ['', 'api', 'hooks', id, 'challenge'?]
+    const id = parts.length === 4 || (parts.length === 5 && parts[4] === 'challenge') ? sessionIdFromPath(parts[3]) : undefined;
+    if (id === undefined || method !== 'POST') throw new HttpError(404, 'not_found', 'no such hook route');
+    if (req.headers.origin !== undefined) throw new HttpError(403, 'bad_origin', 'hooks come from the agent, never a browser');
+    if (parts.length === 5) {
+      // notify asks first and sends its token only if the answer proves this is its coordinator.
+      const challenge = parseHookChallenge(await readJsonBody(req));
+      if (challenge === undefined || this.#options.hookTokens === undefined) throw new HttpError(400, 'bad_request', 'expected {nonce}');
+      if (!this.#challengeRates.hook.take(id)) throw new HttpError(429, 'too_many_requests', 'too many challenges; try again shortly');
+      return sendJson(res, 200, { proof: this.#options.hookTokens.proof(id, challenge.nonce, this.#port) });
+    }
+    const token = bearerToken(req.headers.authorization, CREDENTIAL_PATTERN);
+    const text = await readBodyText(req);
+    const parsed = parseHookIngress(text);
+    const sessions = this.#options.sessions;
+    if (token === undefined || sessions === undefined) throw new HttpError(401, 'unauthorized', 'a hook token is required');
+    if (!parsed.ok) {
+      if (parsed.reason === 'too_large') throw new HttpError(413, 'too_large', 'hook bodies are at most 64 KiB');
+      throw new HttpError(parsed.reason === 'unsupported_version' ? 422 : 400, parsed.reason, 'the hook body is not a valid hook event');
+    }
+    if (!sessions.hook(id, token, parsed.body)) throw new HttpError(401, 'unauthorized', 'the hook token is not valid for this session');
+    res.writeHead(204, BASE_HEADERS);
+    res.end();
+  }
+
+  /** `POST /api/inbox/:id/resolve` (v0.1: `acknowledged` for review items, `dismissed` for any). */
+  async #inboxRoutes(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
+    const parts = pathname.split('/'); // ['', 'api', 'inbox', id, 'resolve']
+    if (parts.length !== 5 || parts[4] !== 'resolve' || method !== 'POST' || !isInboxItemId(parts[3])) throw new HttpError(404, 'not_found', 'no such inbox route');
+    this.#requireCredential(req);
+    this.#requireOwnOrigin(req);
+    const request = parseResolveRequest(await readJsonBody(req));
+    if (request === undefined) throw new HttpError(400, 'bad_request', 'expected {outcome: "acknowledged" | "dismissed"}');
+    try {
+      return sendJson(res, 200, { item: this.#inbox().resolve(parts[3]!, request) });
+    } catch (error) {
+      if (!(error instanceof InboxError)) throw error;
+      throw new HttpError(error.code === 'not_found' ? 404 : 409, error.code, error.message);
     }
   }
 
@@ -338,6 +527,7 @@ export class CoordinatorServer {
 
   /** Closes event streams whose credential has expired or been revoked. */
   #recheckStreams(): void {
+    for (const [ws, credential] of this.#sockets) if (!this.#options.credentials.isValid(credential)) ws.close(TERMINAL_CLOSE.policy, 'signed out: the credential expired or was revoked');
     for (const [res, credential] of this.#streams) if (!this.#options.credentials.isValid(credential)) res.destroy();
   }
 

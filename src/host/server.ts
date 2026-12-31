@@ -28,6 +28,7 @@ import {
   type HostSessionInfo,
 } from '../protocol/index.ts';
 import { leadsOwnGroup } from '../platform/process.ts';
+import { firstUnsafeBatchArgument, isBatchFile } from '../protocol/argv.ts';
 import { BackendUnavailableError, type BackendProcess, type HostBackend } from './backend.ts';
 import { RingBuffer } from './ring.ts';
 
@@ -385,6 +386,12 @@ export class HostServer {
     const running = [...this.#sessions.values()].filter((s) => s.info.running).length;
     if (running >= this.#options.maxSessions) throw new RequestError('too_many_sessions', `at most ${this.#options.maxSessions} sessions`);
     const [file, ...args] = request.argv;
+    // Defence in depth (section 10): the adapter resolves npm shims and refuses unsafe arguments itself, but a
+    // batch file on Windows runs through cmd.exe, which re-parses its arguments, so the host refuses them too.
+    if (this.#options.platform === 'win32' && isBatchFile(file!)) {
+      const bad = firstUnsafeBatchArgument(args);
+      if (bad !== undefined) throw new RequestError('spawn_failed', 'an argument of a .cmd or .bat file contains a cmd.exe metacharacter (% " ! ^ & | < > or a newline)');
+    }
     let proc: BackendProcess;
     try {
       proc = this.#options.backend.spawn({ file: file!, args, cwd: request.cwd, env: request.env, cols: request.cols, rows: request.rows });

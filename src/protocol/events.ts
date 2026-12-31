@@ -91,3 +91,25 @@ export function parseLastEventId(header: string | undefined): { instanceId: stri
   const id = Number(match[2]);
   return Number.isSafeInteger(id) ? { instanceId: match[1]!, id } : undefined;
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Hook challenge (section 5.5): `notify` sends its token only to a listener that proves it is our coordinator.
+
+export const HOOK_CHALLENGE_PROTOCOL = 'agent-hangar/hook/v1';
+export const HOOK_NONCE_PATTERN = /^[A-Za-z0-9_-]{22,64}$/;
+export const HOOK_PROOF_PATTERN = /^[0-9a-f]{64}$/;
+
+/**
+ * What the coordinator signs for `POST /api/hooks/:id/challenge`: HMAC-SHA256 keyed by the SHA-256 of the
+ * session's hook token (the coordinator keeps only that hash; a listener without it can't answer). The session,
+ * the hook's nonce and the port the coordinator itself listens on are bound in, so a squatter on another port
+ * can't relay the real coordinator's answer.
+ */
+export function hookProofInput(sessionId: string, nonce: string, port: number): string {
+  return `${HOOK_CHALLENGE_PROTOCOL}\0${sessionId}\0${nonce}\0${port}`;
+}
+
+export function parseHookChallenge(body: unknown): { nonce: string } | undefined {
+  if (!isRecord(body) || Object.keys(body).length !== 1 || typeof body['nonce'] !== 'string' || !HOOK_NONCE_PATTERN.test(body['nonce'])) return undefined;
+  return { nonce: body['nonce'] };
+}

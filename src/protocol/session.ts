@@ -60,6 +60,8 @@ export interface SessionRecord {
   status: SessionStatus;
   createdAt: string;
   recreatedFromId?: string;
+  /** This run sent no hook within the silence limit (cleared by the first hook, and by a new run). */
+  hooksSilent?: true;
   hostTarget?: HostTarget;
   conversationRef?: ConversationRef;
   exit?: SessionExit;
@@ -78,13 +80,17 @@ export interface SessionView {
   colour: SessionColour | null;
   resumable: boolean;
   exitCode: number | null;
+  /** The signal that ended it (e.g. `SIGKILL`), when one did. */
+  exitSignal: string | null;
+  /** No hook has arrived since it started, past the silence limit: its status can't be trusted (section 6.1). */
+  hooksSilent: boolean;
   createdAt: string;
   recreatedFromId: string | null;
 }
 
 export const SESSION_VIEW_FIELDS = [
-  'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'colour', 'resumable', 'exitCode', 'createdAt',
-  'recreatedFromId',
+  'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'colour', 'resumable', 'exitCode', 'exitSignal',
+  'hooksSilent', 'createdAt', 'recreatedFromId',
 ] as const satisfies readonly (keyof SessionView)[];
 
 /**
@@ -103,6 +109,8 @@ export function projectSessionView(record: SessionRecord, attention: SessionAtte
     colour: record.colour ?? null,
     resumable: record.conversationRef !== undefined && record.status !== 'running' && record.status !== 'starting',
     exitCode: typeof record.exit?.code === 'number' ? record.exit.code : null,
+    exitSignal: typeof record.exit?.signal === 'string' ? record.exit.signal : null,
+    hooksSilent: record.hooksSilent === true && (record.status === 'running' || record.status === 'starting'),
     createdAt: record.createdAt,
     recreatedFromId: record.recreatedFromId ?? null,
   };

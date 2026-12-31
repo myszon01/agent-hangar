@@ -14,21 +14,24 @@
  */
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { constants as osConstants } from 'node:os';
-import { mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { constants as osConstants, homedir } from 'node:os';
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
-import type { AgentAdapters } from '../agents/adapter.ts';
+import { fileURLToPath } from 'node:url';
+import { LaunchRefusedError, type AgentAdapters, type LaunchSpec } from '../agents/adapter.ts';
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
-import { removeVersionRef } from '../platform/versions.ts';
+import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
 import { TERMINAL_SIZE, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
 import { bucketKeyFor, checkRevision, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
 import type { HostSessionInfo } from '../protocol/host.ts';
 import { makeId } from '../protocol/ids.ts';
-import { deriveSessionAttention } from '../protocol/inbox.ts';
 import { defaultSessionName, projectSessionView, type ConversationRef, type SessionRecord, type SessionView } from '../protocol/session.ts';
 import { STORAGE_LIMITS, fitSessionRecords, loadGroupsFile, loadSessionsFile, serializeStoredFile, type LoadResult } from '../protocol/storage.ts';
+import type { HookTokens } from './auth.ts';
 import type { EventLog } from './events.ts';
+import type { InboxManager } from './inbox.ts';
+import type { HookIngress } from '../protocol/events.ts';
 import { CURRENT_HOST_MAJOR, HostUnavailableError, recordRef, type ConnectedHost, type HostLink } from './hosts.ts';
 
 export class SessionError extends Error {
@@ -39,6 +42,10 @@ export class SessionError extends Error {
     this.code = code;
   }
 }
+
+export type TerminalTarget =
+  | { running: true; hostId: string; host: ConnectedHost }
+  | { running: false; exit: { code: number | null; signal: string | null } };
 
 /** A session the host runs that no record claims (section 4.1): shown, adoptable later, never killed. */
 export interface UnknownSession {
@@ -52,6 +59,12 @@ export interface SessionManagerOptions {
   paths: HangarPaths;
   events: EventLog;
   hosts: HostLink;
+  inbox: InboxManager;
+  hookTokens: HookTokens;
+  /** The coordinator's own URL for hooks (`http://127.0.0.1:<port>/`), once it listens. */
+  hookUrl: () => string | undefined;
+  /** A session that sends no hook this long after it starts gets a `hooks_silent` warning (section 14). */
+  hookSilenceMs?: number;
   adapters: AgentAdapters;
   maxSessions: number;
   log: (line: string) => void;
@@ -77,18 +90,33 @@ export function gitCommonDir(cwd: string): Promise<string | undefined> {
   });
 }
 
+const OWN_NOTIFY = ((): string => {
+  const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'cli');
+  return ['notify.js', 'notify.ts'].map((name) => path.join(dir, name)).find((file) => existsSync(file)) ?? path.join(dir, 'notify.js');
+})();
+
 const SIGNAL_NAMES = new Map<number, string>(Object.entries(osConstants.signals).map(([name, n]) => [n, name]));
 
 /**
- * Windows UNC and device paths (`\\server\share`, `\\?\…`, `\\.\…`, and the same with forward slashes) are refused
- * before anything touches them (L7): resolving one can reach the network or a device.
+ * On Windows only a drive-letter path (`C:\…` or `C:/…`) is accepted as a cwd, checked before any file system
+ * call (L7). It is an allowlist: UNC paths (`\\server\share`, `//server`), the device and NT namespaces
+ * (`\\?\`, `\\.\`, `\??\UNC\…`) and drive-relative paths (`C:foo`) are all refused, since resolving a network
+ * path can contact the host (and offer it NTLM credentials) before any later check runs.
  */
-export function isUncOrDevicePath(cwd: string, platform: NodeJS.Platform = process.platform): boolean {
-  return platform === 'win32' && /^[\\/]{2}/.test(cwd);
+export function isRefusedWindowsCwd(cwd: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(cwd);
 }
 
-function canonicalDirectory(cwd: string): string {
-  if (isUncOrDevicePath(cwd)) throw new SessionError('cwd_not_found', 'network (UNC) and device paths are not supported as a working directory');
+/** `~` and `~/x` (or `~\\x`) are the user's home; `~other` is not expanded (it stays relative, and is refused). */
+export function expandHome(cwd: string, home: string = homedir()): string {
+  if (cwd === '~') return home;
+  if (cwd.startsWith('~/') || cwd.startsWith('~\\')) return path.join(home, cwd.slice(2));
+  return cwd;
+}
+
+function canonicalDirectory(requested: string): string {
+  const cwd = expandHome(requested);
+  if (isRefusedWindowsCwd(cwd)) throw new SessionError('cwd_not_found', 'on Windows the working directory must be on a drive, like C:\\work; network and device paths are not supported');
   if (!path.isAbsolute(cwd)) throw new SessionError('cwd_not_found', 'the working directory must be an absolute path');
   let real: string;
   try {
@@ -96,32 +124,47 @@ function canonicalDirectory(cwd: string): string {
   } catch {
     throw new SessionError('cwd_not_found', `${cwd} does not exist`);
   }
-  if (isUncOrDevicePath(real)) throw new SessionError('cwd_not_found', `${cwd} is on a network share; that is not supported as a working directory`);
+  if (isRefusedWindowsCwd(real)) throw new SessionError('cwd_not_found', `${cwd} is on a network share; that is not supported as a working directory`);
   if (!statSync(real).isDirectory()) throw new SessionError('cwd_not_found', `${cwd} is not a directory`);
   return real;
 }
 
-function readStored<T>(file: string, load: (raw: string) => LoadResult<T>, log: (line: string) => void): T | undefined {
+/** A stored file that could not be restored: kept as `backup` (or left in place if that failed). */
+export interface RestoreWarning {
+  code: 'not_restored';
+  file: string;
+  reason: string;
+  backup?: string;
+}
+
+function readStored<T>(file: string, load: (raw: string) => LoadResult<T>, log: (line: string) => void, warn: (w: RestoreWarning) => void): T | undefined {
   const read = readFileBounded(file, STORAGE_LIMITS.maxFileBytes);
   if (!read.ok) {
     if (read.reason === 'missing') return undefined;
-    return backUp(file, read.reason, log);
+    return backUp(file, read.reason, log, warn);
   }
   const loaded = load(read.text);
-  if (!loaded.ok) return backUp(file, loaded.reason, log);
+  if (!loaded.ok) return backUp(file, loaded.reason, log, warn);
   if (loaded.dropped > 0) log(`${path.basename(file)}: dropped ${loaded.dropped} entr${loaded.dropped === 1 ? 'y' : 'ies'} that did not validate`);
   return loaded.value;
 }
 
-function backUp(file: string, reason: string, log: (line: string) => void): undefined {
+function backUp(file: string, reason: string, log: (line: string) => void, warn: (w: RestoreWarning) => void): undefined {
   const backup = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
   try {
     renameSync(file, backup);
-    log(`${path.basename(file)} could not be loaded (${reason}); kept it as ${path.basename(backup)} and started empty`);
+    log(`WARNING: ${path.basename(file)} could not be loaded (${reason}); kept it as ${backup} and started empty`);
+    warn({ code: 'not_restored', file, reason, backup });
   } catch {
-    log(`${path.basename(file)} could not be loaded (${reason}) or backed up; starting empty`);
+    log(`WARNING: ${path.basename(file)} could not be loaded (${reason}) or backed up; starting empty`);
+    warn({ code: 'not_restored', file, reason });
   }
   return undefined;
+}
+
+function describeLimit(over: { count: boolean; bytes: boolean }): string {
+  const limits = [over.count && `${STORAGE_LIMITS.maxSessions} records`, over.bytes && `${STORAGE_LIMITS.maxSessionsWriteBytes / (1024 * 1024)} MiB`].filter(Boolean);
+  return `its limit of ${limits.join(' and ')}`;
 }
 
 interface Live {
@@ -138,11 +181,18 @@ export class SessionManager {
   readonly #live = new Map<string, Live>();
   /** hostId → session id, for the sessions the current host runs. */
   readonly #byHostId = new Map<string, string>();
+  /**
+   * Exits for host IDs no record claims yet. The host can send a spawn's reply and, if the agent quits at once,
+   * its exit in the same socket read; the exit is then handled before the spawn's await resumes. Kept briefly
+   * and replayed once the spawn has claimed the ID.
+   */
+  readonly #earlyExits = new Map<string, { exitCode: number; signal: number | undefined; at: number }>();
   /** Launches between their checks and their record: they count toward the session cap. */
   #launching = 0;
   /** Sessions being resumed right now: adoption leaves them alone, and Stop, Resume and Remove refuse them. */
   readonly #resuming = new Set<string>();
   #unknown: UnknownSession[] = [];
+  readonly #warnings: RestoreWarning[] = [];
   #groups: GroupModel = EMPTY_GROUP_MODEL;
   #writing: Promise<void> = Promise.resolve();
   #dirty = { sessions: false, groups: false };
@@ -165,15 +215,16 @@ export class SessionManager {
 
   /** Reads sessions.json and groups.json; a file that doesn't load is kept as a `.corrupt-` backup. */
   load(): void {
-    const sessions = readStored(this.#sessionsFile, loadSessionsFile, this.#o.log);
+    const warn = (w: RestoreWarning) => this.#warnings.push(w);
+    const sessions = readStored(this.#sessionsFile, loadSessionsFile, this.#o.log, warn);
     const loaded = sessions?.sessions ?? [];
     const fitted = fitSessionRecords(loaded);
     if (fitted.evicted.length > 0) {
-      this.#o.log(`sessions.json held ${loaded.length} sessions; forgot the ${fitted.evicted.length} oldest ended one(s) to stay within ${STORAGE_LIMITS.maxSessions}`);
+      this.#o.log(`sessions.json held ${loaded.length} sessions; forgot the ${fitted.evicted.length} oldest ended one(s) to stay within ${describeLimit(fitted.over)}`);
     }
     for (const record of fitted.kept) this.#records.set(record.id, record);
     for (const record of fitted.evicted) void this.#dropFiles(record.id);
-    const groups = readStored(this.#groupsFile, loadGroupsFile, this.#o.log);
+    const groups = readStored(this.#groupsFile, loadGroupsFile, this.#o.log, warn);
     if (groups !== undefined) this.#groups = { revision: groups.revision, groups: groups.groups, collapsedBuckets: groups.collapsedBuckets };
   }
 
@@ -181,7 +232,7 @@ export class SessionManager {
   // Views
 
   #view(record: SessionRecord): SessionView {
-    return projectSessionView(record, deriveSessionAttention([], 'unknown'), effectiveGroupId(record, this.#groups));
+    return projectSessionView(record, this.#o.inbox.attention(record.id), effectiveGroupId(record, this.#groups));
   }
 
   views(): SessionView[] {
@@ -200,8 +251,27 @@ export class SessionManager {
     return layoutGroups([...this.#records.values()], this.#groups);
   }
 
+  /** Files that could not be restored at start, for the dashboard to report (in /api/state). */
+  get warnings(): readonly RestoreWarning[] {
+    return this.#warnings;
+  }
+
   get unknownSessions(): readonly UnknownSession[] {
     return this.#unknown;
+  }
+
+  /**
+   * Where a terminal viewer attaches (section 5.4): the host session of a running session, or how it ended.
+   * Undefined for an unknown session.
+   */
+  terminalTarget(id: string): TerminalTarget | undefined {
+    const record = this.#records.get(id);
+    if (record === undefined) return undefined;
+    const host = this.#o.hosts.current;
+    if ((record.status === 'running' || record.status === 'starting') && record.hostTarget !== undefined && host !== undefined && this.#byHostId.get(record.hostTarget.hostId) === id) {
+      return { running: true, hostId: record.hostTarget.hostId, host };
+    }
+    return { running: false, exit: { code: record.exit?.code ?? null, signal: record.exit?.signal ?? null } };
   }
 
   /** The record, for the coordinator's own use (hook ingress, resume): never sent to the browser. */
@@ -253,6 +323,7 @@ export class SessionManager {
       await this.#spawn(record, undefined, request.cols, request.rows);
     } catch (error) {
       rmSync(path.join(this.#o.paths.state, 'sessions', record.id), { recursive: true, force: true });
+      this.#o.hookTokens.revoke(record.id);
       throw error;
     }
     this.#records.set(record.id, record);
@@ -275,10 +346,29 @@ export class SessionManager {
     }
     const sessionDir = path.join(this.#o.paths.state, 'sessions', record.id);
     mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
-    const spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, ...(resume !== undefined && { resume }) });
+    let spec: LaunchSpec;
+    try {
+      spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, notifyCommand: this.#notifyCommand(host.info.versionId), ...(resume !== undefined && { resume }) });
+    } catch (error) {
+      if (error instanceof LaunchRefusedError) throw new SessionError(resume !== undefined ? 'not_resumable' : 'launch_refused', error.message);
+      throw error;
+    }
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(this.#env())) if (value !== undefined && !key.startsWith('AGENT_HANGAR_')) env[key] = value;
     Object.assign(env, spec.env, { AGENT_HANGAR_SESSION_ID: record.id });
+    // Each spawn gets its own hook token; the previous spawn's stops working.
+    const hookUrl = this.#o.hookUrl();
+    // AGENT_HANGAR_DISCOVERY lets the hook follow a coordinator that came back on another port (section 6.2).
+    if (hookUrl !== undefined) {
+      Object.assign(env, {
+        AGENT_HANGAR_URL: hookUrl,
+        AGENT_HANGAR_DISCOVERY: path.join(this.#o.paths.state, 'coordinator.json'),
+        AGENT_HANGAR_HOOK_TOKEN: this.#o.hookTokens.issue(record.id),
+      });
+    }
+    // Before the spawn: the new agent's first hook may arrive before the host answers.
+    this.#o.inbox.restarted(record.id);
+    delete record.hooksSilent;
     let info: HostSessionInfo;
     try {
       info = await host.client.spawn({ argv: spec.argv, cwd: record.cwd, env, cols, rows });
@@ -287,11 +377,74 @@ export class SessionManager {
     }
     record.hostTarget = { backend: 'pty', hostId: info.hostId, hostMajor: CURRENT_HOST_MAJOR };
     record.status = 'running';
+    this.#watchHooks(record.id, info.hostId);
     delete record.exit;
     this.#byHostId.set(info.hostId, record.id);
     this.#track(record.id);
+    const early = this.#earlyExits.get(info.hostId);
+    if (early !== undefined) {
+      this.#earlyExits.delete(info.hostId);
+      // After the caller has registered the record (its continuation runs before this).
+      setImmediate(() => this.onExit(info.hostId, early.exitCode, early.signal));
+    }
     // Not awaited: the caller registers the record synchronously after this returns, before any exit event.
     void recordRef(this.#o.paths, host.info.versionId, `session:${record.id}`, this.#o.log);
+  }
+
+  /**
+   * `notify` from the copy the host runs, so the hooks of this session keep working through an upgrade or a
+   * cache clean (section 6.2); this coordinator's own script when the host runs no installed copy.
+   */
+  #notifyCommand(versionId: string): string[] {
+    return [process.execPath, copyNotifyEntry(this.#o.paths, versionId) ?? OWN_NOTIFY];
+  }
+
+  /** Hook liveness: a session with no hook soon after it starts may have broken hooks (it stays `unknown`). */
+  #watchHooks(id: string, hostId: string): void {
+    const timer = setTimeout(() => {
+      const record = this.#records.get(id);
+      if (record?.status !== 'running' || record.hostTarget?.hostId !== hostId || this.#o.inbox.hasLifecycle(id)) return;
+      this.#o.log(`session ${id} sent no hook within ${Math.round(this.#silenceMs / 1000)} s; its hooks may be broken, so its status is unknown`);
+      record.hooksSilent = true;
+      this.#persistSessions();
+      this.#o.events.publish('warning', { code: 'hooks_silent', sessionId: id });
+      this.#o.events.publish('session.updated', { session: this.#view(record) });
+    }, this.#silenceMs);
+    timer.unref();
+  }
+
+  get #silenceMs(): number {
+    return this.#o.hookSilenceMs ?? 30_000;
+  }
+
+  /**
+   * A hook event (section 5.5), already validated as an ingress body. Returns false, changing nothing, unless
+   * the token is this session's and the agent matches; the caller answers 401 either way, so an unknown session
+   * and a wrong token look the same.
+   */
+  hook(id: string, token: string, ingress: HookIngress): boolean {
+    if (!this.#o.hookTokens.check(id, token)) return false;
+    const record = this.#records.get(id);
+    if (record === undefined || record.kind !== ingress.agent) return false;
+    // Only a live agent reports. After an exit the token is revoked too; this covers a hook still in flight.
+    if (record.status !== 'running' && record.status !== 'starting') return false;
+    if (record.hooksSilent === true) {
+      delete record.hooksSilent;
+      this.#persistSessions();
+      this.#o.events.publish('session.updated', { session: this.#view(record) });
+    }
+    const adapter = this.#o.adapters.get(record.kind);
+    const result = adapter?.parseHook?.(ingress.event, ingress.payload);
+    if (result === undefined) return true;
+    if (result.conversation !== undefined) this.setConversationRef(id, result.conversation);
+    this.#o.inbox.apply(id, result.signals);
+    return true;
+  }
+
+  /** Selecting a session (or Done) accepts its Ready-for-review item. */
+  acknowledge(id: string): void {
+    this.#record(id);
+    this.#o.inbox.acknowledge(id);
   }
 
   #track(id: string): Live {
@@ -369,6 +522,8 @@ export class SessionManager {
     this.#records.delete(id);
     this.#live.delete(id);
     if (record.hostTarget !== undefined) this.#byHostId.delete(record.hostTarget.hostId);
+    this.#o.inbox.removeSession(id);
+    this.#o.hookTokens.revoke(id);
     await this.#dropFiles(id);
     this.#persistSessions();
     this.#o.events.publish('session.removed', { id });
@@ -427,6 +582,9 @@ export class SessionManager {
     const id = this.#byHostId.get(hostId);
     if (id === undefined) {
       this.#unknown = this.#unknown.map((u) => (u.hostId === hostId ? { ...u, running: false } : u));
+      const now = this.#now();
+      for (const [key, e] of this.#earlyExits) if (now - e.at > 60_000 || this.#earlyExits.size >= 256) this.#earlyExits.delete(key);
+      this.#earlyExits.set(hostId, { exitCode, signal, at: now });
       return;
     }
     const record = this.#records.get(id);
@@ -439,6 +597,8 @@ export class SessionManager {
     const signalName = signal !== undefined && signal !== 0 ? SIGNAL_NAMES.get(signal) : undefined;
     record.status = stopRequested || (exitCode === 0 && signalName === undefined) ? 'exited' : 'crashed';
     record.exit = { code: exitCode, ...(signalName !== undefined && { signal: signalName }) };
+    this.#o.hookTokens.revoke(record.id);
+    delete record.hooksSilent;
     const live = this.#live.get(record.id);
     this.#live.delete(record.id);
     live?.onExit?.();
@@ -469,14 +629,20 @@ export class SessionManager {
     host.client.on('exit', ({ hostId, exitCode, signal }) => this.onExit(hostId, exitCode, signal));
     const snapshot = [...this.#records.values()]
       .filter((r) => !this.#resuming.has(r.id))
-      .map((record) => ({ record, target: record.hostTarget }));
+      .map((record) => ({ record, target: record.hostTarget, exit: record.exit }));
     const listed = await host.client.list();
     const byHostId = new Map(listed.map((s) => [s.hostId, s]));
     const claimed = new Set<string>();
     const referenced: string[] = [];
-    for (const { record, target } of snapshot) {
+    for (const { record, target, exit } of snapshot) {
       // Removed, resumed or relaunched since the snapshot: what the list says about it is out of date.
       if (this.#records.get(record.id) !== record || record.hostTarget !== target || this.#resuming.has(record.id)) continue;
+      // Its exit was recorded while the list was on its way (it can arrive in the same socket read as the
+      // reply, and is handled first): the list's "running" is older than that.
+      if (record.exit !== exit && target !== undefined) {
+        claimed.add(target.hostId);
+        continue;
+      }
       if (target === undefined || target.hostMajor !== CURRENT_HOST_MAJOR) continue;
       const info = byHostId.get(target.hostId);
       if (info === undefined) {
@@ -491,6 +657,16 @@ export class SessionManager {
       }
       claimed.add(target.hostId);
       this.#byHostId.set(target.hostId, record.id);
+      // An exit that came before this list's reply, for a host ID nothing had claimed yet (after a restart).
+      const early = this.#earlyExits.get(target.hostId);
+      if (early !== undefined) {
+        this.#earlyExits.delete(target.hostId);
+        if (record.status === 'running' || record.status === 'lost' || record.status === 'starting') {
+          this.#recordExit(record, early.exitCode, early.signal, this.#live.get(record.id)?.stopRequested === true);
+        }
+        this.#forget(target.hostId, host);
+        continue;
+      }
       if (info.running) {
         if (record.status !== 'running') {
           record.status = 'running';
@@ -551,9 +727,11 @@ export class SessionManager {
       this.#records.delete(record.id);
       this.#live.delete(record.id);
       this.#o.events.publish('session.removed', { id: record.id });
+      this.#o.inbox.removeSession(record.id);
+      this.#o.hookTokens.revoke(record.id);
       await this.#dropFiles(record.id);
     }
-    if (fitted.evicted.length > 0) this.#o.log(`forgot ${fitted.evicted.length} old ended session(s) to keep sessions.json within its limits`);
+    if (fitted.evicted.length > 0) this.#o.log(`forgot ${fitted.evicted.length} old ended session(s) to keep sessions.json within ${describeLimit(fitted.over)}`);
   }
 
   /** Resolves once everything changed so far is on disk. */

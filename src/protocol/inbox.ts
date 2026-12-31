@@ -12,7 +12,11 @@ export type InboxKind = (typeof INBOX_KINDS)[number];
 /** Kinds that hooks can create in v0.1; the last two are reserved for the v0.2 gateway and v0.3 plan board. */
 export const V01_INBOX_KINDS: readonly InboxKind[] = ['permission', 'question', 'review', 'error'];
 
-export const RESOLUTION_OUTCOMES = ['allowed', 'denied', 'answered', 'accepted', 'changes-requested', 'dismissed', 'superseded'] as const;
+/**
+ * `acknowledged`: seen (a review item marked Done, viewed, or the user carried on in the terminal). `accepted` is
+ * kept for an explicit accept on the v0.3 Review screen, with its evidence; v0.1 never records it.
+ */
+export const RESOLUTION_OUTCOMES = ['allowed', 'denied', 'answered', 'accepted', 'acknowledged', 'changes-requested', 'dismissed', 'superseded'] as const;
 export type ResolutionOutcome = (typeof RESOLUTION_OUTCOMES)[number];
 export const RESOLVED_VIA = ['desktop', 'phone', 'terminal', 'agent'] as const;
 export type ResolvedVia = (typeof RESOLVED_VIA)[number];
@@ -283,7 +287,7 @@ export function applySignal(
       supersedeWaiting(['permission', 'question']);
       // The user carried on in the terminal: that accepts the finished turn (6.1).
       items.forEach((item, i) => {
-        if (isOpen(item) && item.kind === 'review') update(i, resolve(item, 'accepted', 'terminal', LOCAL_OWNER, ctx.now));
+        if (isOpen(item) && item.kind === 'review') update(i, resolve(item, 'acknowledged', 'terminal', LOCAL_OWNER, ctx.now));
       });
       break;
     case 'tool-started':
@@ -302,6 +306,8 @@ export function applySignal(
     }
     case 'permission':
     case 'question':
+      // The agent is waiting, not working: dismissing the item leaves it Idle, never "Running".
+      lifecycle = 'idle';
       addItem(signal.type, signal, 'hook');
       break;
     case 'turn-finished':
@@ -354,7 +360,7 @@ export function acknowledgeReview(state: SessionInboxState, principal: string, n
   const updated: InboxItem[] = [];
   const items = state.items.map((item) => {
     if (!isOpen(item) || item.kind !== 'review') return item;
-    const next = resolve(item, 'accepted', 'desktop', principal, now);
+    const next = resolve(item, 'acknowledged', 'desktop', principal, now);
     updated.push(next);
     return next;
   });
@@ -362,7 +368,7 @@ export function acknowledgeReview(state: SessionInboxState, principal: string, n
 }
 
 /** The outcomes `POST /api/inbox/:id/resolve` accepts in v0.1 (deciding from Hangar is the 6.9 seam). */
-export const V01_RESOLVE_OUTCOMES = ['accepted', 'dismissed'] as const;
+export const V01_RESOLVE_OUTCOMES = ['acknowledged', 'dismissed'] as const;
 export type ResolveRequest = { outcome: (typeof V01_RESOLVE_OUTCOMES)[number] };
 
 export function parseResolveRequest(body: unknown): ResolveRequest | undefined {
@@ -370,12 +376,12 @@ export function parseResolveRequest(body: unknown): ResolveRequest | undefined {
   const keys = Object.keys(body);
   if (keys.length !== 1 || keys[0] !== 'outcome') return undefined;
   const outcome = body.outcome;
-  return outcome === 'accepted' || outcome === 'dismissed' ? { outcome } : undefined;
+  return outcome === 'acknowledged' || outcome === 'dismissed' ? { outcome } : undefined;
 }
 
 export type ResolveError = 'not_found' | 'already_resolved' | 'outcome_not_allowed' | 'expired';
 
-/** Resolves one item by ID from the dashboard. `accepted` applies only to review items. */
+/** Resolves one item by ID from the dashboard. `acknowledged` applies only to review items. */
 export function resolveItem(
   state: SessionInboxState,
   itemId: string,
@@ -389,7 +395,7 @@ export function resolveItem(
   if (!isOpen(item)) return { ok: false, error: 'already_resolved' };
   // Reserved kinds (decide, connector-write) are resolved only by their own flows (6.9, v0.2), never here.
   if (!V01_INBOX_KINDS.includes(item.kind)) return { ok: false, error: 'outcome_not_allowed' };
-  if (request.outcome === 'accepted' && item.kind !== 'review') return { ok: false, error: 'outcome_not_allowed' };
+  if (request.outcome === 'acknowledged' && item.kind !== 'review') return { ok: false, error: 'outcome_not_allowed' };
   // expiresAt is set by the v0.2 remote flows; v0.1 items have none.
   if (item.expiresAt !== undefined && now > Date.parse(item.expiresAt)) return { ok: false, error: 'expired' };
   const next = resolve(item, request.outcome, 'desktop', principal, now);

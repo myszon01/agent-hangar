@@ -112,13 +112,13 @@ describe('installVersion', () => {
 });
 
 describe('packageCopyFiles', () => {
-  it('takes host, platform and protocol, and the PTY module with only this platform binary', async () => {
+  it('takes host, platform, protocol and notify, and the PTY module with only this platform binary', async () => {
     const list = packageCopyFiles({ distRoot: SRC });
     const rel = list.map((f) => f.relative);
     assert.ok(rel.includes('host/entry.ts'));
     assert.ok(rel.includes('protocol/host.ts'));
     assert.ok(rel.includes('platform/ipc.ts'));
-    assert.ok(!rel.some((r) => r.startsWith('cli/')), 'the CLI is not part of a copy');
+    assert.deepEqual(rel.filter((r) => r.startsWith('cli/')), ['cli/notify.ts'], 'of the CLI, a copy holds only notify (the hook command)');
     const pty = 'node_modules/@homebridge/node-pty-prebuilt-multiarch/';
     assert.ok(rel.includes(`${pty}package.json`));
     const binaries = rel.filter((r) => r.startsWith(`${pty}prebuilds/`) || r.startsWith(`${pty}build/`));
