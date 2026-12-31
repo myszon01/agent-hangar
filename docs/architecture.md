@@ -131,9 +131,10 @@ upgrades.
     through a node-pty running `tmux attach` on a grouped session. Never required, never the default.
 - **Ring buffer**: the last N bytes of output per session (default 2 MiB, configurable), each chunk tagged with a
   monotonically increasing byte offset. Used for reconnect ([7](#7-reconnect-and-resync)).
-- **Fallback attention detector**: scans the output stream for BEL outside escape sequences and for
-  OSC 9 / OSC 777 notifications, and reports them as low-confidence signals ([6.7](#67-fallback-bell-and-osc)).
-  It lands with step 7; the host protocol reserves its events.
+- **No meaning in the output**: the host streams bytes and answers one terminal query, DA1, itself
+  ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)). What a bell or a notification means is decided by
+  the coordinator's fallback detector ([6.7](#67-fallback-bell-and-osc)), so a change in it never restarts the
+  process whose restart kills sessions.
 - **Exited sessions** stay in `list` with their exit code and signal, and their ring buffer stays readable,
   until the coordinator sends `forget`. A coordinator that was down when a session ended still learns how it
   ended.
@@ -496,7 +497,23 @@ is from another instance or older than the buffer, the server sends a single `re
   `hello.offset`) is replay, and there, and in every other viewer, the dashboard swallows those queries, so a
   new tab or a reconnect never types old answers into the agent. The tab that launched or resumed the run treats
   it as live from offset 0 and answers as owner, so the agent's startup queries get exactly one answer. A query
-  sent while no viewer is attached gets no answer (as in a terminal nobody watches).
+  sent while no viewer is attached gets no answer (as in a terminal nobody watches), except DA1, below.
+- **DA1 is the host's** (step 7b): the primary device attributes query (`CSI c`, `CSI 0 c`) is the one many
+  programs send at start and wait for, a session can start with no tab open (a launch from another tab that is
+  then closed, a resume after a coordinator restart), and a program may wait on it before drawing anything. So
+  the session host answers it, always, with xterm.js's own reply `CSI ? 1 ; 2 c`, as soon as its VT tracker reads
+  it ([7](#7-reconnect-and-resync)); and the dashboard never answers DA1, live or not, owner or not. Every DA1
+  then gets exactly one answer, at once, with no race between a viewer arriving and the host deciding whether to
+  answer. Only DA1 is answered this way: its answer doesn't depend on the screen or on the viewer. DA2, DA3 and
+  the cursor, mode and colour reports stay with the size owner, as above.
+- **Queries in flight at replay-start**: a query the agent sent before a viewer attached is replay to that viewer
+  and isn't answered. An agent still waiting on one when someone opens its terminal keeps waiting (most time out
+  and carry on). That is accepted: answering replayed queries would type a stale answer into the agent whenever
+  it isn't waiting, which is worse, and the one query that is common at start, DA1, the host answers. The
+  boundary is the `hello.offset` of the attach, and what counts is where a query ends: xterm.js acts on its final
+  byte, so a query that starts before `hello.offset` and ends after it is live, and the owner answers it once.
+  On Windows, ConPTY answers or forwards DA1 as it did before 7b; whatever reaches the host gets the host's
+  answer, and no tab adds one.
 - **Other sequences in replay**: replaying a session's output (live or the last output of an ended session)
   re-runs its OSC sequences too. That is accepted: the title is not shown, an OSC 8 link still asks before it
   opens, OSC 52 (clipboard) is not loaded, and an ended session takes no input.
@@ -792,11 +809,18 @@ escape. A test reads the value back with a real TOML parser.
 - **Approval requests never reach `notify`.** Codex 0.180.0 does have lifecycle hooks (`PermissionRequest`,
   `Stop`, …), but they run as shell strings with JSON on stdin, which our argv-only rule excludes. Hooks from the
   user, the project or `-c` also run only once trusted by hash. So approval waits come from the terminal
-  instead. **Step 7b** sets `tui.notifications` to the approval and question events, with `tui.notification_method`
-  set explicitly (`auto` sends a bare BEL to an unrecognised terminal) and `tui.notification_condition="always"`.
-  The coordinator's fallback detector ([6.7](#67-fallback-bell-and-osc)) turns the resulting OSC 9 into an item.
-  Until 7b lands, the launcher says plainly that Hangar shows Codex's finished turns but not its approval
-  requests.
+  instead (step 7b). The adapter passes
+  `-c tui.notifications=["approval-requested","plan-mode-prompt","async-question"]` (the waits;
+  `codex-rs/tui/src/chatwidget/notifications.rs:29-99`), `-c tui.notification_method="osc9"` (`auto` sends a bare
+  BEL to a terminal it doesn't recognise, which Hangar's PTY is; `notifications/mod.rs:19-27`) and
+  `-c tui.notification_condition="always"` (the default, `unfocused`, needs focus reports that the PTY doesn't
+  send; `tui.rs:1284-1288`). The coordinator's fallback detector ([6.7](#67-fallback-bell-and-osc)) turns the
+  OSC 9, with its text ("Approval requested: npm test", "Codex wants to edit 2 files"), into a `question` item of
+  fallback confidence. It can't be answered from Hangar (Codex has no way in for that), so the person answers in
+  the terminal and the item stays until the turn ends (`agent-turn-complete` supersedes it, 6.1); the launcher
+  says so. `agent-turn-complete` is left out of the list: `notify` already reports finished turns, with the
+  thread ID. Codex coalesces notifications per redraw and skips them while an overlay is open in its TUI, so an
+  approval can, rarely, raise no item; the terminal still shows it.
 - `-c notify=…` replaces a user's own `notify`: arrays from config layers replace each other, they aren't merged.
   v0.1 doesn't chain to the user's notifier, and the launcher says so when the user's `config.toml`
   (`$CODEX_HOME/config.toml`, else `~/.codex/config.toml`) sets a top-level `notify`.
@@ -913,10 +937,29 @@ paths are absolute.
 
 ### 6.7 Fallback: bell and OSC
 
-The host scans PTY output with a small state machine (not regexes over text): BEL (`0x07`) outside any escape
-sequence, `OSC 9 ; <text> ST` and `OSC 777 ; notify ; <title> ; <body> ST`. These raise a
-`confidence: 'fallback'` `question` item (risk `unknown`) with the bounded text, unless a hook signal arrived in the last 2 s.
-We don't scrape screen contents for prompts.
+The coordinator (`src/coordinator/fallback.ts`, step 7b; the host only streams bytes) reads every running session's
+output with a small state machine, not regexes over text: BEL (`0x07`) outside any string, `OSC 9 ; <text>` and
+`OSC 777 ; notify ; <title> ; <body>`, each ended by BEL or ST. It follows xterm's parser where that matters: BEL
+rings inside CSI and escape sequences but not inside an OSC, DCS, SOS, PM or APC; CAN and SUB cancel; another ESC
+ends a string; C1 controls sent as UTF-8 act like their ESC forms. ConEmu's numeric OSC 9 commands (`9;4;…`
+progress and the like) and other OSC 777 commands aren't notifications, and an OSC longer than 4 KiB (a clipboard
+write) is skipped. A notification wrapped in tmux's passthrough (`ESC P tmux; … ESC \`, which an agent sends when
+it believes it runs in tmux, say because Hangar was started inside one) is unwrapped and read.
+
+- **Watched without viewers.** The terminal hub keeps a host subscription for every running session, from its
+  first byte for one just spawned, from where its output is for one adopted after a coordinator or host restart
+  (what it printed while no coordinator watched is not read). Each byte goes through the detector once, at its
+  offset: replays for a viewer aren't read again, and after a gap (output evicted while the hub fell behind) the
+  detector starts afresh.
+- **Items.** A notification raises a `confidence: 'fallback'` `question` item (risk `unknown`) titled with its
+  bounded, cleaned text; a bell raises "The agent rang the terminal bell". A hook item within 2 s supersedes it,
+  and a fallback signal within 2 s after a hook item is ignored, since it is the same event seen twice (6.1). There
+  is at most one open fallback item per session: a bell adds nothing to it, a notification replaces it (the
+  newest text wins), and a new prompt or a finished turn supersedes it like any wait. Bells closer together than
+  1 s count once, so a program that rings in a loop doesn't flood the inbox.
+- **Limits.** A fallback item is a hint: it can't carry a request to answer, and its text is whatever the agent
+  printed. We don't scrape screen contents for prompts. Any program in the session can ring the bell, so a bell
+  item may not be the agent's; it ends with the turn, or is dismissed.
 
 ### 6.8 Hook flow (sequence)
 
@@ -1485,8 +1528,8 @@ Small PRs, each green on all three OSes, each merged by the Founder:
     pinned versions ([6.4](#64-codex)–[6.6](#66-pi)), model choice in the launcher, each adapter's spend source
     ([6.12](#612-spend-as-reported-by-the-agent)), and stand-ins for all four agents (`scripts/stand-ins.mjs`).
   - **7b**: the fallback detector in the coordinator (BEL, OSC 9, OSC 777, moved out of the host), which also
-    gives Codex its approval waits through `tui.notifications`; DA1 answered by the host while no viewer is
-    attached; queries in flight at replay-start.
+    gives Codex its approval waits through `tui.notifications`; DA1 answered by the host (whether or not a viewer
+    is attached, so no tab answers it); queries in flight at replay-start ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)).
 - **8. Dashboard**: launcher, groups, inbox and Ready for review, command palette, accessibility pass.
 - **9. Packs**: crew-core loader and per-session apply (depends on hangar-crew PR #1).
 - **10. `doctor`**, packaging smoke test from a packed tarball.
@@ -1541,7 +1584,7 @@ Tracked here until each lands in the step named:
 
 | Follow-up | Step |
 |---|---|
-| Move fallback attention detection (BEL/OSC parsing and its meaning) out of the session host into the coordinator; the host only streams bytes. Keeps meaning out of the process whose restart kills sessions. | 3 / 7 |
+| Move fallback attention detection (BEL/OSC parsing and its meaning) out of the session host into the coordinator; the host only streams bytes. Keeps meaning out of the process whose restart kills sessions. | 7b (done: 6.7) |
 | Drop the tmux adopt backend from v0.1 (revisit after v0.1). | 3 |
 | Drop Codex chain-notify from v0.1; document that our `-c notify` overrides the user's own for Hangar sessions. | 7a (done: 6.4, and the launcher warns) |
 | Defer undoable project-level pack installs; v0.1 applies packs per session only and refuses agents that can't. | 9 |

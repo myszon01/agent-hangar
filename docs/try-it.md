@@ -162,14 +162,16 @@ different trial folder per agent if you like; the same one is fine.
 ### Codex
 
 1. **Launch**: click **New session**, choose **Codex** in **Agent**. You should see a note under it: "Hangar shows
-   when Codex finishes a turn. It doesn't show Codex's approval requests yet: those arrive with step 7b…". If your
+   when Codex finishes a turn and when it asks for approval or a choice…". If your
    Codex `config.toml` sets its own `notify` program, a second note says Hangar's takes its place in sessions
    Hangar starts. Leave **Model** empty (or type one, e.g. `gpt-5-codex`), fill in **Folder**, and click
    **Start session**. You should see Codex start in the terminal, and the session shows **○ Idle** (Codex
    reports nothing until its first turn ends, so Hangar doesn't treat its quiet start as broken hooks).
 2. **Ask for a change**: type `Create a file called hello.txt containing hi` and Enter. If Codex asks for
-   approval in the terminal, **nothing appears in the Inbox: that is expected in this build** (step 7b). Approve
-   it in the terminal.
+   approval, the **Inbox** shows Codex's own words for it (e.g. "Approval requested: …" or "Codex wants to edit
+   hello.txt") and the session shows **Needs you**, even with its terminal closed. Hangar can't answer it for
+   you: approve it in the terminal. The item stays until the turn ends, then leaves on its own. (If Codex had an
+   overlay open in its own screen, it may skip the notification; the terminal still asks.)
 3. **Turn finished**: when Codex finishes, **Ready for review** shows "Codex finished its turn" with Codex's last
    message under it, labelled "Agent's last message".
 4. **Stop and resume**: click **Stop**, then **Resume**. You should see Codex continue the same conversation (it
@@ -249,12 +251,15 @@ type.
    | Word | Claude Code | Codex | OpenCode | pi |
    |---|---|---|---|---|
    | `prompt` | Running | (nothing: Codex has no such hook) | Running | Running |
-   | `permission` | Inbox: permission | (nothing until 7b) | Inbox: "OpenCode asks to use bash" | (nothing: pi has none) |
+   | `permission` | Inbox: permission | Inbox: "Approval requested: npm test" (it leaves at `stop`) | Inbox: "OpenCode asks to use bash" | (nothing: pi has none) |
    | `allow` | | | the permission item leaves | |
    | `idle` | Inbox: question | | | |
    | `question` / `answer` | | | | Inbox: question / it leaves |
    | `error` | | | Error | Error |
    | `stop` | Ready for review | Ready for review | Ready for review | Ready for review |
+   | `bell` | Inbox: "The agent rang the terminal bell" | the same | the same | the same |
+
+   A second `bell` adds nothing while the first is open; `prompt` (Codex: `stop`) clears it.
 
    An `error` stays in the Inbox after **Resume**, as "Previous run: …", until you dismiss it; the resumed
    session itself shows **○ Idle**.
@@ -320,8 +325,10 @@ collect this for you, comes in step 10.)
 
 ## 7. Known gaps in this build
 
-- Codex: Hangar shows finished turns, not approval requests; those arrive with step 7b. Hangar's `notify`
-  replaces your own Codex `notify` in sessions Hangar starts.
+- Codex: approval requests show in the Inbox but are answered in the terminal, and stay until the turn ends.
+  Hangar's `notify` replaces your own Codex `notify` in sessions Hangar starts.
+- Bells and terminal notifications (OSC 9 / 777) are hints: any program in the session can ring the bell, and
+  what such an item says is whatever was printed.
 - Spend is recorded for OpenCode and pi but not shown, and there is no spend cap yet (step 8). Claude Code and
   Codex report no spend Hangar can read, and Codex no token counts.
 - Codex, OpenCode and pi were checked against their sources at the versions in section 1 and tested with
