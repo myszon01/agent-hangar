@@ -23,7 +23,7 @@ import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
 import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
 import { TERMINAL_SIZE, type AgentInfo, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
-import { bucketKeyFor, checkRevision, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
+import { GROUP_LIMIT_TEXT, GROUP_LIMITS, bucketKeyFor, checkGroupName, checkRevision, groupNameKey, groupWriteError, uniqueGroupNames, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
 import { HOST_LIMITS, parseTailResult, type HostSessionInfo } from '../protocol/host.ts';
 import { makeId } from '../protocol/ids.ts';
 import { defaultSessionName, projectSessionView, type ConversationRef, type SessionRecord, type SessionView } from '../protocol/session.ts';
@@ -142,10 +142,12 @@ function canonicalDirectory(requested: string): string {
 
 /** A stored file that could not be restored: kept as `backup` (or left in place if that failed). */
 export interface RestoreWarning {
-  code: 'not_restored';
+  /** not_restored: the file was set aside. changed: it loaded, with `renamed` groups (`reason` duplicate_names). */
+  code: 'not_restored' | 'changed';
   file: string;
   reason: string;
   backup?: string;
+  renamed?: { from: string; to: string }[];
 }
 
 function readStored<T>(file: string, load: (raw: string) => LoadResult<T>, log: (line: string) => void, warn: (w: RestoreWarning) => void): T | undefined {
@@ -241,7 +243,17 @@ export class SessionManager {
     for (const record of fitted.kept) this.#records.set(record.id, record);
     for (const record of fitted.evicted) void this.#dropFiles(record.id);
     const groups = readStored(this.#groupsFile, loadGroupsFile, this.#o.log, warn);
-    if (groups !== undefined) this.#groups = { revision: groups.revision, groups: groups.groups, collapsedBuckets: groups.collapsedBuckets };
+    if (groups !== undefined) {
+      // Names that count as the same under today's rule get " (2)"..., saved straight away.
+      const unique = uniqueGroupNames(groups.groups);
+      this.#groups = { revision: groups.revision, groups: unique.groups, collapsedBuckets: groups.collapsedBuckets };
+      if (unique.renamed.length > 0) {
+        this.#dirty.groups = true;
+        this.#write();
+        warn({ code: 'changed', file: this.#groupsFile, reason: 'duplicate_names', renamed: unique.renamed });
+        this.#o.log(`groups.json: renamed ${unique.renamed.length} group(s) whose names were the same as another's`);
+      }
+    }
   }
 
   // -------------------------------------------------------------------------------------------------------
@@ -361,12 +373,19 @@ export class SessionManager {
       if (!target.ok) throw new SessionError('unknown_group', 'no such group, or it is another repository\'s bucket');
       if (target.groupId !== undefined) record.groupId = target.groupId;
     }
+    // A new group from the launcher is checked now and made only once the session has started: a launch that
+    // fails leaves no empty group behind.
+    if (request.newGroup !== undefined) this.#newGroupCheck(request.newGroup);
     try {
       await this.#spawn(record, undefined, request.cols, request.rows);
     } catch (error) {
       rmSync(path.join(this.#o.paths.state, 'sessions', record.id), { recursive: true, force: true });
       this.#o.hookTokens.revoke(record.id);
       throw error;
+    }
+    if (request.newGroup !== undefined) {
+      const groupId = this.#groupForLaunch(request.newGroup);
+      if (groupId !== undefined) record.groupId = groupId;
     }
     this.#records.set(record.id, record);
     this.#persistSessions();
@@ -646,9 +665,37 @@ export class SessionManager {
     this.#o.events.publish('session.updated', { session: this.#view(record) });
   }
 
+  #newGroupCheck(name: string): void {
+    if (this.#groups.groups.length >= GROUP_LIMITS.maxGroups) throw new SessionError('invalid_group', GROUP_LIMIT_TEXT);
+    const check = checkGroupName(name, this.#groups.groups);
+    if (!check.ok) throw new SessionError('invalid_group', check.error);
+  }
+
+  /**
+   * The launcher's new group, made after the spawn. If one by that name was made meanwhile (another window), the
+   * session goes into that one; if the groups filled up meanwhile, into its automatic bucket.
+   */
+  #groupForLaunch(name: string): string | undefined {
+    const check = checkGroupName(name, this.#groups.groups);
+    if (!check.ok) {
+      const key = groupNameKey(name);
+      return this.#groups.groups.find((g) => groupNameKey(g.name) === key)?.id;
+    }
+    if (this.#groups.groups.length >= GROUP_LIMITS.maxGroups) return undefined;
+    const id = makeId('group', this.#now(), randomBytes(10));
+    this.#groups = replaceGroupModel(this.#groups, { ...this.#groups, groups: [...this.#groups.groups, { id, name: check.name }] });
+    this.#dirty.groups = true;
+    this.#write();
+    this.#o.events.publish('groups.changed', { groups: this.#groups });
+    return id;
+  }
+
   putGroups(ifMatch: string | undefined, body: unknown): GroupModel {
     const check = checkRevision(this.#groups, ifMatch);
     if (!check.ok) throw new SessionError(check.error, check.error === 'missing_revision' ? 'If-Match with the current revision is required' : `the groups changed (revision ${check.current}); reload them`);
+    // The name rules are the coordinator's too (a tab's own check is only a convenience): a 422 says which.
+    const invalid = groupWriteError(this.#groups, body);
+    if (invalid !== undefined) throw new SessionError('invalid_group', invalid);
     this.#groups = replaceGroupModel(this.#groups, sanitizeGroupModel(body));
     this.#dirty.groups = true;
     this.#write();

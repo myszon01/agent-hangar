@@ -345,7 +345,7 @@ export class CoordinatorServer {
         if (request === undefined) {
           const model = isRecord(body) ? body['model'] : undefined;
           if (model !== undefined && model !== '' && !isModelName(model)) throw new HttpError(400, 'bad_request', `Model: ${MODEL_RULE}`);
-          throw new HttpError(400, 'bad_request', 'expected {kind, cwd, name?, groupId?, model?, cols?, rows?}');
+          throw new HttpError(400, 'bad_request', 'expected {kind, cwd, name?, groupId? or newGroup?, model?, cols?, rows?}');
         }
         const launched = await sessions.launch(request);
         return sendJson(res, 201, { session: launched, launchToken: this.#launchTokens.issue(launched.id) });

@@ -167,7 +167,7 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal(view.name, 'first');
       assert.equal(view.cwd, work);
       assert.equal(view.resumable, false);
-      assert.deepEqual(Object.keys(view).sort(), ['attention', 'colour', 'createdAt', 'cwd', 'exitCode', 'exitSignal', 'groupId', 'hooksSilent', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status', 'stoppedByHangar'].sort());
+      assert.deepEqual(Object.keys(view).sort(), ['attention', 'bucketId', 'colour', 'createdAt', 'cwd', 'exitCode', 'exitSignal', 'groupId', 'hooksSilent', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status', 'stoppedByHangar'].sort());
       // The automatic bucket of a cwd outside any repository (case-folded on Windows, whose paths compare that way).
       assert.equal(view.groupId, bucketId(bucketKeyFor({ cwd: work, platform: process.platform })));
 
@@ -355,6 +355,97 @@ describe('sessions: launch, stop, resume, remove', () => {
       const state = (await h.api('GET', '/api/state')).body;
       assert.equal((state['groups'] as { revision: number }).revision, 1);
       assert.ok(Array.isArray(state['sidebar']));
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('the coordinator applies the group name rule itself (422 with the reason), and a launch makes its new group only if the session starts', async () => {
+    const h = await harness();
+    try {
+      const G = 'g_01JH0000000000000000000000';
+      const put = (groups: unknown[]) => h.api('PUT', '/api/groups', { groups }, { 'If-Match': `"${h.coordinator.sessions.groups.revision}"` });
+      assert.equal((await put([{ id: G, name: 'Focus' }])).status, 200);
+      const cases: [string, RegExp][] = [
+        ['focus', /Another group has this name/],
+        ['FOCUS', /Another group has this name/],
+        ['Focus\u3164', /Use visible characters only/],
+        ['x'.repeat(61), /At most 60 characters/],
+        ['  ', /A group needs a name/],
+        ['Focus\u200D', /Use visible characters only/],
+        ['Focus\uFE0F', /Use visible characters only/],
+        ['Focus\u{E0041}', /Use visible characters only/],
+      ];
+      for (const [name, reason] of cases) {
+        const res = await put([{ id: G, name: 'Focus' }, { id: 'g_01JH0000000000000000000001', name }]);
+        assert.equal(res.status, 422, JSON.stringify(name));
+        assert.equal((res.body['error'] as { code: string }).code, 'invalid_group');
+        assert.match((res.body['error'] as { message: string }).message, reason);
+      }
+      assert.equal((await put([{ id: G, name: 'Focus' }, { id: 'g_01JH0000000000000000000001', name: '🚀'.repeat(31) }])).status, 200, '31 emoji are 31 characters');
+      assert.equal((await put([{ id: G, name: 'Focus' }, { id: 'g_01JH0000000000000000000001', name: '🚀'.repeat(31) }, { id: 'g_01JH0000000000000000000002', name: 'Cafe\u0301' }])).status, 200);
+      assert.equal((await put([...h.coordinator.sessions.groups.groups, { id: 'g_01JH0000000000000000000003', name: 'CAF\u00c9' }])).status, 422, 'NFC and case folded');
+      assert.equal(h.coordinator.sessions.groups.groups[2]!.name, 'Caf\u00e9', 'stored as NFC');
+
+      // A flood of tag characters is refused at once, before any scan.
+      const flood = `🏴${'\u{E0067}'.repeat(15000)}`;
+      const t0 = performance.now();
+      const floodPut = await put([...h.coordinator.sessions.groups.groups, { id: 'g_01JH0000000000000000000007', name: flood }]);
+      assert.equal(floodPut.status, 422);
+      assert.ok(performance.now() - t0 < 50, `answered in ${Math.round(performance.now() - t0)} ms`);
+
+      // The launcher's new group: a launch that fails makes none; a name the rule refuses starts nothing.
+      const before = h.coordinator.sessions.groups;
+      const failed = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: path.join(work, 'no-such-folder'), newGroup: 'Launched' });
+      assert.equal(failed.status, 422, JSON.stringify(failed.body));
+      assert.deepEqual(h.coordinator.sessions.groups, before, 'no group left behind');
+      const refused = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, newGroup: 'focus' });
+      assert.equal(refused.status, 422);
+      assert.equal((refused.body['error'] as { code: string }).code, 'invalid_group');
+      assert.equal(h.coordinator.sessions.views().length, 0, 'nothing started');
+      assert.equal((await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, newGroup: 'X', groupId: G })).status, 400, 'one or the other');
+      // Spaces of any kind collapse to one, on a PUT and on a launch; duplicates within one PUT are refused.
+      const three = await put([...h.coordinator.sessions.groups.groups, { id: 'g_01JH0000000000000000000004', name: 'A  B' }, { id: 'g_01JH0000000000000000000005', name: 'A B' }, { id: 'g_01JH0000000000000000000006', name: 'A\u00A0B' }]);
+      assert.equal(three.status, 422, 'three spellings of one name');
+      assert.equal((await put([...h.coordinator.sessions.groups.groups, { id: 'g_01JH0000000000000000000004', name: 'A \u3000 B' }])).status, 200);
+      assert.equal(h.coordinator.sessions.groups.groups.at(-1)!.name, 'A B', 'stored collapsed');
+      const spaced = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, newGroup: 'C\u00A0\u00A0D' });
+      assert.equal(spaced.status, 201, JSON.stringify(spaced.body));
+      assert.equal(h.coordinator.sessions.groups.groups.at(-1)!.name, 'C D');
+      const before2 = h.coordinator.sessions.groups.revision;
+      const reused = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, newGroup: 'c d' });
+      assert.equal(reused.status, 422, 'a launch into a taken name is refused before it starts');
+      assert.equal(h.coordinator.sessions.groups.revision, before2);
+      const started = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, newGroup: ' Launched ' });
+      assert.equal(started.status, 201, JSON.stringify(started.body));
+      const made = h.coordinator.sessions.groups.groups.find((g) => g.name === 'Launched');
+      assert.ok(made !== undefined);
+      assert.equal(sessionOf(started).groupId, made.id);
+      assert.equal(h.coordinator.sessions.groups.revision, before2 + 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a groups.json with names that now count as the same loads with " (2)" and says so; the next save keeps it', async () => {
+    const paths = fresh();
+    mkdirSync(paths.state, { recursive: true });
+    const names = ['Focus', 'Focus\u200D', 'A  B', 'A B', `🏴${'\u{E0067}'.repeat(15000)}`];
+    const groups = names.map((name, i) => ({ id: `g_01JH000000000000000000000${i}`, name }));
+    writeFileSync(path.join(paths.state, 'groups.json'), JSON.stringify({ schemaVersion: 1, revision: 4, groups, collapsedBuckets: [] }));
+    const t0 = performance.now();
+    const h = await harness(paths);
+    try {
+      assert.ok(performance.now() - t0 < 5000);
+      assert.deepEqual(h.coordinator.sessions.groups.groups.map((g) => g.name), ['Focus', 'Focus (2)', 'A B', 'A B (2)', '🏴']);
+      const warnings = (await h.api('GET', '/api/state')).body['warnings'] as { code: string; reason: string; renamed: unknown[] }[];
+      const changed = warnings.find((w) => w.reason === 'duplicate_names');
+      assert.ok(changed !== undefined, JSON.stringify(warnings));
+      assert.equal(changed.code, 'changed');
+      assert.deepEqual(changed.renamed, [{ from: 'Focus', to: 'Focus (2)' }, { from: 'A B', to: 'A B (2)' }]);
+      await h.coordinator.sessions.flush();
+      const saved = JSON.parse(readFileSync(path.join(paths.state, 'groups.json'), 'utf8')) as { groups: { name: string }[] };
+      assert.deepEqual(saved.groups.map((g) => g.name), ['Focus', 'Focus (2)', 'A B', 'A B (2)', '🏴']);
     } finally {
       await h.close();
     }
@@ -986,6 +1077,9 @@ describe('sessions: hooks and the inbox', () => {
       await first.api('POST', `/api/sessions/${s.id}/restart`, {});
       const v = await viewer(first, s.id);
       await eventually(() => v.output().includes('fake agent ready'));
+      // Its start hook first, as an agent sends it before taking a prompt: each of the fake's hooks is a process of
+      // its own, so a start hook still on its way would land after the prompt's and set it back to Idle.
+      await eventually(async () => sessionOf(await first.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
       v.ws.send(JSON.stringify({ type: 'input', data: 'prompt\r' }));
       await eventually(async () => sessionOf(await first.api('GET', `/api/sessions/${s.id}`)).attention === 'running');
       v.ws.close();

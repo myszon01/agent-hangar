@@ -152,10 +152,31 @@ code {
   white-space: nowrap;
 }
 
+/* In a narrow sidebar the name keeps about 8 characters (all of a shorter one) and the status or summary gives
+   way first, to a shorter form (FitText), with the full text in the accessible name and the tooltip. */
+.session .session-name,
+.group-toggle .group-name {
+  flex: 0 1 auto;
+  min-width: min(8ch, 100%);
+}
+
+.session .session-name.short,
+.group-toggle .group-name.short {
+  flex-shrink: 0;
+}
+
+.fit {
+  flex-shrink: 0;
+}
+
 .badge {
   font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  /* FitText picks a shorter form instead; nothing is ever cut mid-word. */
+  text-overflow: clip;
 }
 
 /* Amber only for "blocked on you"; the text says it too. */
@@ -520,4 +541,219 @@ button.primary {
 .invisible-mark {
   color: var(--muted);
   font-size: 0.85em;
+}
+
+/* Groups (section 2.2): head row with the collapse toggle and the ⋯ menu, rows that drag, an empty drop hint. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.groups .group {
+  margin-top: 8px;
+  border-radius: 8px;
+}
+
+.group.drop-target {
+  outline: 2px dashed var(--accent);
+  outline-offset: 1px;
+}
+
+.group-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-left: 3px solid transparent;
+}
+
+.group-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  padding: 4px 6px;
+}
+
+.group-toggle .chevron {
+  width: 10px;
+  color: var(--muted);
+}
+
+.monogram {
+  font-family: ui-monospace, 'JetBrains Mono', monospace;
+  font-size: 11px;
+  font-weight: 600;
+  min-width: 24px;
+  padding: 1px 3px;
+  text-align: center;
+  border-radius: 4px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+
+.group-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-summary {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  /* FitText picks a shorter form instead; nothing is ever cut mid-word. */
+  text-overflow: clip;
+}
+
+.group.colour-slate .group-head { border-left-color: #64748b; }
+.group.colour-red .group-head { border-left-color: #dc2626; }
+.group.colour-orange .group-head { border-left-color: #ea580c; }
+.group.colour-yellow .group-head { border-left-color: #ca8a04; }
+.group.colour-green .group-head { border-left-color: #16a34a; }
+.group.colour-teal .group-head { border-left-color: #0d9488; }
+.group.colour-blue .group-head { border-left-color: #2563eb; }
+.group.colour-violet .group-head { border-left-color: #7c3aed; }
+.group.colour-pink .group-head { border-left-color: #db2777; }
+
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.session-row .session {
+  flex: 1;
+  min-width: 0;
+}
+
+button.icon {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  flex: none;
+}
+
+.menu-anchor {
+  position: relative;
+}
+
+.menu {
+  position: absolute;
+  right: 0;
+  top: 100%;
+  z-index: 5;
+  min-width: 200px;
+  margin: 2px 0 0;
+  padding: 4px;
+  list-style: none;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+}
+
+.menu button {
+  width: 100%;
+  border: 0;
+  text-align: left;
+  padding: 6px 8px;
+  background: transparent;
+}
+
+.menu button:hover,
+.menu button:focus-visible {
+  background: var(--bg);
+}
+
+button.danger,
+.menu button.danger {
+  color: var(--error-text);
+}
+
+.name-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+}
+
+.name-field .note {
+  margin: 0;
+  font-size: 12px;
+}
+
+.new-group,
+.new-group-button {
+  margin-top: 10px;
+}
+
+.new-group-button {
+  width: 100%;
+}
+
+.group .empty {
+  padding: 4px 8px 4px 26px;
+  font-size: 12px;
+}
+
+.group .confirm {
+  margin: 4px 0;
+  padding: 8px;
+  border: 1px solid var(--error-text);
+  border-radius: 6px;
+}
+
+.group .confirm p {
+  margin: 0 0 6px;
+}
+
+.groups-note {
+  margin: 8px 0;
+}
+
+.group-heading {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font: inherit;
+  display: flex;
+}
+
+.agent-tag {
+  font-family: ui-monospace, 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: var(--muted);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+/* As in the mock, a row shows its ⋯ only while pointed at or focused (it stays in the tab order). */
+.session-row .menu-anchor > button.icon {
+  opacity: 0;
+}
+
+.session-row:hover .menu-anchor > button.icon,
+.session-row:focus-within .menu-anchor > button.icon,
+.session-row .menu-anchor > button.icon[aria-expanded='true'] {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .session-row .menu-anchor > button.icon {
+    opacity: 1;
+  }
 }

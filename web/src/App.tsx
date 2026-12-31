@@ -10,6 +10,9 @@ import type { AgentInfo } from '../../src/protocol/api.ts';
 import { MODEL_RULE, isAgentKind, isModelName, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
+import { Sidebar } from './Sidebar.tsx';
+import { restoreWarning } from './restore-warning.ts';
+import { GROUP_LIMITS, GROUP_LIMIT_TEXT, groupNameError, groupNameLength, type GroupModel } from '../../src/protocol/groups.ts';
 
 /** Shape and word for each state (section 6.1): never colour alone. */
 const ATTENTION_LABEL: Record<SessionView['attention'], string> = {
@@ -191,11 +194,14 @@ export function App() {
   const [launching, setLaunching] = useState(false);
   const [connection, setConnection] = useState<'ok' | 'lost' | 'impostor'>('ok');
 
-  const refresh = useCallback(async () => {
+  /** Reloads the dashboard's state; false when that failed (the sidebar retries after a refused edit). */
+  const refresh = useCallback(async (): Promise<boolean> => {
     try {
       setState(await api<DashboardState>('GET', '/api/state'));
+      return true;
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) setPhase('signed-out');
+      return false;
     }
   }, []);
 
@@ -294,29 +300,14 @@ export function App() {
         {state?.host.connected === false && <p className="note">The session host is not running yet; it starts with the first session.</p>}
         {(state?.warnings ?? []).map((w) => (
           <p className="note" key={w.file}>
-            {w.file} could not be restored ({w.reason}){w.backup !== undefined && `; a copy is at ${w.backup}`}.
+            {restoreWarning(w)}
           </p>
         ))}
-        {(state?.sidebar ?? []).map((group) => (
-          <section key={group.id} className="group" aria-label={group.name}>
-            <h2>{group.name}</h2>
-            <ul>
-              {group.sessionIds.map((id) => {
-                const s = sessions.get(id);
-                if (s === undefined) return null;
-                return (
-                  <li key={id}>
-                    <button type="button" className={`session${id === selected ? ' selected' : ''}`} aria-current={id === selected} onClick={() => select(id)}>
-                      <span className="session-name">{s.name}</span>
-                      <span className={`badge attention-${s.status === 'running' ? s.attention : s.status}`}>{statusText(s)}</span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-        ))}
-        {state?.sessions.length === 0 && <p className="note">No sessions yet.</p>}
+        {state !== undefined && (
+          <Sidebar sidebar={state.sidebar} model={state.groups} sessions={sessions} selected={selected} statusText={statusText} onSelect={select} onChanged={refresh}>
+            {state.sessions.length === 0 && <p className="note">No sessions yet.</p>}
+          </Sidebar>
+        )}
       </aside>
 
       <main className="main">
@@ -337,7 +328,8 @@ export function App() {
             {error} <button type="button" onClick={() => setError(undefined)}>Dismiss</button>
           </div>
         )}
-        {launching && <Launcher onCancel={() => setLaunching(false)} onLaunch={(body) => run(async () => {
+        {launching && state !== undefined && <Launcher groups={state.groups} onCancel={() => setLaunching(false)} onLaunch={(body) => run(async () => {
+          // A new group goes with the launch: the coordinator makes it only once the session has started.
           const res = await api<{ session: SessionView; launchToken?: string }>('POST', '/api/sessions', body);
           launchedHere.current.set(res.session.id, Promise.resolve(res.launchToken));
           setLaunching(false);
@@ -460,10 +452,17 @@ function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView
   );
 }
 
-type LaunchBody = { kind: AgentKind; cwd: string; name?: string; model?: string };
+type LaunchBody = { kind: AgentKind; cwd: string; name?: string; model?: string; groupId?: string; newGroup?: string };
 
-function Launcher(props: { onCancel: () => void; onLaunch: (body: LaunchBody) => void }) {
+/** The launcher's Group field: automatic (by repository), a custom group, or a new one named here. */
+const AUTO_GROUP = '';
+const NEW_GROUP = 'new';
+
+function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (body: LaunchBody) => void }) {
   const [cwd, setCwd] = useState('');
+  const [group, setGroup] = useState(AUTO_GROUP);
+  const [newGroup, setNewGroup] = useState('');
+  const newGroupError = group === NEW_GROUP ? groupNameError(newGroup, props.groups) : undefined;
   const [name, setName] = useState('');
   const [model, setModel] = useState('');
   const [agents, setAgents] = useState<AgentInfo[] | undefined>();
@@ -501,9 +500,15 @@ function Launcher(props: { onCancel: () => void; onLaunch: (body: LaunchBody) =>
       onSubmit={(e) => {
         e.preventDefault();
         const m = model.trim();
-        if (modelInvalid) return;
+        if (modelInvalid || newGroupError !== undefined) return;
         localStorage.setItem('agent-hangar:last-kind', kind);
-        props.onLaunch({ kind, cwd: cwd.trim(), ...(name.trim() !== '' && { name: name.trim() }), ...(m !== '' && agent?.model.supported !== false && { model: m }) });
+        props.onLaunch({
+          kind,
+          cwd: cwd.trim(),
+          ...(name.trim() !== '' && { name: name.trim() }),
+          ...(m !== '' && agent?.model.supported !== false && { model: m }),
+          ...(group === NEW_GROUP ? { newGroup: newGroup.trim() } : group !== AUTO_GROUP && { groupId: group }),
+        });
       }}
     >
       <h2>New session</h2>
@@ -533,6 +538,29 @@ function Launcher(props: { onCancel: () => void; onLaunch: (body: LaunchBody) =>
         Name (optional)
         <input value={name} onChange={(e) => setName(e.target.value)} />
       </label>
+      <label>
+        Group
+        <select value={group} onChange={(e) => setGroup(e.target.value)} aria-describedby="group-note">
+          <option value={AUTO_GROUP}>Automatic (by repository)</option>
+          {props.groups.groups.map((g) => (
+            <option key={g.id} value={g.id}>
+              {g.name}
+            </option>
+          ))}
+          {props.groups.groups.length < GROUP_LIMITS.maxGroups && <option value={NEW_GROUP}>New group…</option>}
+        </select>
+      </label>
+      {group === NEW_GROUP && (
+        <label>
+          New group name
+          <input value={newGroup} onChange={(e) => setNewGroup(e.target.value)} required aria-invalid={newGroupError !== undefined && newGroup.trim() !== ''} aria-describedby="new-group-note" />
+        </label>
+      )}
+      <p id={group === NEW_GROUP ? 'new-group-note' : 'group-note'} className={`note${newGroupError !== undefined && newGroup.trim() !== '' ? ' warn' : ''}`}>
+        {group === NEW_GROUP
+          ? `${newGroupError !== undefined && newGroup.trim() !== '' ? `${newGroupError} ` : ''}${groupNameLength(newGroup)}/${GROUP_LIMITS.maxNameChars}`
+          : `Automatic puts it with the other sessions of its repository (or folder). You can move it later.${props.groups.groups.length >= GROUP_LIMITS.maxGroups ? ` ${GROUP_LIMIT_TEXT}` : ''}`}
+      </p>
       <label>
         Model (optional)
         <input

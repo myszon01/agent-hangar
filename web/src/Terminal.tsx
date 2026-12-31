@@ -85,7 +85,10 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
       if (event.key !== 'F6') return true;
       if (event.type === 'keydown') {
         event.preventDefault();
-        const target = event.shiftKey ? document.querySelector<HTMLElement>('.sidebar button') : document.querySelector<HTMLElement>('.session-head button');
+        // Shift+F6: back to this session's row in the sidebar (where Alt+↑/↓ moves it), else the sidebar's first button.
+        const target = event.shiftKey
+          ? (document.querySelector<HTMLElement>('.sidebar [data-session][aria-current="true"]') ?? document.querySelector<HTMLElement>('.sidebar button'))
+          : document.querySelector<HTMLElement>('.session-head button');
         target?.focus();
       }
       return false;

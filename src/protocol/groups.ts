@@ -6,7 +6,7 @@
  * `git rev-parse --path-format=absolute --git-common-dir`).
  */
 
-import { cleanLabel, isRecord } from './json.ts';
+import { isRecord } from './json.ts';
 import { isGroupId } from './ids.ts';
 import { isSessionColour, type SessionColour } from './session.ts';
 
@@ -155,6 +155,55 @@ export function checkRevision(current: GroupModel, ifMatch: string | undefined):
 }
 
 /**
+ * A name read back from groups.json (or kept by a PUT that left it unchanged): what checkGroupName would refuse
+ * is dropped character by character and the rest kept to 60 code points, so an old or hand-edited file still
+ * loads; undefined when nothing visible is left. New and renamed names go through checkGroupName instead.
+ */
+function storedGroupName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  // Bounded first (a hand-edited file can hold anything), then cleaned in a few linear passes.
+  let chars = [...normalGroupName(raw.slice(0, MAX_RAW_UNITS).replace(/[\p{Cc}\u2028\u2029]+/gu, ' '))];
+  for (let pass = 0; pass < 3; pass++) {
+    const refused = refusedMask(chars);
+    chars = chars.filter((_, i) => !refused[i]);
+  }
+  const name = normalGroupName(chars.join(''));
+  const clipped = [...name].slice(0, GROUP_LIMITS.maxNameChars).join('').trim();
+  return clipped === '' ? undefined : clipped;
+}
+
+/**
+ * Gives groups whose names count as the same (groupNameKey) names that don't: the first keeps its name, later
+ * ones get " (2)", " (3)"... (shortened to fit 60 characters). For a groups.json from before the name rule, or
+ * edited by hand, where "Focus" and "Focus" + U+200D would otherwise look like two groups of one name.
+ */
+export function uniqueGroupNames(groups: readonly CustomGroup[]): { groups: CustomGroup[]; renamed: { from: string; to: string }[] } {
+  // Every name that is the first of its kind stays, wherever it is in the list; only the later copies change.
+  const firsts = new Set<number>();
+  const taken = new Set<string>();
+  groups.forEach((g, i) => {
+    const key = groupNameKey(g.name);
+    if (taken.has(key)) return;
+    taken.add(key);
+    firsts.add(i);
+  });
+  const renamed: { from: string; to: string }[] = [];
+  const out = groups.map((g, i) => {
+    if (firsts.has(i)) return g;
+    for (let n = 2; ; n++) {
+      const suffix = ` (${n})`;
+      const base = [...g.name].slice(0, GROUP_LIMITS.maxNameChars - suffix.length).join('').trimEnd();
+      const name = `${base}${suffix}`;
+      if (taken.has(groupNameKey(name))) continue;
+      taken.add(groupNameKey(name));
+      renamed.push({ from: g.name, to: name });
+      return { ...g, name };
+    }
+  });
+  return { groups: out, renamed };
+}
+
+/**
  * Sanitises a group model from groups.json or a PUT body: unknown keys dropped, invalid groups dropped,
  * duplicate IDs keep the first, names bounded. The revision is taken from `revision` when valid.
  */
@@ -167,7 +216,7 @@ export function sanitizeGroupModel(raw: unknown): GroupModel {
     for (const g of raw.groups) {
       if (groups.length >= GROUP_LIMITS.maxGroups) break;
       if (!isRecord(g) || !isGroupId(g.id) || seen.has(g.id)) continue;
-      const name = cleanLabel(g.name, GROUP_LIMITS.maxNameChars);
+      const name = storedGroupName(g.name);
       if (name === undefined) continue;
       seen.add(g.id);
       const group: CustomGroup = { id: g.id, name };
@@ -185,4 +234,235 @@ export function sanitizeGroupModel(raw: unknown): GroupModel {
 /** Applies a validated PUT: the new content with the next revision. */
 export function replaceGroupModel(current: GroupModel, next: GroupModel): GroupModel {
   return { revision: current.revision + 1, groups: next.groups, collapsedBuckets: next.collapsedBuckets };
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Editing (section 2.2): each returns the next content for `PUT /api/groups`; the coordinator bumps the
+// revision. The dashboard and the coordinator share these, so the rules are the same on both sides.
+
+/** What the dashboard says when there are as many custom groups as Hangar keeps. */
+export const GROUP_LIMIT_TEXT = `You have ${GROUP_LIMITS.maxGroups} groups, the most Hangar keeps. Delete one to add another.`;
+
+// Letters that render as nothing or as a box (Hangul fillers, the combining grapheme joiner, Khmer inherent
+// vowels, the blank Braille pattern, the object and replacement characters). The
+// general rule below refuses format characters (Cf) and controls; these are letters or marks it would let by.
+const NAME_FILLERS = new Set([0x034f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x2800, 0x3164, 0xfffc, 0xfffd, 0xffa0]);
+const ZWJ = 0x200d;
+const PICTOGRAPHIC = /^\p{Extended_Pictographic}$/u;
+const EMOJI = /^\p{Emoji}$/u;
+const MODIFIER = /^\p{Emoji_Modifier}$/u;
+const MARK = /^\p{M}$/u;
+const FORMAT = /^\p{Cf}$/u;
+const VARIATION = /^\p{Variation_Selector}$/u;
+const isTag = (code: number) => code >= 0xe0020 && code <= 0xe007f;
+const BLACK_FLAG = 0x1f3f4;
+// Runs of spaces of any kind (no-break, ideographic, en, em...) become one plain space.
+const SPACES = /\p{Zs}+/gu;
+const REFUSED = 'Use visible characters only: no control, invisible or direction-changing ones.';
+
+/** The emoji a joiner or selector follows: the base before any skin-tone modifier or selector. */
+function baseBefore(chars: readonly string[], i: number): string | undefined {
+  let j = i - 1;
+  while (j >= 0 && (MODIFIER.test(chars[j]!) || VARIATION.test(chars[j]!))) j--;
+  return j >= 0 ? chars[j] : undefined;
+}
+
+/** The most combining marks one letter may carry (Devanagari and Vietnamese need two or three). */
+const MAX_MARKS = 4;
+/** Longer than any 60-character name can be in UTF-16 (even 60 flags with their tags): refused before any scan. */
+const MAX_RAW_UNITS = 600;
+
+/**
+ * Which characters of a name (already NFC with spaces collapsed) the name rule refuses, in one pass.
+ * Refused: controls and line or paragraph separators; format characters (bidi controls and marks, zero-width
+ * space, word joiner, soft hyphen, invisible operators, BOM, tags...) except a joiner between two emoji, a
+ * non-joiner between two letters and the tags of a flag (U+1F3F4, tags, U+E007F); a variation selector not
+ * right after an emoji; a combining mark at the start, after a space, on an emoji or beyond MAX_MARKS on one
+ * letter; and the fillers above.
+ */
+function refusedMask(chars: readonly string[]): boolean[] {
+  const codes = chars.map((c) => c.codePointAt(0)!);
+  const out = new Array<boolean>(chars.length).fill(false);
+  let marks = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const char = chars[i]!;
+    const code = codes[i]!;
+    if (isTag(code)) {
+      let k = i;
+      while (k + 1 < chars.length && isTag(codes[k + 1]!)) k++;
+      const flag = i > 0 && codes[i - 1] === BLACK_FLAG && k > i && codes[k] === 0xe007f && !codes.slice(i, k).includes(0xe007f);
+      for (let t = i; t <= k; t++) out[t] = !flag;
+      i = k;
+      marks = 0;
+      continue;
+    }
+    const isMark = MARK.test(char) && !VARIATION.test(char);
+    marks = isMark ? marks + 1 : 0;
+    if (code < 0x20 || (code >= 0x7f && code < 0xa0) || code === 0x2028 || code === 0x2029 || NAME_FILLERS.has(code) || (code >= 0xd800 && code <= 0xdfff)) out[i] = true;
+    else if (code === ZWJ) {
+      const before = baseBefore(chars, i);
+      const after = chars[i + 1];
+      out[i] = !(before !== undefined && PICTOGRAPHIC.test(before) && after !== undefined && PICTOGRAPHIC.test(after));
+    } else if (code === 0x200c) {
+      // ZWNJ between two letters is part of writing Persian and several Indic scripts; groupNameKey ignores it.
+      out[i] = !(i > 0 && /^[\p{L}\p{M}]$/u.test(chars[i - 1]!) && i + 1 < chars.length && /^\p{L}$/u.test(chars[i + 1]!));
+    } else if (FORMAT.test(char)) out[i] = true;
+    else if (VARIATION.test(char)) {
+      const before = chars[i - 1];
+      out[i] = before === undefined || !EMOJI.test(before);
+    } else if (isMark) {
+      const before = chars[i - marks];
+      out[i] = before === undefined || before === ' ' || PICTOGRAPHIC.test(before) || marks > MAX_MARKS;
+    }
+  }
+  return out;
+}
+
+/** A name as stored and compared: NFC, runs of spaces collapsed to one, trimmed. */
+export function normalGroupName(name: string): string {
+  return name.normalize('NFC').replace(SPACES, ' ').trim();
+}
+
+/**
+ * The form names are compared in, so lookalikes count as the same name: the stored form, lower case without a
+ * locale's special rules, with format characters, variation selectors and tags taken out.
+ */
+export function groupNameKey(name: string): string {
+  return [...normalGroupName(name).toLocaleLowerCase('und')].filter((c) => !FORMAT.test(c) && !VARIATION.test(c) && !isTag(c.codePointAt(0)!)).join('');
+}
+
+export type GroupNameCheck = { ok: true; name: string } | { ok: false; error: string };
+
+/**
+ * The one rule for a group name, applied by the dashboard as you type and by the coordinator on every write:
+ * NFC, spaces collapsed, trimmed; 1-60 characters counted as code points (what the counter shows); none of the
+ * characters `refusedMask` refuses; and unique among `others` by groupNameKey (case and invisible differences ignored).
+ */
+export function checkGroupName(raw: unknown, others: readonly { name: string }[] = []): GroupNameCheck {
+  if (typeof raw !== 'string') return { ok: false, error: 'A group needs a name.' };
+  const tooLong = { ok: false, error: `At most ${GROUP_LIMITS.maxNameChars} characters.` } as const;
+  // Lengths first, so no scan below ever runs on more than a name's worth of text.
+  if (raw.length > MAX_RAW_UNITS) return tooLong;
+  // Line breaks and tabs are refused before spaces are collapsed, so they never quietly become a space.
+  if (/[\p{Cc}\u2028\u2029]/u.test(raw)) return { ok: false, error: REFUSED };
+  const name = normalGroupName(raw);
+  if (name === '') return { ok: false, error: 'A group needs a name.' };
+  const chars = [...name];
+  if (chars.length > GROUP_LIMITS.maxNameChars) return tooLong;
+  if (refusedMask(chars).includes(true)) return { ok: false, error: REFUSED };
+  const key = groupNameKey(name);
+  if (key === '') return { ok: false, error: REFUSED };
+  if (others.some((g) => groupNameKey(g.name) === key)) return { ok: false, error: 'Another group has this name.' };
+  return { ok: true, name };
+}
+
+/** Why a group name can't be used, or undefined when it can (checkGroupName against the model's other groups). */
+export function groupNameError(name: string, model: GroupModel, exceptId?: string): string | undefined {
+  const check = checkGroupName(name, model.groups.filter((g) => g.id !== exceptId));
+  return check.ok ? undefined : check.error;
+}
+
+/** How many characters the counter shows for a name being typed (code points of its stored form). */
+export function groupNameLength(name: string): number {
+  return [...normalGroupName(name)].length;
+}
+
+/**
+ * The coordinator's check of a `PUT /api/groups` body against the model it replaces: no more groups than Hangar
+ * keeps, and every new or renamed group's name valid and unique (names already stored are left as they are).
+ * Undefined when the write may go ahead; sanitizeGroupModel then builds the model.
+ */
+export function groupWriteError(current: GroupModel, raw: unknown): string | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.groups)) return undefined;
+  const groups = raw.groups.filter((g): g is Record<string, unknown> => isRecord(g) && isGroupId(g.id));
+  if (groups.length > GROUP_LIMITS.maxGroups && groups.length > current.groups.length) return GROUP_LIMIT_TEXT;
+  const before = new Map(current.groups.map((g) => [g.id, g.name]));
+  for (const [i, g] of groups.entries()) {
+    if (typeof g.name === 'string' && before.get(g.id as string) === g.name) continue;
+    const others = groups.filter((_, j) => j !== i).map((o) => ({ name: typeof o.name === 'string' ? o.name : '' }));
+    const check = checkGroupName(g.name, others);
+    if (!check.ok) return `${typeof g.name === 'string' && g.name.trim() !== '' ? `"${normalGroupName(g.name).slice(0, 80)}": ` : ''}${check.error}`;
+  }
+  return undefined;
+}
+
+function contentOf(model: GroupModel, groups: CustomGroup[], collapsedBuckets = model.collapsedBuckets): GroupModel {
+  return { revision: model.revision, groups, collapsedBuckets };
+}
+
+/** A new custom group at the end. Throws on a bad name (check groupNameError first) or when there are too many. */
+export function createGroup(model: GroupModel, id: string, name: string, colour?: SessionColour): GroupModel {
+  if (!isGroupId(id) || model.groups.some((g) => g.id === id)) throw new RangeError('a new group needs a new g_ ID');
+  if (model.groups.length >= GROUP_LIMITS.maxGroups) throw new RangeError(GROUP_LIMIT_TEXT);
+  const error = groupNameError(name, model);
+  if (error !== undefined) throw new RangeError(error);
+  return contentOf(model, [...model.groups, { id, name: normalGroupName(name), ...(colour !== undefined && { colour }) }]);
+}
+
+export function renameGroup(model: GroupModel, id: string, name: string): GroupModel {
+  const error = groupNameError(name, model, id);
+  if (error !== undefined) throw new RangeError(error);
+  return contentOf(model, model.groups.map((g) => (g.id === id ? { ...g, name: normalGroupName(name) } : g)));
+}
+
+/** Deletes a custom group; its sessions show in their automatic buckets again (effectiveGroupId). */
+export function deleteGroup(model: GroupModel, id: string): GroupModel {
+  return contentOf(model, model.groups.filter((g) => g.id !== id));
+}
+
+export function setGroupColour(model: GroupModel, id: string, colour: SessionColour | null): GroupModel {
+  return contentOf(
+    model,
+    model.groups.map((g) => {
+      if (g.id !== id) return g;
+      const next: CustomGroup = { ...g };
+      if (colour === null) delete next.colour;
+      else next.colour = colour;
+      return next;
+    }),
+  );
+}
+
+/** Collapses or expands a custom group or an automatic bucket (by its `auto:` ID). */
+export function setGroupCollapsed(model: GroupModel, id: string, collapsed: boolean): GroupModel {
+  if (isBucketId(id)) {
+    const key = id.slice('auto:'.length);
+    const rest = model.collapsedBuckets.filter((k) => k !== key);
+    return contentOf(model, model.groups, collapsed ? [...rest, key] : rest);
+  }
+  return contentOf(
+    model,
+    model.groups.map((g) => {
+      if (g.id !== id) return g;
+      const next: CustomGroup = { ...g };
+      if (collapsed) next.collapsed = true;
+      else delete next.collapsed;
+      return next;
+    }),
+  );
+}
+
+/** Moves a custom group to `index` (clamped) among the custom groups; automatic buckets keep their own order. */
+export function moveGroup(model: GroupModel, id: string, index: number): GroupModel {
+  const from = model.groups.findIndex((g) => g.id === id);
+  if (from < 0) return contentOf(model, model.groups);
+  const groups = model.groups.slice();
+  const [group] = groups.splice(from, 1);
+  groups.splice(Math.max(0, Math.min(index, groups.length)), 0, group!);
+  return contentOf(model, groups);
+}
+
+/**
+ * Where a session can be moved, in sidebar order: every custom group (they span repositories), then its own
+ * automatic bucket. Another repository's bucket is never a target (resolveMoveTarget refuses it).
+ */
+export function moveTargets(session: GroupedSession, model: GroupModel): string[] {
+  return [...model.groups.map((g) => g.id), bucketId(session.bucketKey)];
+}
+
+/** The target one step up (-1) or down (+1) from where the session shows now, or undefined at either end. */
+export function stepMoveTarget(session: GroupedSession, model: GroupModel, step: -1 | 1): string | undefined {
+  const targets = moveTargets(session, model);
+  const at = targets.indexOf(effectiveGroupId(session, model));
+  return targets[at + step];
 }

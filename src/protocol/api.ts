@@ -18,6 +18,8 @@ export interface LaunchRequest {
   name?: string;
   /** A custom group (`g_…`); a bucket ID is accepted only if it is the session's own bucket. */
   groupId?: string;
+  /** A new custom group to start the session in, created only if the session starts (checkGroupName). */
+  newGroup?: string;
   /** For the agent's own model flag; checked here for shape, and by the adapter for whether it takes one. */
   model?: string;
   cols: number;
@@ -44,8 +46,8 @@ export function isPlausiblePath(value: unknown): value is string {
 }
 
 export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
-  if (!isRecord(body) || !onlyKeys(body, ['kind', 'cwd', 'name', 'groupId', 'model', 'cols', 'rows'])) return undefined;
-  const { kind, cwd, name, groupId, model, cols, rows } = body;
+  if (!isRecord(body) || !onlyKeys(body, ['kind', 'cwd', 'name', 'groupId', 'newGroup', 'model', 'cols', 'rows'])) return undefined;
+  const { kind, cwd, name, groupId, newGroup, model, cols, rows } = body;
   if (!isAgentKind(kind) || !isPlausiblePath(cwd)) return undefined;
   const request: LaunchRequest = { kind, cwd, cols: TERMINAL_SIZE.defaultCols, rows: TERMINAL_SIZE.defaultRows };
   if (name !== undefined) {
@@ -56,6 +58,11 @@ export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
   if (groupId !== undefined) {
     if (!isGroupId(groupId) && !isBucketId(groupId)) return undefined;
     request.groupId = groupId;
+  }
+  if (newGroup !== undefined) {
+    // Its rules are checked by the coordinator (a 422 that says which); here only that it is a bounded string.
+    if (typeof newGroup !== 'string' || groupId !== undefined || newGroup.length > 1000) return undefined;
+    request.newGroup = newGroup;
   }
   if (model !== undefined && model !== '') {
     if (!isModelName(model)) return undefined;
@@ -107,6 +114,8 @@ export const SESSION_ERRORS = {
   launch_refused: 422,
   cwd_not_found: 422,
   unknown_group: 422,
+  /** A group name (or count) the rules in groups.ts refuse; the message says which rule. */
+  invalid_group: 422,
   too_many_sessions: 409,
   not_resumable: 409,
   not_running: 409,

@@ -106,6 +106,52 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   `409` instead of silently overwriting another window. A session outside any custom group shows in its
   automatic bucket, sessions of a deleted custom group fall back to theirs, and a session can't be moved into
   another repository's bucket (`src/protocol/groups.ts`).
+  **Names** follow one rule (`checkGroupName`), which the dashboard applies as you type and the coordinator on
+  every write (a `422 invalid_group` that says which part failed): NFC, runs of spaces of any kind (no-break,
+  ideographic...) collapsed to one, then trimmed; that form is what is stored, from a PUT or a launch. 1–60
+  characters counted as code points (so 31 emoji are 31). No controls, line breaks or tabs, and no format
+  characters (bidi controls, zero-width space, soft hyphen, invisible operators, BOM...) except a joiner between
+  two emoji, a non-joiner between two letters and the tags of a flag; no variation selector except after an
+  emoji; no combining mark at the start, after a space, on an emoji or more than 4 on one letter; no fillers or
+  blanks (U+3164, the blank Braille pattern U+2800, U+FFFC/FFFD and the like). Lengths are checked before any of
+  this (60 code points, and at most 600 UTF-16 units before normalising), and the scan is one pass, so a huge
+  name costs nothing; a loaded file's names are cut to that size first too. So
+  "Focus" followed by U+3164, U+200D, U+FE0F or a tag can't pass for "Focus", while 👩‍💻 and 🏴󠁧󠁢󠁳󠁣󠁴󠁿 can be
+  used. Unique by a key that ignores case (lower case without locale rules) and the invisible characters
+  allowed (joiners, selectors, tags), checked against the other groups of the same write too. Letters from
+  different scripts that look alike (Cyrillic "а" for Latin "a") are not caught: that needs a confusables table,
+  out of scope for v0.1. A groups.json whose names count as the same under this rule (written by hand, or before
+  it) loads with " (2)", " (3)"... on the later ones, saved at once, and the dashboard says which were renamed. At most 100 groups. Names already stored are loaded leniently (what the
+  rule refuses is dropped), and only new or renamed names are checked on a write.
+  In the dashboard (8b): **+ New group** (or a session's ⋯ **Move to new group…**, or the launcher's **Group**
+  field) makes one. The launcher's new group goes with the launch (`newGroup`) and is made only once the session
+  has started, so a launch that fails leaves no empty group. A custom group's ⋯
+  menu renames it (also F2 or a double-click), recolours it, moves it up or down (also Alt+↑/↓ or a drag of its
+  head) and deletes it (at once when empty; otherwise it asks, and its sessions go back to their buckets,
+  nothing stopped). Any group, a bucket too, collapses to its head and a summary ("◆ 1 need you · 2 working"),
+  saved in the model so it holds across reloads and windows. A session moves by its ⋯ **Move to**, by Alt+↑/↓
+  (to the next target in sidebar order: the custom groups, then its own bucket) or by a drag; another
+  repository's bucket is no drop target. Each change is announced in a polite live region, and focus follows
+  the moved row. Edits from one tab run one at a time on the model the last one saved, so only another window's
+  change makes one stale: the tab then says so (until the person acts), drops the edits still queued behind
+  it, shows the current groups and leaves them as they are; a name being saved reopens with what was typed.
+  Session moves also run one at a time; each one's target is worked out when the key is pressed, from where the
+  tab has already sent the session, so Alt+↓ at key-repeat speed moves one group per press even before the list
+  or the coordinator has caught up. The keys are handled on the page, so a press while the row is being
+  re-created in its next group still counts.
+  After a refusal, edits are refused until the tab shows the reloaded groups, so nothing pressed meanwhile is
+  saved on groups the person hasn't seen; a name typed for one of them reopens with its text. A reload that
+  fails is retried after 0.5, 1 and 2 s ("Couldn't reload the groups; retrying…"), then left to a Reload
+  button. In a narrow sidebar (260px, or less when the window is) a name keeps its first 8 or so characters
+  (all of a short one), and a status or summary never ends mid-word: it steps down to a shorter form ("✓ Review",
+  "✓4 ○1"), then to its icon, while the full text stays the accessible name and the tooltip.
+  Each group is a heading holding a disclosure button (`aria-expanded`), with the group's sessions in a list
+  under it, not an ARIA tree: a tree item can't hold its own buttons (each row has a ⋯ menu, each custom group
+  one too), and a tree's arrow-key navigation would take Alt+↑/↓ and the menus' keys. Headings give a screen
+  reader the list of groups, each with its name, summary and expanded state. Each row shows its agent
+  (`claude`, `codex`, `opencode`, `pi`) and, as in the mock, its ⋯ only while pointed at or focused (always on a
+  touch screen). From the terminal, Shift+F6 goes back to the shown session's row.
+  `SessionView.bucketId` names the bucket a session goes back to. Several sessions at once is not in v0.1.
 - **Attention and inbox**: ingests hook events and fallback signals, keeps inbox items and a summary state per session ([6.1](#61-model)), and publishes
   changes on SSE.
 - **Settings and persistence**: atomic JSON files in the state directory.
@@ -263,7 +309,7 @@ does not leak it.
 ### 4.2 Launch
 
 ```txt
-POST /api/sessions {kind, cwd, name?, groupId?, cols?, rows?}
+POST /api/sessions {kind, cwd, name?, groupId? | newGroup?, cols?, rows?}
  → validate (types, lengths, kind allowlist)
  → canonicalise cwd (realpath.native; must exist and be a directory)
  → adapter.detect(): resolve executable on PATH (PATHEXT on Windows), cache version
@@ -1621,8 +1667,9 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | The crash tip | Done in 8a, only from the exit code or signal (the mock's "tests in watch mode" tip would need the agent's output read as fact, which Hangar doesn't do) |
 | Focus toggle (hide the sidebar and inbox) | 8 |
 | Terminal footer: "Typing on" (who has the size) and `cols×rows` | Done in 8a |
-| The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | 8, with the group editing it needs |
-| The launcher's Group field | 8 (groups are automatic by git repository until then) |
+| The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | Move to group: done in 8b (the row's ⋯ menu). Rename, colour and remove: 8b2 |
+| The launcher's Group field | Done in 8b (automatic, a custom group, or a new one named there) |
+| Custom groups: create, rename, colour, collapse, reorder, delete, and moving sessions by menu, keyboard and drag | Done in 8b ([2.2](#22-coordinator)). Selecting several sessions at once: not in v0.1 |
 | The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | Done in 8a as state cards: crashed, exited and lost sessions, and first run. The first-run card's "an agent is detected, and Hangar offers to install its hooks" is not in 8a: detection comes with `doctor` (10), and Hangar never installs hooks into the user's settings ([6.3](#63-claude-code)); sessions it starts get them. "Plan coordinator stopped" comes with the plan board (v0.3); "Hangar isn't running" is the existing banner |
 | Command palette Tab actions and the `>` command prefix | 8, with the palette |
 | Ctrl+N for New session | 8 (accessibility pass: every shortcut is listed and avoids keys the terminal needs) |

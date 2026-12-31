@@ -107,6 +107,8 @@ export interface SessionView {
   attention: SessionAttention;
   /** The custom group, or the automatic bucket's ID when the session isn't in one. */
   groupId: string;
+  /** Its automatic bucket's ID (groups.ts `bucketId`), where it goes back to from a custom group. */
+  bucketId: string;
   colour: SessionColour | null;
   resumable: boolean;
   exitCode: number | null;
@@ -130,7 +132,7 @@ export function statusUnknown(view: Pick<SessionView, 'hooksSilent' | 'attention
 }
 
 export const SESSION_VIEW_FIELDS = [
-  'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'colour', 'resumable', 'exitCode', 'exitSignal',
+  'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'bucketId', 'colour', 'resumable', 'exitCode', 'exitSignal',
   'stoppedByHangar', 'hooksSilent', 'createdAt', 'recreatedFromId',
 ] as const satisfies readonly (keyof SessionView)[];
 
@@ -147,6 +149,8 @@ export function projectSessionView(record: SessionRecord, attention: SessionAtte
     status: record.status,
     attention,
     groupId,
+    // groups.ts bucketId(), spelled out here because groups.ts imports this module.
+    bucketId: `auto:${record.bucketKey}`,
     colour: record.colour ?? null,
     resumable: record.conversationRef !== undefined && record.status !== 'running' && record.status !== 'starting',
     exitCode: typeof record.exit?.code === 'number' ? record.exit.code : null,
