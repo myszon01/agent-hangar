@@ -1,0 +1,16 @@
+{
+  "_comment": "SYNTHETIC, not recorded: shaped by hand from opencode-ai v1.19.6 sources (packages/schema/src/v1/session.ts:543-657, v1/permission.ts:27-66, session-status-event.ts:35-49, session/processor.ts:452-470). Replace with a scrubbed recording when the Founder runs the capture.",
+  "events": [
+    { "id": "evt_1", "type": "session.created", "properties": { "sessionID": "ses_7f3a2b1c0d9eAbCdEfGh123456", "info": { "id": "ses_7f3a2b1c0d9eAbCdEfGh123456", "slug": "x", "projectID": "p", "directory": "/w", "title": "New session", "version": "1.19.6", "time": { "created": 1, "updated": 1 } } } },
+    { "id": "evt_2", "type": "message.updated", "properties": { "sessionID": "ses_7f3a2b1c0d9eAbCdEfGh123456", "info": { "id": "msg_01", "sessionID": "ses_7f3a2b1c0d9eAbCdEfGh123456", "role": "user", "time": { "created": 2 } } } },
+    { "id": "evt_3", "type": "session.created", "properties": { "sessionID": "ses_7f3a2b1c0d8eAbCdEfGh654321", "info": { "id": "ses_7f3a2b1c0d8eAbCdEfGh654321", "parentID": "ses_7f3a2b1c0d9eAbCdEfGh123456", "title": "subagent", "time": { "created": 3, "updated": 3 } } } },
+    { "id": "evt_4", "type": "permission.asked", "properties": { "id": "per_01JH0000000000000000000000", "sessionID": "ses_7f3a2b1c0d9eAbCdEfGh123456", "permission": "bash", "patterns": ["rm -rf build"], "metadata": { "command": "rm -rf build" }, "always": ["rm *"], "tool": { "messageID": "msg_02", "callID": "call_1" } } },
+    { "id": "evt_5", "type": "permission.replied", "properties": { "sessionID": "ses_7f3a2b1c0d9eAbCdEfGh123456", "requestID": "per_01JH0000000000000000000000", "reply": "once" } },
+    { "id": "evt_6", "type": "message.updated", "properties": { "sessionID": "ses_7f3a2b1c0d9eAbCdEfGh123456", "info": { "id": "msg_02", "role": "assistant", "cost": 0.0125, "tokens": { "input": 1000, "output": 200, "reasoning": 0, "cache": { "read": 0, "write": 0 } } } } },
+    { "id": "evt_7", "type": "message.updated", "properties": { "sessionID": "ses_7f3a2b1c0d9eAbCdEfGh123456", "info": { "id": "msg_02", "role": "assistant", "cost": 0.03, "tokens": { "input": 1200, "output": 300, "reasoning": 0, "cache": { "read": 0, "write": 0 } } } } },
+    { "id": "evt_8", "type": "message.updated", "properties": { "sessionID": "ses_7f3a2b1c0d8eAbCdEfGh654321", "info": { "id": "msg_03", "role": "assistant", "cost": 0.01 } } },
+    { "id": "evt_9", "type": "session.idle", "properties": { "sessionID": "ses_7f3a2b1c0d8eAbCdEfGh654321" } },
+    { "id": "evt_10", "type": "session.idle", "properties": { "sessionID": "ses_7f3a2b1c0d9eAbCdEfGh123456" } },
+    { "id": "evt_11", "type": "session.error", "properties": { "sessionID": "ses_7f3a2b1c0d9eAbCdEfGh123456", "error": { "name": "APIError", "data": { "message": "overloaded", "isRetryable": true } } } }
+  ]
+}
