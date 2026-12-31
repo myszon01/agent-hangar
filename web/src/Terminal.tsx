@@ -54,6 +54,8 @@ function openLink(_event: MouseEvent, uri: string): void {
 export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimLaunch?: () => Promise<string | undefined> | undefined }) {
   const host = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<Status>('connecting');
+  /** The PTY's size and whether this tab has it (section 5.4): the header's readout and the footer say so. */
+  const [size, setSize] = useState<{ cols: number; rows: number; mine: boolean; readOnly: boolean }>();
   const [exit, setExit] = useState<string | undefined>();
   /** Keystrokes typed while not connected were dropped (never queued: section 7); shown until connected again. */
   const [dropped, setDropped] = useState(false);
@@ -214,6 +216,7 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
             liveFrom = message.readOnly === true ? Number.POSITIVE_INFINITY : (message.liveFrom ?? (launched ? 0 : message.offset));
             owner = message.readOnly !== true && (message.sizeOwner === true || launched);
             launched = false;
+            setSize({ cols: message.cols, rows: message.rows, mine: owner, readOnly: message.readOnly === true });
             setStatus('live');
             live = true;
             attempts = 0;
@@ -239,6 +242,7 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
             break;
           case 'size':
             owner = message.sizeOwner === true;
+            setSize({ cols: message.cols, rows: message.rows, mine: owner, readOnly: false });
             // Another viewer owns the size: render at its size.
             if (!message.sizeOwner && (term.cols !== message.cols || term.rows !== message.rows)) term.resize(message.cols, message.rows);
             break;
@@ -316,6 +320,7 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
         {status === 'closed' && 'Disconnected'}
         {status === 'signed-out' && 'Signed out'}
         {status === 'exited' && `Exited (${exit ?? ''})`}
+        {size !== undefined && size.cols > 0 && <span className="terminal-size" aria-label={`${size.cols} columns by ${size.rows} rows`}>{size.cols}×{size.rows}</span>}
       </div>
       {trimmed && (
         <div className="terminal-trimmed" role="note">
@@ -339,6 +344,19 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
           </div>
         )}
       </div>
+      {size !== undefined && !size.readOnly && status === 'live' && (
+        <div className="terminal-footer" data-testid="terminal-footer">
+          {size.mine ? (
+            <span>
+              <strong>Typing on</strong> here · the agent's terminal follows this window's size
+            </span>
+          ) : (
+            <span>
+              <strong>Typing on</strong> in another window · shown at its size; type here to take over
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 }
