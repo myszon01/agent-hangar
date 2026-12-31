@@ -129,11 +129,12 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    **Remove** to remove it with its inbox items.
 8. **Restart Hangar under a running session** (reconnect): start a new session, click its terminal and type a
    few characters. In the first terminal press Ctrl+C (or run `agent-hangar stop` in another). You should see:
-   - the banner **Lost connection to Hangar**, and over the terminal **Reconnecting… What you type now is not
-     sent.** Type something: the overlay adds "Some keystrokes were not sent; type them again once connected".
-     Hangar never sends keystrokes later; check the agent didn't get them;
-   - run `agent-hangar start` again within a minute: within about 10 seconds the banner and the overlay go away,
-     the status says **Connected**, and the terminal carries on where it was, without repeating its earlier
+   - the banner **Lost connection to Hangar**, and over the terminal **Reconnecting in 2s… What you type now is
+     not sent.** (counting down to the next try; just **Reconnecting…** while it tries) and a **Retry now** button.
+     Type something: the overlay adds "Some keystrokes were not sent; type them again once connected". Hangar
+     never sends keystrokes later; check the agent didn't get them;
+   - run `agent-hangar start` again within a minute: within about 10 seconds (at once with **Retry now**) the
+     banner and the overlay go away, the status says **Connected**, and the terminal carries on where it was, without repeating its earlier
      output. Typing works again. Don't reload the tab for this step: a reload signs it out (step 6).
 
    The session kept running while Hangar was stopped. The tab retries quickly at first, then every 10 seconds at
@@ -171,11 +172,12 @@ Claude Code made.
    Activity Monitor or Task Manager (a **node** process), or on macOS or Linux:
 
    ```sh
-   pgrep -fl "host/entry.js --state"
+   pgrep -f "host/entry.js --state"
    ```
 
-   It prints the host's process id (pid) and command line, or nothing if no host is running. Then end it with
-   `kill <pid>`, using the number it printed. (A `stop --all` command comes later.)
+   It prints the host's process id (pid), or nothing if no host is running. To check that it is the host,
+   `ps -p <pid> -o args=` shows its command line (it contains `agent-hangar` and `host/entry.js --state`). Then
+   end it with `kill <pid>`, using the number it printed. (A `stop --all` command comes later.)
 3. Remove the command: `npm unlink -g agent-hangar` (option A) or `npm uninstall -g agent-hangar` (option B).
 4. Delete the folders in the table above, the trial folder, and the cloned `agent-hangar` folder (option A).
 
@@ -211,11 +213,13 @@ collect this for you, comes in step 10.)
 
 To try this without filling 2 MiB, make the buffer small: put `{"ringBufferBytes": 65536}` in `settings.json` in
 the settings folder (section 5; create the folder if it doesn't exist), stop every session and the session host
-(section 5, uninstall steps 1 and 2), then `agent-hangar start`. In a session run something full-screen that
-prints, for example `ls -lR ~ | less` in a shell tab of Claude Code (`!ls -lR ~ | less`), or ask Claude Code for
-a long answer. Scroll well past 64 KiB, then reload the tab and run `agent-hangar open`. You should see "[Earlier
-output is no longer available]" briefly, then the program's screen redrawn as it was (`less` redraws its page;
-Claude Code redraws its prompt). Delete `settings.json` afterwards (it takes effect on the next host start).
+(section 5, uninstall steps 1 and 2), then `agent-hangar start`. In a session run something
+full-screen with more than 64 KiB behind it, for example `seq 1 30000 | less` in Claude Code's shell mode
+(`!seq 1 30000 | less`), and press `G` to go to the end (or ask Claude Code for a long answer). Then reload the
+tab and run `agent-hangar open`. You should see the program's screen redrawn as it was (`less` redraws its page;
+Claude Code redraws its prompt). The "[Earlier output is no longer available]" note is written to the normal
+screen, so a full-screen program covers it: you see it only for normal-screen output (for example
+`!seq 1 30000` on its own) and at the top of an ended session's last output. Delete `settings.json` afterwards (it takes effect on the next host start).
 
 ## Optional: recording real hook payloads
 

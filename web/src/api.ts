@@ -180,6 +180,12 @@ export function reconnectDelay(n: number, random: () => number = Math.random): n
   return Math.round(base * (0.75 + random() * 0.5));
 }
 
+/** Asks every reconnect wait (the event stream and terminals) to try now: the "Retry now" button, `online`. */
+export function retryConnectionsNow(): void {
+  window.dispatchEvent(new Event(RETRY_NOW));
+}
+export const RETRY_NOW = 'agent-hangar:retry-now';
+
 export function followEvents(onEvent: (type: string) => void, onSignedOut: () => void): () => void {
   // Event types: the server's, plus `connected`, `disconnected` and `impostor` (a server that failed the check).
   let stopped = false;
@@ -233,7 +239,19 @@ export function followEvents(onEvent: (type: string) => void, onSignedOut: () =>
       // request, and say so until it is back.
       resetServerCheck();
       if (!stopped) onEvent('disconnected');
-      if (!stopped) await new Promise((r) => setTimeout(r, reconnectDelay(attempts++)));
+      if (!stopped) {
+        await new Promise<void>((resolve) => {
+          const wake = () => {
+            clearTimeout(timer);
+            window.removeEventListener(RETRY_NOW, wake);
+            window.removeEventListener('online', wake);
+            resolve();
+          };
+          const timer = setTimeout(wake, reconnectDelay(attempts++));
+          window.addEventListener(RETRY_NOW, wake);
+          window.addEventListener('online', wake);
+        });
+      }
     }
   };
   void run();

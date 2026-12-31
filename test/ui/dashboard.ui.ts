@@ -346,8 +346,10 @@ describe('dashboard (browser)', () => {
 
     // The coordinator stops (the session keeps running in the host): the pane says so, and typing goes nowhere.
     await first.close();
-    const overlay = page.getByRole('alert').filter({ hasText: 'Reconnecting… What you type now is not sent.' });
+    const overlay = page.getByRole('alert').filter({ hasText: 'What you type now is not sent.' });
     await overlay.waitFor();
+    // With the backoff it counts down to the next attempt.
+    await overlay.filter({ hasText: /Reconnecting in \d+s…/ }).waitFor({ timeout: 20_000 });
     await page.keyboard.type('lost');
     await page.keyboard.press('Enter');
     await overlay.filter({ hasText: 'Some keystrokes were not sent' }).waitFor();
@@ -355,6 +357,8 @@ describe('dashboard (browser)', () => {
     // It comes back on the same port: the tab (its credential still in memory) reattaches by itself.
     const second = await ownCoordinator(dir, port);
     try {
+      // Retry now doesn't wait out the countdown.
+      await overlay.getByRole('button', { name: 'Retry now' }).click({ timeout: 2000 }).catch(() => {});
       await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor({ timeout: 20_000 });
       assert.equal(await overlay.count(), 0, 'the overlay is gone');
       await page.getByText('Lost connection to Hangar').waitFor({ state: 'detached' });

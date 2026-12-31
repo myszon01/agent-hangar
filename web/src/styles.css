@@ -259,6 +259,10 @@ code {
   pointer-events: none;
 }
 
+.terminal-overlay button {
+  pointer-events: auto;
+}
+
 .item {
   display: flex;
   gap: 8px;

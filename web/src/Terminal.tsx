@@ -16,7 +16,7 @@ import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
 import { PREAMBLE_PATTERN, TERMINAL_CLOSE, TERMINAL_LIMITS, chunkInput, decodeOutputFrame, type TerminalServerMessage } from '../../src/protocol/terminal.ts';
 import { TERMINAL_SUBPROTOCOL } from '../../src/protocol/version.ts';
-import { currentCredential, ensureServer, reconnectDelay, resetServerCheck } from './api.ts';
+import { RETRY_NOW, currentCredential, ensureServer, reconnectDelay, resetServerCheck, retryConnectionsNow } from './api.ts';
 
 type Status = 'connecting' | 'live' | 'exited' | 'closed' | 'reconnecting' | 'signed-out';
 
@@ -53,6 +53,15 @@ export function Terminal({ sessionId }: { sessionId: string }) {
   const [exit, setExit] = useState<string | undefined>();
   /** Keystrokes typed while not connected were dropped (never queued: section 7); shown until connected again. */
   const [dropped, setDropped] = useState(false);
+  /** When the next reconnect attempt starts (for the countdown), and how to start it now. */
+  const [retryAt, setRetryAt] = useState<number | undefined>();
+  const retryNow = useRef<() => void>(() => {});
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (retryAt === undefined) return;
+    const timer = setInterval(() => setTick((t) => t + 1), 500);
+    return () => clearInterval(timer);
+  }, [retryAt]);
 
   useEffect(() => {
     const element = host.current;
@@ -107,7 +116,12 @@ export function Terminal({ sessionId }: { sessionId: string }) {
     let live = false;
     const again = () => {
       clearTimeout(retry);
-      retry = setTimeout(() => void connect(), reconnectDelay(attempts++));
+      const delay = reconnectDelay(attempts++);
+      setRetryAt(Date.now() + delay);
+      retry = setTimeout(() => {
+        setRetryAt(undefined);
+        void connect();
+      }, delay);
     };
 
     const send = (message: unknown) => {
@@ -226,9 +240,12 @@ export function Terminal({ sessionId }: { sessionId: string }) {
       if (!live && retry !== undefined && !disposed) {
         attempts = 0;
         clearTimeout(retry);
+        setRetryAt(undefined);
         retry = setTimeout(() => void connect(), 0);
       }
     };
+    retryNow.current = () => retryConnectionsNow();
+    window.addEventListener(RETRY_NOW, soon);
     window.addEventListener('online', soon);
     document.addEventListener('visibilitychange', soon);
     const observer = new ResizeObserver(() => sendSize());
@@ -246,6 +263,7 @@ export function Terminal({ sessionId }: { sessionId: string }) {
       clearTimeout(retry);
       observer.disconnect();
       window.removeEventListener('resize', onWindowResize);
+      window.removeEventListener(RETRY_NOW, soon);
       window.removeEventListener('online', soon);
       document.removeEventListener('visibilitychange', soon);
       input.dispose();
@@ -270,7 +288,12 @@ export function Terminal({ sessionId }: { sessionId: string }) {
         <div className="terminal" ref={host} data-testid="terminal" />
         {status === 'reconnecting' && (
           <div className="terminal-overlay" role="alert">
-            Reconnecting… What you type now is not sent.
+            <span>
+              {retryAt !== undefined && retryAt - Date.now() >= 1000 ? `Reconnecting in ${Math.ceil((retryAt - Date.now()) / 1000)}s…` : 'Reconnecting…'} What you type now is not sent.
+            </span>
+            <button type="button" onClick={() => retryNow.current()}>
+              Retry now
+            </button>
             {dropped && <span className="note warn"> Some keystrokes were not sent; type them again once connected.</span>}
           </div>
         )}
