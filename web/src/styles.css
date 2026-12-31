@@ -319,6 +319,11 @@ code {
   white-space: pre-wrap;
 }
 
+.item-earlier {
+  color: var(--muted);
+  font-weight: 400;
+}
+
 .item-detail-label {
   color: var(--muted);
 }

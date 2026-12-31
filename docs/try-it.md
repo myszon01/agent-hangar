@@ -175,7 +175,9 @@ different trial folder per agent if you like; the same one is fine.
 4. **Stop and resume**: click **Stop**, then **Resume**. You should see Codex continue the same conversation (it
    shows the earlier messages), and the session goes back to **○ Idle**: the previous run's review is accepted.
    A session stopped before its first turn finished can't be resumed: Hangar only learns the conversation's ID
-   when a turn ends, and the session says "Nothing to resume: Codex hadn't finished a turn…".
+   when a turn ends, and the session says "Nothing to resume: Codex hadn't finished a turn…". pi is the same
+   before its first answer: it hasn't saved its session file yet, so there is no **Resume**, and the session says
+   why.
 
 ### OpenCode
 
@@ -253,6 +255,9 @@ type.
    | `question` / `answer` | | | | Inbox: question / it leaves |
    | `error` | | | Error | Error |
    | `stop` | Ready for review | Ready for review | Ready for review | Ready for review |
+
+   An `error` stays in the Inbox after **Resume**, as "Previous run: …", until you dismiss it; the resumed
+   session itself shows **○ Idle**.
 
    For OpenCode and pi, each `stop` adds $0.0125 to the session's `"spend"` in `sessions.json` (`"microUsd":
    12500`), and the total carries on across **Resume**.

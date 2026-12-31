@@ -238,7 +238,11 @@ export class SessionManager {
   // Views
 
   #view(record: SessionRecord): SessionView {
-    return projectSessionView(record, this.#o.inbox.attention(record.id), effectiveGroupId(record, this.#groups));
+    const view = projectSessionView(record, this.#o.inbox.attention(record.id), effectiveGroupId(record, this.#groups));
+    // Recorded isn't always resumable (pi before its first answer): offer Resume only when the agent could.
+    const canResume = this.#o.adapters.get(record.kind)?.canResume;
+    if (view.resumable && record.conversationRef !== undefined && canResume !== undefined && !canResume(record.conversationRef, this.#env())) view.resumable = false;
+    return view;
   }
 
   views(): SessionView[] {

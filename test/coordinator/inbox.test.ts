@@ -50,7 +50,13 @@ describe('InboxManager', () => {
     assert.equal(inbox.hasLifecycle(S1), false);
     assert.equal(inbox.attention(S1), 'unknown', 'a new run starts afresh: not the old run\'s review, error or wait');
     assert.equal(inbox.review().length, 0, 'resuming accepts the finished turn');
-    assert.equal(inbox.inbox().length, 0, 'the old run\'s wait and error are superseded');
+    const kept = inbox.inbox();
+    assert.deepEqual(kept.map((i) => [i.kind, i.title, i.earlierRun]), [['error', 'Boom', true]], 'the wait is superseded; the error stays, as the previous run\'s');
+    inbox.restarted(S1);
+    inbox.apply(S1, [{ type: 'session-started' }]);
+    assert.equal(inbox.attention(S1), 'idle', 'an earlier run\'s error doesn\'t make the session Failed');
+    inbox.resolve(kept[0]!.id, { outcome: 'dismissed' });
+    assert.equal(inbox.inbox().length, 0, 'until the user dismisses it');
     inbox.removeSession(S1);
     assert.equal(inbox.review().length, 0);
     await inbox.flush();

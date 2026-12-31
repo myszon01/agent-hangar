@@ -95,6 +95,11 @@ export interface AgentAdapter {
   parseHook?(event: string, payload: unknown): HookResult;
   /** Things the launcher should say about launching this agent here (e.g. a user setting Hangar overrides). */
   notes?(env: NodeJS.ProcessEnv): string[];
+  /**
+   * Whether a recorded conversation can be resumed now (pi: its session file exists; pi writes it after the
+   * first answer). Absent means it can. Cheap and synchronous: it runs for each session view.
+   */
+  canResume?(ref: ConversationRef, env: NodeJS.ProcessEnv): boolean;
 }
 
 export type AgentAdapters = ReadonlyMap<AgentKind, AgentAdapter>;

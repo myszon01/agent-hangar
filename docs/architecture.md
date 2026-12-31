@@ -648,7 +648,10 @@ items** (one record per thing that wants a person, for the inbox and later the p
 An agent without a start hook (`startHook: false` on its adapter: Codex, whose only hook is a finished turn) is
 `idle` once spawned, and its silence before the first turn is not reported as `hooks_silent`. Every new run
 of the agent (each spawn: Resume; a coordinator restart that re-adopts a running agent is not one) starts afresh: the previous run's open `review` items are
-acknowledged and its waits and errors superseded, since the process they came from is gone; the lifecycle is
+acknowledged and its waits superseded, since the process they came from is gone. An error it reported stays
+open, marked `earlierRun` and shown as "Previous run: …", until the user dismisses it, and doesn't make the
+session Failed. Resume is offered only when the agent could resume (`canResume` on the adapter: pi needs its
+session file, written after its first answer); otherwise the session says why (`noResumeReason`). The lifecycle is
 `unknown` until the new run's first hook (or `idle` at once, without a start hook).
 
 **Inbox items** are first-class records in the coordinator:
@@ -830,6 +833,12 @@ values are kept on `globalThis`, so a re-import after a reload still has them. N
 Worker its own `process.env` exactly as Node does (the TUI passes `env` explicitly, which in both runtimes makes
 the Worker's own copy).
 
+What this is not: on Linux, `/proc/<agent pid>/environ` still shows the environment the agent started with,
+token included, to any process of the same user (a tool can read `/proc/$PPID/environ`). Taking the variables
+out of `process.env` stops casual inheritance by tools and nested agents; it is not confidentiality against code
+running as the user. What the token allows is bounded: it is per session, revoked when the run ends, and posts only
+hook events for that session.
+
 The plugin runs in OpenCode's Bun runtime. Its only export is the plugin, because OpenCode treats every export
 of a module as one. It spawns our `notify` with the event JSON as the last argument: no shell, stdio ignored,
 `unref`'d, never awaited. Event shapes follow the runtime (`packages/schema/src/v1/session.ts`,
@@ -881,7 +890,9 @@ paths are absolute.
 - **Hook variables stay out of tools**, as for OpenCode: the extension takes Hangar's hook variables out of
   `process.env` when it loads. pi's bash tool builds its environment from `process.env` each time it runs a
   command (`getShellEnv`, `src/utils/shell.ts:108-120`, called from `src/core/tools/bash.ts:138`). Extensions
-  load before any tool runs, so tools and subagent processes (`pi -p` children) never get the token.
+  load before any tool runs, so tools and subagent processes (`pi -p` children) never get the token. As for
+  OpenCode, the agent's own `/proc/<pid>/environ` on Linux still shows it to same-user processes: this narrows
+  inheritance, it isn't confidentiality against code running as the user ([6.5](#65-opencode)).
 - pi has no built-in permission prompt; only extensions gate, through `tool_call`. pi-ask-user 0.9.0 (the last
   for `@mariozechner`) emits no "question shown" event, so the tool's execution is the signal.
   `@gotgenes/pi-permission-system` 5.11.0 emits only decisions, not "prompt shown", so it isn't mapped; the

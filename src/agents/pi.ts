@@ -146,7 +146,7 @@ export function piAdapter(options: { platform?: NodeJS.Platform } = {}): AgentAd
     kind: 'pi',
     label: 'pi',
     startHook: true,
-    noResumeReason: 'Nothing to resume: pi hadn\'t started a session yet.',
+    noResumeReason: 'Nothing to resume: pi hadn\'t saved its session yet (it does after its first answer).',
     spend: { reported: true, source: 'The cost pi puts on each answer (from its model prices), added up when a turn ends.' },
     model: { placeholder: 'anthropic/claude-sonnet-4-5, or provider/id:thinking', note: 'Passed as --model; empty uses your pi default.', supported: true },
     async detect(env) {
@@ -165,5 +165,14 @@ export function piAdapter(options: { platform?: NodeJS.Platform } = {}): AgentAd
       return { argv: [input.install.executable, ...(input.install.prefixArgs ?? []), ...args], env: {} };
     },
     parseHook: parsePiHook,
+    canResume(ref, env) {
+      if (ref.kind !== 'pi') return false;
+      try {
+        checkPiSessionFile(ref.value, env);
+        return true;
+      } catch {
+        return false;
+      }
+    },
   };
 }

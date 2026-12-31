@@ -327,7 +327,10 @@ function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView
       {props.items.map((item) => (
         <li key={item.id} className={`item item-${item.kind}`}>
           <button type="button" className="item-open" onClick={() => props.onOpen(item.sessionId)}>
-            <span className="item-title">{item.title}</span>
+            <span className="item-title">
+              {item.earlierRun === true && <span className="item-earlier">Previous run: </span>}
+              {item.title}
+            </span>
             {item.detail?.text !== undefined && item.detail.text !== item.title && (
               // The agent's own words (e.g. Codex's last message), shown as text, never as markup.
               <span className="item-detail">

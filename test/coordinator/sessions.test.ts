@@ -1227,7 +1227,7 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
     ['opencode', opencodeAdapter()],
     ['pi', piAdapter()],
   ]);
-  type Item = { kind: string; title: string; detail?: { text?: string } };
+  type Item = { id: string; kind: string; title: string; earlierRun?: boolean; detail?: { text?: string } };
   const kinds: { kind: string; model: string; waits: string[]; answer?: string; spends: boolean; skip?: boolean }[] = [
     // Claude Code's hook commands run through a POSIX shell (Git Bash on Windows, not on every machine).
     { kind: 'claude', model: 'opus', waits: ['permission', 'idle'], spends: false, skip: process.platform === 'win32' },
@@ -1240,6 +1240,31 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
     for (const k of kinds) {
       const out = execFileSync(path.join(bin, k.kind), ['--version'], { encoding: 'utf8', timeout: 10_000 });
       assert.match(out, new RegExp(`stand-in \\(fake ${k.kind}\\)`));
+    }
+  });
+  it('pi stopped before its first answer offers no Resume, and says why; after one it does', async () => {
+    const h = await harness(fresh(), { adapters, agentEnv });
+    try {
+      const view = async (id: string) => sessionOf(await h.api('GET', `/api/sessions/${id}`));
+      const first = sessionOf(await h.api('POST', '/api/sessions', { kind: 'pi', cwd: work }));
+      await eventually(() => h.coordinator.sessions.record(first.id)?.conversationRef);
+      await h.api('POST', `/api/sessions/${first.id}/stop`, {});
+      await eventually(async () => (await statusOf(h, first.id)) === 'exited');
+      assert.equal((await view(first.id)).resumable, false, 'pi wrote no session file yet');
+      const agents = (await h.api('GET', '/api/agents')).body['agents'] as { kind: string; noResumeReason: string }[];
+      assert.match(agents.find((a) => a.kind === 'pi')!.noResumeReason, /^Nothing to resume: pi hadn't saved its session yet/);
+
+      const second = sessionOf(await h.api('POST', '/api/sessions', { kind: 'pi', cwd: work }));
+      await eventually(() => h.coordinator.sessions.record(second.id)?.conversationRef);
+      await h.coordinator.sessions.flush();
+      const hostId = (JSON.parse(readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; hostTarget: { hostId: string } }[] }).sessions.find((r) => r.id === second.id)!.hostTarget.hostId;
+      h.coordinator.hosts.current!.client.write(hostId, 'stop\r');
+      await eventually(async () => ((await h.api('GET', '/api/inbox')).body['review'] as unknown[]).length === 1);
+      await h.api('POST', `/api/sessions/${second.id}/stop`, {});
+      await eventually(async () => (await statusOf(h, second.id)) === 'exited');
+      assert.equal((await view(second.id)).resumable, true, 'its session file exists now');
+    } finally {
+      await h.close();
     }
   });
   for (const k of kinds) {
@@ -1293,9 +1318,16 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
         const resumed = await h.api('POST', `/api/sessions/${s.id}/resume`, {});
         assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
         await eventually(async () => (await statusOf(h, s.id)) === 'running');
-        // A new run starts afresh, for every kind: the old run's review and error are no longer open.
+        // A new run starts afresh, for every kind: Idle, the old run's review accepted. An error it reported
+        // stays in the Inbox, as the previous run's, until it is dismissed.
         await eventually(async () => (await attention()) === 'idle');
-        assert.deepEqual(await inbox(), { inbox: [], review: [] });
+        const after = await inbox();
+        assert.deepEqual(after.review, []);
+        if (k.kind === 'opencode' || k.kind === 'pi') {
+          assert.deepEqual(after.inbox.map((i) => [i.kind, i.earlierRun]), [['error', true]]);
+          assert.equal((await h.api('POST', `/api/inbox/${after.inbox[0]!.id}/resolve`, { outcome: 'dismissed' })).status, 200);
+          assert.deepEqual((await inbox()).inbox, []);
+        } else assert.deepEqual(after.inbox, []);
         await type('stop');
         if (k.spends) assert.equal((await eventually(() => (h.coordinator.sessions.record(s.id)?.spend?.microUsd ?? 0) > 20_000 && h.coordinator.sessions.record(s.id)!.spend)).microUsd, 25_000, 'the earlier run is added, exactly');
         // pi's session file comes back canonical (macOS /var is /private/var): the same file.
