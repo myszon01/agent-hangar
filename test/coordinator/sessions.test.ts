@@ -765,11 +765,15 @@ describe('sessions: hooks and the inbox', () => {
       const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
       await eventually(async () => sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
       await h.coordinator.sessions.flush();
+      // The longest the event loop went without a turn, counting only the CPU time this process used meanwhile: on
+      // a shared CI runner the process is also preempted, which stalls the loop without any work of ours (seen:
+      // 20 to 110 ms on the same code). A real stall, our code busy, uses CPU throughout and still counts.
       let worst = 0;
-      let last = performance.now();
+      let last = { wall: performance.now(), cpu: process.cpuUsage() };
       const timer = setInterval(() => {
-        const now = performance.now();
-        worst = Math.max(worst, now - last);
+        const now = { wall: performance.now(), cpu: process.cpuUsage() };
+        const cpu = process.cpuUsage(last.cpu);
+        worst = Math.max(worst, Math.min(now.wall - last.wall, (cpu.user + cpu.system) / 1000));
         last = now;
       }, 10);
       try {
