@@ -155,6 +155,11 @@ describe('host server messages', () => {
     assert.equal(parseSessionInfoList({}), undefined);
     assert.deepEqual(parseAttachResult({ startOffset: 1, endOffset: 4, gap: true }), { startOffset: 1, endOffset: 4, gap: true });
     assert.equal(parseAttachResult({ startOffset: 1 }), undefined);
+    // A gap's mode preamble: only private-mode sets pass; anything else (a title, a clear, text) is refused.
+    assert.deepEqual(parseAttachResult({ startOffset: 1, endOffset: 4, gap: true, preamble: '\x1b[?1049h\x1b[?25l' }), { startOffset: 1, endOffset: 4, gap: true, preamble: '\x1b[?1049h\x1b[?25l' });
+    for (const preamble of ['\x1b]0;evil\x07', '\x1b[2J', 'text', '\x1b[?1049h'.repeat(17), 5]) {
+      assert.equal(parseAttachResult({ startOffset: 1, endOffset: 4, gap: true, preamble }), undefined, JSON.stringify(preamble));
+    }
   });
 });
 

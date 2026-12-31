@@ -5,6 +5,7 @@
  * socket in either direction. Pure: no Node APIs (the HMAC itself is computed by the caller with node:crypto;
  * this module only fixes what is signed).
  */
+import { PREAMBLE_PATTERN } from './terminal.ts';
 import { isHostId } from './ids.ts';
 import { isRecord, parseJsonStrict } from './json.ts';
 import { HOST_PROTOCOL } from './version.ts';
@@ -266,6 +267,11 @@ export interface AttachResult {
   startOffset: number;
   endOffset: number;
   gap: boolean;
+  /**
+   * With a gap: the terminal modes in force at `startOffset` (a replay checkpoint, section 7), to apply to a fresh
+   * terminal before the replay. Absent from older hosts.
+   */
+  preamble?: string;
 }
 
 export type HostErrorCode =
@@ -514,5 +520,7 @@ export function parseHostInfo(value: unknown): HostInfo | undefined {
 
 export function parseAttachResult(value: unknown): AttachResult | undefined {
   if (!isRecord(value) || !isInt(value['startOffset'], 0, Number.MAX_SAFE_INTEGER) || !isInt(value['endOffset'], 0, Number.MAX_SAFE_INTEGER) || typeof value['gap'] !== 'boolean') return undefined;
-  return { startOffset: value['startOffset'], endOffset: value['endOffset'], gap: value['gap'] };
+  const preamble = value['preamble'];
+  if (preamble !== undefined && (typeof preamble !== 'string' || !PREAMBLE_PATTERN.test(preamble))) return undefined;
+  return { startOffset: value['startOffset'], endOffset: value['endOffset'], gap: value['gap'], ...(preamble !== undefined && preamble !== '' && { preamble }) };
 }

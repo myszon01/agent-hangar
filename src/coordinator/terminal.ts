@@ -34,6 +34,8 @@ interface Viewer {
   pending: OutputChunk[] | undefined;
   /** The size it last asked for (raised to the usable minimum). */
   size?: { cols: number; rows: number };
+  /** It was sent a gap: once its replay ends, the program is asked to repaint (section 7). */
+  repaint?: true;
 }
 
 interface Stream {
@@ -47,7 +49,14 @@ interface Stream {
   /** Attaches and detaches run one at a time. */
   chain: Promise<void>;
   attached: boolean;
+  /** Where the last attach started, and the modes in force there when it followed a gap. */
+  start: { offset: number; preamble: string | undefined };
+  /** A repaint nudge is under way (resized by a column, not yet back). */
+  repainting: boolean;
 }
+
+/** How long the PTY stays one column off before it goes back, during a repaint nudge. */
+export const REPAINT_NUDGE_MS = 120;
 
 export interface TerminalHubOptions {
   sessions: SessionManager;
@@ -91,7 +100,7 @@ export class TerminalHub {
   #stream(sessionId: string, hostId: string, client: HostClient): Stream {
     let stream = this.#streams.get(hostId);
     if (stream === undefined || stream.client !== client) {
-      stream = { sessionId, hostId, client, viewers: new Set(), cols: 0, rows: 0, sizeOwner: undefined, chain: Promise.resolve(), attached: false };
+      stream = { sessionId, hostId, client, viewers: new Set(), cols: 0, rows: 0, sizeOwner: undefined, chain: Promise.resolve(), attached: false, start: { offset: 0, preamble: undefined }, repainting: false };
       this.#streams.set(hostId, stream);
     }
     return stream;
@@ -145,6 +154,7 @@ export class TerminalHub {
         const from = Math.min(...[...stream.viewers].map((v) => v.sent));
         const result = await stream.client.attach(stream.hostId, from);
         stream.attached = true;
+        stream.start = { offset: result.startOffset, preamble: result.gap ? result.preamble : undefined };
         if (fresh !== undefined && stream.viewers.has(fresh)) this.#started(stream, fresh, result.startOffset, result.endOffset);
       } catch (error) {
         this.#o.log(`terminal: could not attach to session ${stream.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
@@ -161,21 +171,47 @@ export class TerminalHub {
     send(viewer.ws, { type: 'hello', offset: endOffset, cols: stream.cols, rows: stream.rows, readOnly: false, sizeOwner: stream.sizeOwner === viewer });
     // Still ahead (output can't shrink, so only if the list above failed): start again from what the ring holds.
     if (viewer.sent > endOffset) viewer.sent = startOffset;
-    if (startOffset > viewer.sent) {
-      send(viewer.ws, { type: 'gap', from: viewer.sent, to: startOffset });
-      viewer.sent = startOffset;
-    }
+    if (startOffset > viewer.sent) this.#gap(stream, viewer, startOffset);
     send(viewer.ws, { type: 'replay-start', from: viewer.sent });
     viewer.replayEnd = endOffset;
-    this.#endReplayIfDone(viewer);
+    this.#endReplayIfDone(stream, viewer);
     for (const chunk of pending) this.#deliver(stream, viewer, chunk);
   }
 
-  #endReplayIfDone(viewer: Viewer): void {
+  /** Output before `to` is gone for this viewer: it resets, takes the modes at `to`, and gets a repaint after. */
+  #gap(stream: Stream, viewer: Viewer, to: number): void {
+    const preamble = stream.start.offset === to ? stream.start.preamble : undefined;
+    send(viewer.ws, { type: 'gap', from: viewer.sent, to, ...(preamble !== undefined && { preamble }) });
+    viewer.sent = to;
+    viewer.repaint = true;
+  }
+
+  #endReplayIfDone(stream: Stream, viewer: Viewer): void {
     if (viewer.replayEnd !== undefined && viewer.sent >= viewer.replayEnd) {
       send(viewer.ws, { type: 'replay-end', offset: viewer.replayEnd });
       viewer.replayEnd = undefined;
     }
+    if (viewer.replayEnd === undefined && viewer.repaint === true) {
+      delete viewer.repaint;
+      this.#repaint(stream);
+    }
+  }
+
+  /**
+   * Asks the program to redraw (section 7, docs/spikes/replay.md): resize the PTY by one column and back, which
+   * full-screen and inline programs answer with a full redraw. Every viewer sees the redraw; the size returns to
+   * the owner's after REPAINT_NUDGE_MS.
+   */
+  #repaint(stream: Stream): void {
+    if (stream.repainting || stream.cols === 0 || stream.rows === 0) return;
+    stream.repainting = true;
+    const nudged = stream.cols > TERMINAL_LIMITS.usableCols ? stream.cols - 1 : stream.cols + 1;
+    stream.client.resize(stream.hostId, nudged, stream.rows).catch(() => {});
+    setTimeout(() => {
+      stream.repainting = false;
+      if (this.#streams.get(stream.hostId) !== stream) return;
+      stream.client.resize(stream.hostId, stream.cols, stream.rows).catch(() => {});
+    }, REPAINT_NUDGE_MS).unref();
   }
 
   #deliver(stream: Stream, viewer: Viewer, chunk: OutputChunk): void {
@@ -185,19 +221,16 @@ export class TerminalHub {
     }
     const end = chunk.offset + chunk.data.length;
     if (end <= viewer.sent) return; // already sent (a re-attach for another viewer replays it)
-    if (chunk.offset > viewer.sent) {
-      send(viewer.ws, { type: 'gap', from: viewer.sent, to: chunk.offset });
-      viewer.sent = chunk.offset;
-    }
+    if (chunk.offset > viewer.sent) this.#gap(stream, viewer, chunk.offset);
     let data = chunk.data.subarray(viewer.sent - chunk.offset);
     if (viewer.replayEnd !== undefined && viewer.sent < viewer.replayEnd && end > viewer.replayEnd) {
       const cut = viewer.replayEnd - viewer.sent;
       this.#sendOutput(stream, viewer, data.subarray(0, cut));
       data = data.subarray(cut);
     }
-    this.#endReplayIfDone(viewer);
+    this.#endReplayIfDone(stream, viewer);
     this.#sendOutput(stream, viewer, data);
-    this.#endReplayIfDone(viewer);
+    this.#endReplayIfDone(stream, viewer);
   }
 
   #sendOutput(stream: Stream, viewer: Viewer, data: Uint8Array): void {

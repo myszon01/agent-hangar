@@ -164,6 +164,17 @@ describe('sessions', () => {
     assert.deepEqual(result, { startOffset: 36, endOffset: 100, gap: true });
   });
 
+  it('after a gap, says which modes are in force where the replay starts (section 7)', async () => {
+    const c = await client();
+    const { hostId } = await c.spawn(spawnReq);
+    // Full-screen program: the alternate screen and bracketed paste were switched on long before what the ring
+    // still holds. (Checkpoints come every 4 KiB, more than this 64-byte ring holds, so the replay starts at the
+    // ring with the modes now; test/host/vt.test.ts covers the checkpoints.)
+    backend.processes[0]!.emit('\x1b[?1049h\x1b[?2004h' + 'x'.repeat(100));
+    const result = await c.attach(hostId, 0);
+    assert.deepEqual(result, { startOffset: 116 - 64, endOffset: 116, gap: true, preamble: '\x1b[?1049h\x1b[?2004h' });
+  });
+
   it('broadcasts exit to every client, keeps the record, and forgets it on request', async () => {
     const a = await client();
     const b = await client();

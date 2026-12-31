@@ -14,7 +14,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links';
 import { Terminal as XTerm } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
-import { TERMINAL_CLOSE, TERMINAL_LIMITS, chunkInput, decodeOutputFrame, type TerminalServerMessage } from '../../src/protocol/terminal.ts';
+import { PREAMBLE_PATTERN, TERMINAL_CLOSE, TERMINAL_LIMITS, chunkInput, decodeOutputFrame, type TerminalServerMessage } from '../../src/protocol/terminal.ts';
 import { TERMINAL_SUBPROTOCOL } from '../../src/protocol/version.ts';
 import { currentCredential, ensureServer, resetServerCheck } from './api.ts';
 
@@ -133,7 +133,11 @@ export function Terminal({ sessionId }: { sessionId: string }) {
             offset = message.from;
             break;
           case 'gap':
-            term.write(`\r\n\x1b[2m[${message.to - message.from} bytes of earlier output are no longer available]\x1b[0m\r\n`);
+            // What this screen showed (or would have) is gone: start clean, say so, and take the modes in force
+            // where the replay starts (section 7). The program repaints once the replay ends.
+            term.reset();
+            term.write('\x1b[2m[Earlier output is no longer available]\x1b[0m\r\n');
+            if (typeof message.preamble === 'string' && PREAMBLE_PATTERN.test(message.preamble)) term.write(message.preamble);
             offset = message.to;
             break;
           case 'size':

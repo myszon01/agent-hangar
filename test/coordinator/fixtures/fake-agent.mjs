@@ -49,6 +49,15 @@ process.stdin.on('data', (data) => {
     else if (word === 'idle') notify('idle', { message: 'Fake agent is waiting for your input' });
     else if (word === 'prompt' || word === 'stop') notify(word, {});
     else if (word === 'size') process.stdout.write(`size ${process.stdout.columns}x${process.stdout.rows}\r\n`);
+    else if (word === 'fullscreen') {
+      // Like a full-screen TUI: the alternate screen and bracketed paste, and a redraw on every resize.
+      process.stdout.write('\x1b[?1049h\x1b[?2004h');
+      process.stdout.on('resize', () => process.stdout.write(`\x1b[H\x1b[2Jredraw ${process.stdout.columns}x${process.stdout.rows}\r\n`));
+    } else if (/^flood \d+$/.test(word)) {
+      // About n KiB of lines with colours and non-ASCII, to push earlier output out of the ring.
+      const n = Number(word.slice(6));
+      for (let i = 0; i < n * 16; i++) process.stdout.write(`\x1b[3${i % 8}mflood ${String(i).padStart(6, '0')} é ✓ ${'.'.repeat(36)}\x1b[0m\r\n`);
+    }
     process.stdout.write(`got ${word}\r\n`);
   }
 });

@@ -934,19 +934,20 @@ The rule: **never replay human keystrokes**. Output can be replayed; input canno
   jitter), putting its offset in the upgrade URL ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)). The
   server replays from the ring buffer (`replay-start` … `replay-end`) and continues live. If the offset is gone,
   it sends `gap`; the client resets the terminal and replays what the buffer holds.
-- **Replay boundaries (known problem, spike before step 6)**: replay from an arbitrary offset can start in the
-  middle of an escape sequence, and the bytes before it may have switched to the alternate screen, set scroll
-  regions, modes or colours that the replay never shows. Two options, to be decided by a spike:
-  1. **Terminal-state snapshot**: the coordinator (not the host) keeps a headless terminal emulator per session
-     (`@xterm/headless` + the serialize addon) fed from the stream, and on reconnect sends a serialized screen
-     (alternate screen, modes, cursor) followed by live output from the snapshot's offset.
-  2. **Safe boundary + forced repaint**: the host records offsets where the parser was in the ground state;
-     replay starts at the latest safe offset before the requested one, and after replay the coordinator nudges a
-     repaint (resize by one column and back, which full-screen TUIs answer with a redraw).
-  Option 1 is more faithful but costs memory and CPU per session, adds `@xterm/headless` against L12's
-  dependency target, and, because the snapshot lives in the coordinator, a coordinator restart loses it (the
-  first reconnect after a restart then falls back to option 2). Option 2 is cheap but relies on the TUI
-  repainting. The spike measures both with the four agents and picks one.
+- **Replay boundaries (decided by [the replay spike](spikes/replay.md): safe boundary + forced repaint)**: replay
+  from an arbitrary offset can start in the middle of an escape sequence or UTF-8 character, and the bytes before
+  it may have switched to the alternate screen or set modes the replay never shows. The spike compared a
+  terminal-state snapshot in the coordinator (`@xterm/headless`) with checkpoints in the host and a repaint, on
+  vim, less, top, tmux and an Ink-like inline program: the repaint restores the screen in every case, the
+  snapshot misses some modes, costs about a megabyte per session and is lost on a coordinator restart. So:
+  - the host runs each session's output through a small state machine (`src/host/vt.ts`) that keeps a checkpoint
+    every 4 KiB at a byte outside any sequence or character, with the modes in force there (alternate screen,
+    application cursor keys, bracketed paste, mouse and focus reporting, cursor visibility);
+  - a viewer whose offset is still in the ring gets exactly the bytes after it (its terminal already has the
+    state); one that needs evicted bytes gets `gap` with the checkpoint's modes as `preamble`, resets its
+    terminal, applies them, gets the replay from the checkpoint, and the coordinator then resizes the PTY by one
+    column and back, which programs answer with a full redraw. The ring's size is `ringBufferBytes` in
+    `config/settings.json` (64 KiB to 64 MiB, default 2 MiB), read when the host starts.
 - **SSE**: `Last-Event-ID` resume or `reset` → refetch `/api/state` (see [5.3](#53-sse-apievents)).
 - **Coordinator restart**: the SPA sees both streams drop, polls `/api/health`, re-authenticates with its
   credential (still in the open tab's memory), refetches state, and reattaches terminals with their offsets. Host offsets are per host target, so

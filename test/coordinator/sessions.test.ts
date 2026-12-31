@@ -837,6 +837,46 @@ function viewer(h: Harness, id: string, options: { offset?: number; origin?: str
 }
 
 describe('sessions: terminal WebSocket', () => {
+  it('a viewer whose history was evicted gets a gap with the modes in force, a clean start, and a repaint', async () => {
+    const paths = fresh();
+    // The smallest ring the settings allow (64 KiB), so a little output evicts the start (read by the host).
+    mkdirSync(paths.config, { recursive: true });
+    writeFileSync(path.join(paths.config, 'settings.json'), JSON.stringify({ ringBufferBytes: 64 * 1024 }));
+    const h = await harness(paths);
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, cols: 100, rows: 30 }));
+      const a = await viewer(h, s.id);
+      await eventually(() => a.output().includes('fake agent ready'));
+      a.ws.send(JSON.stringify({ type: 'input', data: 'fullscreen\r' }));
+      await eventually(() => a.output().includes('got fullscreen'));
+      a.ws.send(JSON.stringify({ type: 'input', data: 'flood 200\r' }));
+      await eventually(() => a.output().includes('got flood 200'), 20_000);
+      a.ws.close();
+      await a.closed;
+
+      // A new viewer from the start (a reload): the start is gone.
+      const b = await viewer(h, s.id);
+      await eventually(() => b.messages.some((m) => m['type'] === 'replay-end'));
+      const gap = b.messages.find((m) => m['type'] === 'gap');
+      assert.ok(gap !== undefined, 'a gap');
+      assert.equal(gap['from'], 0);
+      assert.equal(gap['preamble'], '\x1b[?1049h\x1b[?2004h', 'the alternate screen and bracketed paste, switched on before the gap');
+      // The replay starts at a checkpoint: not inside a character (no replacement character from a cut UTF-8
+      // sequence) and not inside an escape sequence (no leftover parameters such as "2m" at the start).
+      const replayed = b.output();
+      assert.ok(!replayed.startsWith('\uFFFD'), `not inside a character: ${JSON.stringify(replayed.slice(0, 20))}`);
+      assert.doesNotMatch(replayed, /^[0-9;?]*[@-~]/, 'not inside an escape sequence');
+      assert.match(replayed, /flood \d{6}/);
+      // And the program is asked to repaint: resized by one column and back.
+      await eventually(() => b.output().includes('redraw 99x30'));
+      await eventually(() => b.output().includes('redraw 100x30'));
+      const info = (await h.coordinator.hosts.current!.client.list()).find((x) => x.hostId === h.coordinator.sessions.record(s.id)?.hostTarget?.hostId);
+      assert.equal(`${info?.cols}x${info?.rows}`, '100x30', 'the size is back');
+    } finally {
+      await h.close();
+    }
+  });
+
   it('replays, then streams live output; input reaches the agent; a second viewer and a reconnect get no duplicates', async () => {
     const h = await harness();
     try {
