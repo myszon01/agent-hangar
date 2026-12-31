@@ -61,6 +61,32 @@ describe('VtTracker (replay checkpoints, section 7)', () => {
     assert.deepEqual(vt.modes(), { altScreen: false, set: [] });
   });
 
+  it('acts on C1 controls sent as UTF-8 as xterm does, and drops bytes that cannot start a character', () => {
+    // U+009B is CSI and U+009D OSC (C2 9B, C2 9D): an agent can switch modes or open a string with them.
+    const vt = new VtTracker();
+    vt.feed(bytes('\u009b?1049h\u009b?2004h'));
+    assert.deepEqual(vt.modes(), { altScreen: true, set: [2004] });
+    // A C1 OSC hides mode-like text until ST (U+009C)...
+    vt.feed(bytes('\u009d0;[?1h\u009c'));
+    assert.deepEqual(vt.modes().set, [2004]);
+    // ...and a C1 CSI inside a string ends the string and acts.
+    vt.feed(bytes('\u009d0;title\u009b?1h'));
+    assert.deepEqual(vt.modes().set, [1, 2004]);
+    // A raw 0x9B is not UTF-8: xterm drops it, so what follows is text.
+    const raw = new VtTracker();
+    raw.feed(new Uint8Array([0x9b, ...bytes('?1049h')]));
+    assert.equal(raw.modes().altScreen, false);
+
+    // No checkpoint inside a C1 string, whatever the split.
+    const c1 = new VtTracker();
+    const data = bytes(filler(CHECKPOINT_EVERY_BYTES - 3) + '\u009d0;' + filler(200) + '\u009c' + filler(10));
+    for (let at = 0; at < data.length; at += 3) c1.feed(data.subarray(at, at + 3));
+    const start = CHECKPOINT_EVERY_BYTES - 3;
+    const end = start + 2 + 2 + 200 + 2;
+    for (const { offset } of c1.checkpoints) assert.ok(offset <= start || offset >= end, `checkpoint ${offset} is not inside the string`);
+    assert.ok(c1.checkpoints.some((p) => p.offset >= end), 'checkpoints after the string');
+  });
+
   it('finds the first checkpoint at or after an offset, with the modes in force there', () => {
     const vt = new VtTracker();
     vt.feed(bytes(filler(CHECKPOINT_EVERY_BYTES)));

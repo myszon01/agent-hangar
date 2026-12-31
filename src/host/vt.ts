@@ -58,6 +58,8 @@ export class VtTracker {
   #state: ParserState = STATE.ground;
   /** Continuation bytes still expected for the current UTF-8 character. */
   #utf8 = 0;
+  /** The code point being decoded. */
+  #codePoint = 0;
   /** Parameters of the CSI being read, as text (digits, `;`, `?`, ...). */
   #params = '';
   #altScreen = false;
@@ -105,61 +107,78 @@ export class VtTracker {
     return undefined;
   }
 
+  /**
+   * Decodes UTF-8 in every state, as xterm.js does before its parser sees anything: a C1 control sent as UTF-8
+   * (U+009B is C2 9B) acts like its ESC form, and a byte that can't start a character is dropped.
+   */
   #byte(b: number): void {
-    // ESC, CAN and SUB interrupt anything; C0 controls other than ESC are executed inside CSI.
-    if (b === 0x18 || b === 0x1a) {
+    if (this.#utf8 > 0) {
+      if ((b & 0xc0) === 0x80) {
+        this.#codePoint = (this.#codePoint << 6) | (b & 0x3f);
+        if (--this.#utf8 === 0) this.#char(this.#codePoint);
+        return;
+      }
+      this.#utf8 = 0; // malformed: drop what was started, and take this byte afresh
+    }
+    if (b < 0x80) this.#char(b);
+    else if (b >= 0xc2 && b <= 0xdf) [this.#utf8, this.#codePoint] = [1, b & 0x1f];
+    else if (b >= 0xe0 && b <= 0xef) [this.#utf8, this.#codePoint] = [2, b & 0x0f];
+    else if (b >= 0xf0 && b <= 0xf4) [this.#utf8, this.#codePoint] = [3, b & 0x07];
+    // Anything else (a lone 0x80-0xBF, 0xC0, 0xC1, 0xF5-0xFF) can't start a character: xterm drops it, and so do we.
+  }
+
+  #char(c: number): void {
+    // CAN and SUB cancel anything.
+    if (c === 0x18 || c === 0x1a) {
       this.#state = STATE.ground;
-      this.#utf8 = 0;
+      return;
+    }
+    // C1 controls act in any state, like ESC followed by c - 0x40 (CSI, OSC, DCS, SOS, PM, APC); ST ends a string.
+    if (c >= 0x80 && c <= 0x9f) {
+      if (c === 0x9c) this.#state = STATE.ground;
+      else {
+        this.#state = STATE.escape;
+        this.#char(c - 0x40);
+      }
       return;
     }
     switch (this.#state) {
       case STATE.ground:
-        if (this.#utf8 > 0) {
-          if ((b & 0xc0) === 0x80) {
-            this.#utf8--;
-            return;
-          }
-          this.#utf8 = 0; // malformed: start over with this byte
-        }
-        if (b === 0x1b) this.#state = STATE.escape;
-        else if (b === 0x9b) this.#startCsi(); // C1 CSI (8-bit), rare
-        else if (b >= 0xc2 && b <= 0xdf) this.#utf8 = 1;
-        else if (b >= 0xe0 && b <= 0xef) this.#utf8 = 2;
-        else if (b >= 0xf0 && b <= 0xf4) this.#utf8 = 3;
+        if (c === 0x1b) this.#state = STATE.escape;
         return;
       case STATE.escape:
-        if (b === 0x5b) this.#startCsi(); // [
-        else if (b === 0x5d) this.#state = STATE.osc; // ]
-        else if (b === 0x50 || b === 0x58 || b === 0x5e || b === 0x5f) this.#state = STATE.string; // P X ^ _
-        else if (b >= 0x20 && b <= 0x2f) this.#state = STATE.escapeIntermediate;
-        else if (b === 0x1b) this.#state = STATE.escape;
+        if (c === 0x5b) this.#startCsi(); // [
+        else if (c === 0x5d) this.#state = STATE.osc; // ]
+        else if (c === 0x50 || c === 0x58 || c === 0x5e || c === 0x5f) this.#state = STATE.string; // P X ^ _
+        else if (c >= 0x20 && c <= 0x2f) this.#state = STATE.escapeIntermediate;
+        else if (c === 0x1b) this.#state = STATE.escape;
         else this.#state = STATE.ground; // a final byte (or a C0 control, executed): done
         return;
       case STATE.escapeIntermediate:
-        if (b >= 0x30 && b <= 0x7e) this.#state = STATE.ground;
-        else if (b === 0x1b) this.#state = STATE.escape;
+        if (c >= 0x30 && c <= 0x7e) this.#state = STATE.ground;
+        else if (c === 0x1b) this.#state = STATE.escape;
         return;
       case STATE.csi:
-        if (b >= 0x40 && b <= 0x7e) {
-          this.#endCsi(b);
+        // C0 controls other than ESC, CAN and SUB are executed inside CSI without ending it.
+        if (c >= 0x40 && c <= 0x7e) {
+          this.#endCsi(c);
           this.#state = STATE.ground;
-        } else if (b === 0x1b) this.#state = STATE.escape;
-        else if (b >= 0x20 && b <= 0x3f && this.#params.length < 64) this.#params += String.fromCharCode(b);
+        } else if (c === 0x1b) this.#state = STATE.escape;
+        else if (c >= 0x20 && c <= 0x3f && this.#params.length < 64) this.#params += String.fromCharCode(c);
         return;
       case STATE.osc:
-        if (b === 0x07) this.#state = STATE.ground;
-        else if (b === 0x1b) this.#state = STATE.stringEscape;
+        if (c === 0x07) this.#state = STATE.ground;
+        else if (c === 0x1b) this.#state = STATE.stringEscape;
         return;
       case STATE.string:
-        if (b === 0x1b) this.#state = STATE.stringEscape;
-        else if (b === 0x9c) this.#state = STATE.ground;
+        if (c === 0x1b) this.#state = STATE.stringEscape;
         return;
       case STATE.stringEscape:
         // ST is ESC \; any other ESC sequence also ends the string (as xterm does) and starts a new one.
-        if (b === 0x5c) this.#state = STATE.ground;
+        if (c === 0x5c) this.#state = STATE.ground;
         else {
           this.#state = STATE.escape;
-          this.#byte(b);
+          this.#char(c);
         }
         return;
     }
