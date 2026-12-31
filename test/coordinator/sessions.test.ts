@@ -603,7 +603,7 @@ describe('sessions: hooks and the inbox', () => {
       });
       assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'review');
       assert.equal((await h.api('POST', `/api/inbox/${review[0]!.id}/resolve`, { outcome: 'denied' })).status, 400, 'v0.1 resolves only accepted or dismissed');
-      assert.equal((await h.api('POST', `/api/sessions/${s.id}/acknowledge`, {})).status, 200);
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/attention/ack`, {})).status, 200);
       assert.equal(((await h.api('GET', '/api/inbox')).body['review'] as Item[]).length, 0);
       assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'idle');
       assert.equal((await h.api('POST', `/api/inbox/${review[0]!.id}/resolve`, { outcome: 'dismissed' })).status, 409, 'already resolved');

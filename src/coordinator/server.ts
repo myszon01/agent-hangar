@@ -288,9 +288,9 @@ export class CoordinatorServer {
   /** `/api/sessions…` and `/api/groups` (section 5.2). */
   async #sessionRoutes(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
     const notFound = () => new HttpError(404, 'not_found', `no route ${method} ${pathname.slice(0, 100)}`);
-    const parts = pathname.split('/'); // ['', 'api', 'sessions', id?, action?]
+    const parts = pathname.split('/'); // ['', 'api', 'sessions', id?, action?, 'ack'?]
     if (parts[2] !== 'sessions' && parts[2] !== 'groups') throw notFound();
-    if (parts.length > 5 || (parts[2] === 'groups' && parts.length !== 3)) throw notFound();
+    if (parts.length > 6 || (parts[2] === 'groups' && parts.length !== 3)) throw notFound();
     this.#requireCredential(req);
     if (method !== 'GET') this.#requireOwnOrigin(req);
     const sessions = this.#options.sessions;
@@ -314,7 +314,9 @@ export class CoordinatorServer {
       }
       const id = sessionIdFromPath(parts[3]);
       if (id === undefined) throw notFound();
-      const action = parts[4];
+      // Actions: stop, resume, attention/ack (the only two-part one).
+      const action = parts.length === 6 ? (parts[4] === 'attention' && parts[5] === 'ack' ? 'attention/ack' : undefined) : parts[4];
+      if (parts.length === 6 && action === undefined) throw notFound();
       if (action === undefined) {
         if (method === 'GET') return sendJson(res, 200, { session: sessions.view(id) });
         if (method === 'DELETE') {
@@ -326,9 +328,9 @@ export class CoordinatorServer {
         if (patch === undefined) throw new HttpError(400, 'bad_request', 'expected one or more of {name, colour, groupId}');
         return sendJson(res, 200, { session: sessions.patch(id, patch) });
       }
-      if (method !== 'POST' || (action !== 'stop' && action !== 'resume' && action !== 'acknowledge')) throw notFound();
+      if (method !== 'POST' || (action !== 'stop' && action !== 'resume' && action !== 'attention/ack')) throw notFound();
       await readJsonBody(req);
-      if (action === 'acknowledge') {
+      if (action === 'attention/ack') {
         sessions.acknowledge(id);
         return sendJson(res, 200, { session: sessions.view(id) });
       }

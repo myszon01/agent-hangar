@@ -87,7 +87,7 @@ export function App() {
   const select = (id: string) => {
     setSelected(id);
     // Looking at a session accepts its finished turn (6.1).
-    if (sessions.get(id)?.attention === 'review') void run(() => api('POST', `/api/sessions/${id}/acknowledge`, {}));
+    if (sessions.get(id)?.attention === 'review') void run(() => api('POST', `/api/sessions/${id}/attention/ack`, {}));
   };
 
   if (phase === 'signing-in') return <main className="center">Signing in…</main>;
