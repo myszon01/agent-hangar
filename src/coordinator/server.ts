@@ -87,8 +87,8 @@ export interface CoordinatorServerOptions {
   webRoot?: string | null;
   /** Per-session hook tokens, for the hook challenge. */
   hookTokens?: HookTokens;
-  /** Limits challenge answers (dashboard and hook); tests give it a fixed clock. */
-  challengeRate?: ChallengeRate;
+  /** Limit challenge answers, one per route (dashboard and hook); tests give them a fixed clock. */
+  challengeRates?: { spa: ChallengeRate; hook: ChallengeRate };
   /** The attention inbox; without it the inbox routes answer 503. */
   inbox?: InboxManager;
   /** The session registry; without it the session and group routes answer 503. */
@@ -180,12 +180,12 @@ export class CoordinatorServer {
   /** Authenticated terminal sockets and the credential each used, so a revoke closes them. */
   readonly #sockets = new Map<WebSocket, string>();
   #unauthenticated = 0;
-  readonly #challengeRate: ChallengeRate;
+  readonly #challengeRates: { spa: ChallengeRate; hook: ChallengeRate };
   readonly #credentialCheck: ReturnType<typeof setInterval>;
 
   constructor(options: CoordinatorServerOptions) {
     this.#options = options;
-    this.#challengeRate = options.challengeRate ?? new ChallengeRate();
+    this.#challengeRates = options.challengeRates ?? { spa: new ChallengeRate(), hook: new ChallengeRate() };
     this.#limits = { ...SERVER_LIMITS, ...options.timings };
     this.#webRoot = options.webRoot === undefined ? defaultWebRoot() : options.webRoot ?? undefined;
     this.#challenges = new ControlChallenges(options.controlSecret, options.now);
@@ -236,6 +236,8 @@ export class CoordinatorServer {
       });
     });
     this.#port = (this.#server.address() as AddressInfo).port;
+    const revoked = this.#options.credentials.bindPort(this.#port);
+    if (revoked > 0) this.#options.log?.(`signed out ${revoked} dashboard tab(s) from another port; run \`agent-hangar open\` to sign in at this one`);
     this.#origins = ownOrigins(this.#port, { dev: this.#options.dev === true });
     return this.#port;
   }
@@ -283,7 +285,7 @@ export class CoordinatorServer {
         this.#requireOwnOrigin(req);
         const challenge = parseSpaChallenge(await readJsonBody(req));
         if (challenge === undefined) throw new HttpError(400, 'bad_request', 'expected {id, nonce}');
-        if (!this.#challengeRate.take()) throw new HttpError(429, 'too_many_requests', 'too many challenges; try again shortly');
+        if (!this.#challengeRates.spa.take(challenge.id)) throw new HttpError(429, 'too_many_requests', 'too many challenges; try again shortly');
         return sendJson(res, 200, { proof: this.#options.credentials.proof(challenge.id, challenge.nonce, this.#port) });
       }
       case 'POST /api/auth/launch-code':
@@ -440,7 +442,7 @@ export class CoordinatorServer {
       // notify asks first and sends its token only if the answer proves this is its coordinator.
       const challenge = parseHookChallenge(await readJsonBody(req));
       if (challenge === undefined || this.#options.hookTokens === undefined) throw new HttpError(400, 'bad_request', 'expected {nonce}');
-      if (!this.#challengeRate.take()) throw new HttpError(429, 'too_many_requests', 'too many challenges; try again shortly');
+      if (!this.#challengeRates.hook.take(id)) throw new HttpError(429, 'too_many_requests', 'too many challenges; try again shortly');
       return sendJson(res, 200, { proof: this.#options.hookTokens.proof(id, challenge.nonce, this.#port) });
     }
     const token = bearerToken(req.headers.authorization, CREDENTIAL_PATTERN);

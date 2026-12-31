@@ -297,6 +297,11 @@ describe('dashboard (browser)', () => {
       req.on('data', (d) => (body += d));
       req.on('end', () => {
         seen.push({ url: req.url ?? '', ...(req.headers.authorization !== undefined && { authorization: req.headers.authorization }), body });
+        if (req.method === 'GET' && !(req.url ?? '').startsWith('/api/')) {
+          // Its own page: whatever the browser keeps for this origin is now its to read.
+          res.writeHead(200, { 'Content-Type': 'text/html' });
+          return void res.end('<!doctype html><title>not hangar</title>');
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ proof: 'ab'.repeat(32), sessions: [] }));
       });
@@ -321,6 +326,31 @@ describe('dashboard (browser)', () => {
         assert.ok(!r.body.includes(credential), `no credential in the body of ${r.url}`);
         assert.ok(r.url === '/api/auth/verify' || r.url.startsWith('/api/auth/verify'), `only the check reached it: ${r.url}`);
       }
+
+      // The squatter's own page, in a new tab of the same origin, asks the dashboard tabs for the credential, and
+      // then the old tab is reloaded (now showing the squatter's page): neither the channel nor storage has it.
+      const thief = await context.newPage();
+      await thief.goto(`http://127.0.0.1:${oldPort}/steal.html`);
+      const overChannel = await thief.evaluate(
+        () =>
+          new Promise<string[]>((resolve) => {
+            const got: string[] = [];
+            const channel = new BroadcastChannel('agent-hangar.auth');
+            channel.onmessage = (event) => got.push(JSON.stringify(event.data));
+            channel.postMessage({ type: 'request' });
+            setTimeout(() => resolve(got), 1000);
+          }),
+      );
+      assert.ok(!overChannel.some((m) => m.includes(credential)), `the channel gave nothing away: ${overChannel.join(', ')}`);
+      await page.reload();
+      assert.equal(await page.evaluate(() => sessionStorage.getItem('agent-hangar.credential')), null, 'storage was cleared');
+
+      // And the credential would be useless anyway: it was issued for the old port, so the coordinator now on
+      // another one refuses it.
+      const replay = await fetch(`http://127.0.0.1:${second.port}/api/state`, {
+        headers: { Authorization: `Bearer ${credential}`, Origin: `http://127.0.0.1:${second.port}` },
+      });
+      assert.equal(replay.status, 401, 'a credential from the old port is refused at the new one');
     } finally {
       await context.close();
       squatter.close();

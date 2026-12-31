@@ -523,9 +523,19 @@ sends `POST /api/auth/verify {id, nonce}` without its credential, where
 "agent-hangar/spa/v1" ‖ id ‖ nonce ‖ port)` with WebCrypto (`spaProofInput` in `src/protocol/http.ts`). The
 coordinator keeps exactly that inner hash, so it can answer; a squatter has only a hash of it. For an unknown id
 the answer is keyed by a per-process secret, as stable as a real one, so the route doesn't tell which credentials
-exist. The hook challenge ([5.5](#55-hook-ingress)) is the same idea; both are rate limited (100 answers a
-second, then 429). A tab that meets an impostor sends it nothing and says Hangar has probably moved
-(`agent-hangar open`).
+exist. The hook challenge ([5.5](#55-hook-ingress)) is the same idea. Each route is rate limited per key (10
+answers a second per credential id or session id, 1000 in all, then 429), so a flood about one key doesn't starve
+the real tab or the hooks; notify asks once more after a short pause on 429. A tab that meets an impostor sends it
+nothing, forgets its credential (memory and `sessionStorage`), tells the origin's other tabs to do the same, and
+says Hangar has probably moved (`agent-hangar open`).
+
+**A credential works only on the port it was issued on.** The proof keeps a tab from sending to a squatter, but
+it can't protect what the browser keeps per origin: whatever serves the port next owns the origin, its storage
+and its `BroadcastChannel`, and its own page can read them. So each stored credential records its port; the
+coordinator refuses one presented on another port, and when it starts listening it revokes every credential
+issued for a different port (a new origin needs `agent-hangar open` anyway). That also covers a squatter that
+replays later, once Hangar is back on the old port: those credentials were revoked at the hop. And a tab hands its
+credential to another tab only while its own server has just proven itself.
 
 There is **no ambient credential**. Browsers don't isolate cookies by port, and `SameSite` ignores ports, so a
 cookie set by `127.0.0.1:4317` would also be sent to every other server on `127.0.0.1:*`: another user's server,
@@ -580,7 +590,7 @@ or an agent's own dev server. Any of them could replay it with a forged `Origin`
    already spent, so the fragment left in history is useless.
 4. **Storage**: the credential is kept in `sessionStorage`, which is scoped to the exact origin (port included)
    and to one tab. Other tabs of the same dashboard origin get it over a `BroadcastChannel` from a tab that has
-   it.
+   it, and whose server has just proven itself (above): a page from whatever took the port gets no answer.
    - **UX cost**: once every dashboard tab is closed, the user runs `agent-hangar open` (or clicks the tray/CLI
      link) to get in again. This is deliberate: nothing survives the tab that another local server could pick
      up. The coordinator keeps running.

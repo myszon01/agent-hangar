@@ -77,13 +77,21 @@ function discoveredOrigin(file: string | undefined): string | undefined {
 /** True if the listener at `origin` proves it holds this session's token hash (section 5.5). */
 async function verify(origin: string, target: NotifyTarget, signal: AbortSignal): Promise<boolean> {
   const nonce = randomBytes(24).toString('base64url');
-  const res = await fetch(`${origin}/api/hooks/${target.sessionId}/challenge`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ nonce }),
-    redirect: 'error',
-    signal,
-  });
+  const ask = () =>
+    fetch(`${origin}/api/hooks/${target.sessionId}/challenge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nonce }),
+      redirect: 'error',
+      signal,
+    });
+  let res = await ask();
+  if (res.status === 429) {
+    // Busy (rate limited): once more after a short pause, within the same time budget.
+    await res.body?.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    res = await ask();
+  }
   if (res.status !== 200 || res.body === null) {
     await res.body?.cancel();
     return false;

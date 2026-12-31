@@ -23,24 +23,36 @@ import { hookProofInput } from '../protocol/events.ts';
 const DUMMY_PROOF_KEY = randomBytes(32);
 
 /**
- * At most this many challenge answers (dashboard and hook) per second: each costs an HMAC per stored credential,
- * and nothing legitimate asks more than a few times a second.
+ * Limits challenge answers on one route. Each key (a credential id, a session id) gets a few a second, so a
+ * flood about one key can't starve the others; the total bounds the work (each answer costs an HMAC per stored
+ * credential). Nothing legitimate asks more than a few times a second.
  */
 export class ChallengeRate {
-  readonly #perSecond: number;
+  readonly #perKey: number;
+  readonly #total: number;
   readonly #now: () => number;
   #window = 0;
   #count = 0;
+  readonly #keys = new Map<string, number>();
 
-  constructor(perSecond = 100, now: () => number = Date.now) {
-    this.#perSecond = perSecond;
+  constructor(perKey = 10, total = 1000, now: () => number = Date.now) {
+    this.#perKey = perKey;
+    this.#total = total;
     this.#now = now;
   }
 
-  take(): boolean {
+  take(key: string): boolean {
     const window = Math.floor(this.#now() / 1000);
-    if (window !== this.#window) [this.#window, this.#count] = [window, 0];
-    return ++this.#count <= this.#perSecond;
+    if (window !== this.#window) {
+      [this.#window, this.#count] = [window, 0];
+      this.#keys.clear();
+    }
+    if (this.#count >= this.#total) return false;
+    const used = this.#keys.get(key) ?? 0;
+    if (used >= this.#perKey) return false;
+    this.#count++;
+    this.#keys.set(key, used + 1);
+    return true;
   }
 }
 
@@ -112,6 +124,11 @@ interface StoredCredential {
   hash: string;
   createdAt: number;
   lastUsedAt: number;
+  /**
+   * The port it was issued on. A browser keeps the credential per origin, and whatever serves that port next
+   * owns the origin's storage: a credential works only on the port it was issued for (section 5.6).
+   */
+  port: number;
 }
 
 export const CREDENTIALS_SCHEMA_VERSION = 1;
@@ -135,6 +152,32 @@ export class CredentialStore {
     return this.#credentials.size;
   }
 
+  #port: number | undefined;
+
+  /**
+   * The port this coordinator listens on. Every credential issued for another port is revoked: its origin's
+   * storage may now belong to whatever took that port, and a new origin needs `agent-hangar open` anyway.
+   * Returns how many were revoked.
+   */
+  bindPort(port: number): number {
+    this.#port = port;
+    let revoked = 0;
+    for (const [hash, stored] of this.#credentials) {
+      if (stored.port === port) continue;
+      this.#credentials.delete(hash);
+      revoked++;
+    }
+    if (revoked > 0) {
+      void this.#persist();
+      for (const listener of this.#revokeListeners) listener();
+    }
+    return revoked;
+  }
+
+  #usable(stored: StoredCredential | undefined): stored is StoredCredential {
+    return stored !== undefined && stored.port === this.#port && !this.#expired(stored);
+  }
+
   /** Loads the persisted hashes. A damaged or oversized file is ignored: the user logs in again. */
   load(): void {
     const read = readFileBounded(this.#file, 256 * 1024);
@@ -146,7 +189,10 @@ export class CredentialStore {
     for (const entry of list.slice(0, HTTP_LIMITS.maxCredentials)) {
       if (!isRecord(entry) || typeof entry['hash'] !== 'string' || !/^[0-9a-f]{64}$/.test(entry['hash'])) continue;
       if (!isIsoTime(entry['createdAt']) || !isIsoTime(entry['lastUsedAt'])) continue;
-      const credential = { hash: entry['hash'], createdAt: Date.parse(entry['createdAt']), lastUsedAt: Date.parse(entry['lastUsedAt']) };
+      // One saved without a port (an older build) can't be tied to an origin: it is dropped, and the user signs in again.
+      const port = entry['port'];
+      if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) continue;
+      const credential = { hash: entry['hash'], createdAt: Date.parse(entry['createdAt']), lastUsedAt: Date.parse(entry['lastUsedAt']), port };
       if (!this.#expired(credential)) this.#credentials.set(credential.hash, credential);
     }
   }
@@ -160,7 +206,8 @@ export class CredentialStore {
     }
     const credential = base64url(randomBytes(32));
     const now = this.#now();
-    this.#credentials.set(sha256(credential), { hash: sha256(credential), createdAt: now, lastUsedAt: now });
+    if (this.#port === undefined) throw new Error('credentials are issued only once the coordinator listens (bindPort)');
+    this.#credentials.set(sha256(credential), { hash: sha256(credential), createdAt: now, lastUsedAt: now, port: this.#port });
     await this.#persist();
     return { credential, expiresAt: now + HTTP_LIMITS.credentialMaxAgeMs };
   }
@@ -168,7 +215,7 @@ export class CredentialStore {
   /** Whether `credential` is valid now; a valid one counts as used. */
   verify(credential: string): boolean {
     const stored = this.#credentials.get(sha256(credential));
-    if (stored === undefined) return false;
+    if (stored === undefined || stored.port !== this.#port) return false;
     if (this.#expired(stored)) {
       this.#credentials.delete(stored.hash);
       void this.#persist();
@@ -186,8 +233,7 @@ export class CredentialStore {
    * mustn't keep an otherwise idle credential alive.
    */
   isValid(credential: string): boolean {
-    const stored = this.#credentials.get(sha256(credential));
-    return stored !== undefined && !this.#expired(stored);
+    return this.#usable(this.#credentials.get(sha256(credential)));
   }
 
   /**
@@ -198,7 +244,7 @@ export class CredentialStore {
   proof(id: string, nonce: string, port: number): string {
     const input = spaProofInput(id, nonce, port);
     for (const stored of this.#credentials.values()) {
-      if (this.#expired(stored) || sha256(stored.hash) !== id) continue;
+      if (!this.#usable(stored) || sha256(stored.hash) !== id) continue;
       return createHmac('sha256', Buffer.from(stored.hash, 'hex')).update(input).digest('hex');
     }
     return createHmac('sha256', DUMMY_PROOF_KEY).update(input).digest('hex');
@@ -238,6 +284,7 @@ export class CredentialStore {
           hash: c.hash,
           createdAt: new Date(c.createdAt).toISOString(),
           lastUsedAt: new Date(c.lastUsedAt).toISOString(),
+          port: c.port,
         }));
         return writeFileAtomic(this.#file, `${JSON.stringify({ schemaVersion: CREDENTIALS_SCHEMA_VERSION, credentials }, null, 2)}\n`, { ensureDir: true });
       })

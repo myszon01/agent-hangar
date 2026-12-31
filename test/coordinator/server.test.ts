@@ -37,8 +37,8 @@ beforeEach(async () => {
     controlSecret: control,
     removeLauncher: (name) => removed.push(name),
     state: () => ({ hello: 'state', eventsSeq: events.seq }),
-    // A small limit on a clock that only the test moves: the rate-limit test is deterministic on every runner.
-    challengeRate: new ChallengeRate(20, () => clock),
+    // Small limits on a clock that only the test moves: the rate-limit test is deterministic on every runner.
+    challengeRates: { spa: new ChallengeRate(5, 20, () => clock), hook: new ChallengeRate(5, 20, () => clock) },
   });
   port = await server.listen('127.0.0.1', 0);
 });
@@ -223,12 +223,15 @@ describe('coordinator HTTP: launch codes and credentials', () => {
     assert.notEqual(a.proof, expected);
     assert.equal((await ask({ id, nonce }, {})).status, 403, 'only from the dashboard origin');
     assert.equal((await ask({ id: 'x', nonce })).status, 400);
-    // 20 answers a second here (100 in use), on the test's clock.
+    // Here 5 a second per id and 20 in all (10 and 1000 in use), on the test's clock.
     const statuses: number[] = [];
-    for (let i = 0; i < 25; i++) statuses.push((await ask({ id, nonce })).status);
-    assert.ok(statuses.includes(429), 'rate limited');
+    for (let i = 0; i < 6; i++) statuses.push((await ask({ id, nonce })).status);
+    assert.equal(statuses.at(-1), 429, 'one id is limited');
+    assert.equal((await ask({ id: 'b'.repeat(64), nonce })).status, 200, 'without starving another');
+    for (let i = 0; i < 20; i++) await ask({ id: i.toString(16).padStart(64, 'c'), nonce });
+    assert.equal((await ask({ id: 'd'.repeat(64), nonce })).status, 429, 'and the total is bounded');
     clock += 1000;
-    assert.equal((await ask({ id, nonce })).status, 200, 'and answered again the next second');
+    assert.equal((await ask({ id, nonce })).status, 200, 'answered again the next second');
   });
 
   it('a credential opens the dashboard routes', async () => {

@@ -43,12 +43,14 @@ describe('dashboard credentials', () => {
   it('survive a restart, stored only as hashes in a 0600 file', async () => {
     const f = file();
     const store = new CredentialStore(f);
+    store.bindPort(4317);
     const { credential } = await store.issue();
     await store.flush();
     const text = readFileSync(f, 'utf8');
     assert.ok(!text.includes(credential), 'the credential itself is never written');
     if (process.platform !== 'win32') assert.equal(statSync(f).mode & 0o777, 0o600);
     const again = new CredentialStore(f);
+    again.bindPort(4317);
     again.load();
     assert.equal(again.verify(credential), true);
     assert.equal(again.verify('A'.repeat(43)), false);
@@ -57,6 +59,7 @@ describe('dashboard credentials', () => {
   it('expire when idle for 12 h, and after 7 days however used', async () => {
     let now = Date.parse('2026-01-01T00:00:00Z');
     const store = new CredentialStore(file(), () => now);
+    store.bindPort(4317);
     const idle = (await store.issue()).credential;
     now += HTTP_LIMITS.credentialIdleMs + 1;
     assert.equal(store.verify(idle), false);
@@ -74,22 +77,50 @@ describe('dashboard credentials', () => {
   it('revokeAll logs every dashboard out', async () => {
     const f = file();
     const store = new CredentialStore(f);
+    store.bindPort(4317);
     const { credential } = await store.issue();
     await store.revokeAll();
     assert.equal(store.verify(credential), false);
     const again = new CredentialStore(f);
+    again.bindPort(4317);
     again.load();
     assert.equal(again.size, 0);
+  });
+
+  it('work only on the port they were issued on; listening on another revokes them', async () => {
+    const f = file();
+    const store = new CredentialStore(f);
+    store.bindPort(4317);
+    const { credential } = await store.issue();
+    await store.flush();
+    // The coordinator comes back on 4318 (4317 was taken): the 4317 credential is refused and revoked, so it
+    // also fails when Hangar later returns to 4317 (whatever held 4317 meanwhile may have read it).
+    const moved = new CredentialStore(f);
+    moved.load();
+    assert.equal(moved.bindPort(4318), 1);
+    assert.equal(moved.verify(credential), false);
+    await moved.flush();
+    const back = new CredentialStore(f);
+    back.load();
+    back.bindPort(4317);
+    assert.equal(back.verify(credential), false, 'revoked for good');
+    assert.equal(back.size, 0);
+  });
+
+  it('are issued only once the port is known', async () => {
+    await assert.rejects(new CredentialStore(file()).issue(), /bindPort/);
   });
 
   it('a damaged file is ignored', async () => {
     const f = file();
     const store = new CredentialStore(f);
+    store.bindPort(4317);
     await store.issue();
     await store.flush();
     const { writeFileSync } = await import('node:fs');
     writeFileSync(f, '{"schemaVersion":1,"credentials":[{"hash":"nope"}]}');
     const again = new CredentialStore(f);
+    again.bindPort(4317);
     again.load();
     assert.equal(again.size, 0);
   });

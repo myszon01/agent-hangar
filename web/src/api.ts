@@ -34,21 +34,41 @@ export class ApiError extends Error {
 }
 
 let credential: string | undefined;
+/**
+ * True only while this tab's server has proven it is Hangar. Storage and the channel belong to the origin, and
+ * whatever serves this port next owns the origin: a page from it could ask the channel, so the credential is
+ * handed over only while the server here is the one it was issued by.
+ */
+let trusted = false;
+/** Set once an impostor answered here: the credential is gone, and the tab says why rather than "signed out". */
+let impostorSeen = false;
 const channel = typeof BroadcastChannel === 'undefined' ? undefined : new BroadcastChannel(CHANNEL);
 channel?.addEventListener('message', (event: MessageEvent<unknown>) => {
   const data = event.data as { type?: string; credential?: string } | null;
-  if (data?.type === 'request' && credential !== undefined) channel.postMessage({ type: 'credential', credential });
+  if (data?.type === 'request' && credential !== undefined && trusted) channel.postMessage({ type: 'credential', credential });
   if (data?.type === 'signed-out') forget();
 });
 
 function keep(value: string): void {
   credential = value;
+  impostorSeen = false;
   sessionStorage.setItem(STORAGE_KEY, value);
 }
 
 function forget(): void {
   credential = undefined;
+  trusted = false;
   sessionStorage.removeItem(STORAGE_KEY);
+}
+
+/**
+ * Something other than Hangar answers here: drop the credential (memory and this origin's storage, which the
+ * other program can read) and tell the other tabs of this origin to do the same.
+ */
+function forgetForImpostor(): void {
+  impostorSeen = true;
+  forget();
+  channel?.postMessage({ type: 'signed-out' });
 }
 
 /** Exchanges a `#code=` from the launcher page, or finds a credential in this tab or another one. */
@@ -142,13 +162,17 @@ export async function ensureServer(): Promise<void> {
   const check = await verified;
   if (check !== 'ok') {
     verified = undefined;
+    trusted = false;
+    if (check === 'impostor') forgetForImpostor();
     throw new ServerNotVerifiedError(check);
   }
+  trusted = true;
 }
 
 /** Called when the connection to the coordinator drops: the next request checks the server again. */
 export function resetServerCheck(): void {
   verified = undefined;
+  trusted = false;
 }
 
 export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -187,7 +211,7 @@ export function followEvents(onEvent: (type: string) => void, onSignedOut: () =>
     while (!stopped) {
       controller = new AbortController();
       try {
-        if (credential === undefined) return onSignedOut();
+        if (credential === undefined) return impostorSeen ? onEvent('impostor') : onSignedOut();
         await ensureServer();
         const res = await fetch('/api/events', { headers: { Authorization: `Bearer ${credential}`, Accept: 'text/event-stream' }, signal: controller.signal });
         if (res.status === 401) {
@@ -212,11 +236,11 @@ export function followEvents(onEvent: (type: string) => void, onSignedOut: () =>
         }
       } catch (error) {
         // Reconnect below.
-        if (error instanceof ServerNotVerifiedError && error.check === 'impostor' && !stopped) {
-          onEvent('impostor');
-          resetServerCheck();
-          await new Promise((r) => setTimeout(r, 2000));
-          continue;
+        if (error instanceof ServerNotVerifiedError && error.check === 'impostor') {
+          // The credential is already forgotten (ensureServer): this tab is done here. Hangar issues a new one
+          // at its new address (`agent-hangar open`), and refuses this one anywhere but the port it was issued on.
+          if (!stopped) onEvent('impostor');
+          return;
         }
       }
       // The stream ended or failed (the coordinator stopped or restarted): check the server again before the next
