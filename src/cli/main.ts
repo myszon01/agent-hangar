@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { runCoordinator } from '../coordinator/main.ts';
 import { runHost } from '../host/main.ts';
-import { DashboardOpenError, findCoordinator, openDashboard } from './dashboard.ts';
+import { CoordinatorUnreachableError, DashboardOpenError, findCoordinator, openDashboard } from './dashboard.ts';
 import { HangarPathError, resolveHangarPaths, type HangarPaths } from '../platform/paths.ts';
 
 export const HELP = `Usage: agent-hangar [command]
@@ -123,7 +123,13 @@ export async function runAsync(argv: readonly string[], io: Io): Promise<number>
     }
     const resolved = paths(io);
     if (resolved === undefined) return 1;
-    return argv[0] === 'start' ? start(resolved, io, flags) : showDashboard(resolved, io, flags);
+    try {
+      return await (argv[0] === 'start' ? start(resolved, io, flags) : showDashboard(resolved, io, flags));
+    } catch (error) {
+      if (!(error instanceof CoordinatorUnreachableError)) throw error;
+      io.err(`agent-hangar: ${error.message}\n`);
+      return 1;
+    }
   }
   if (argv[0] === 'host') {
     if (argv.length > 1) {

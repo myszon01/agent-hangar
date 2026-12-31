@@ -64,14 +64,19 @@ export function bearerToken(header: string | undefined, pattern: RegExp): string
 //      port can't produce it.
 //   3. CLI → POST /api/auth/launch-code {clientNonce, serverNonce, proof: HMAC(control, input('cli', serverNonce,
 //      clientNonce, port)), launcher?}. The server nonce is single use and lives 30 s.
+// The server nonce is stateless: `<issued-at ms, 12 hex><random, 16 hex><HMAC(control, input('nonce', t‖r,
+// clientNonce, port)), 64 hex>`.
+// The coordinator keeps nothing per challenge, so a flood of challenges can't push out a real one; it remembers
+// only the nonces of CLI proofs that were valid, until they expire.
 
 export const CONTROL_PROTOCOL = 'agent-hangar/coordinator/v1';
 export const NONCE_PATTERN = /^[0-9a-f]{64}$/;
+export const SERVER_NONCE_PATTERN = /^[0-9a-f]{92}$/;
 export const PROOF_PATTERN = /^[0-9a-f]{64}$/;
-export const CONTROL_LIMITS = { challengeTtlMs: 30_000, maxChallenges: 64 } as const;
+export const CONTROL_LIMITS = { challengeTtlMs: 30_000 } as const;
 
 /** The HMAC input of each side's proof; the role and the nonce order keep the two from being swapped. */
-export function controlProofInput(role: 'coordinator' | 'cli', first: string, second: string, port: number): string {
+export function controlProofInput(role: 'coordinator' | 'cli' | 'nonce', first: string, second: string, port: number): string {
   return `${CONTROL_PROTOCOL}\0${role}\0${first}\0${second}\0${port}`;
 }
 
@@ -88,7 +93,7 @@ export interface ChallengeResponse {
 export function parseChallengeResponse(value: unknown): ChallengeResponse | undefined {
   if (!isRecord(value) || Object.keys(value).length !== 2) return undefined;
   const { serverNonce, proof } = value;
-  if (typeof serverNonce !== 'string' || !NONCE_PATTERN.test(serverNonce) || typeof proof !== 'string' || !PROOF_PATTERN.test(proof)) return undefined;
+  if (typeof serverNonce !== 'string' || !SERVER_NONCE_PATTERN.test(serverNonce) || typeof proof !== 'string' || !PROOF_PATTERN.test(proof)) return undefined;
   return { serverNonce, proof };
 }
 
@@ -113,7 +118,7 @@ export function parseLaunchCodeRequest(body: unknown): LaunchCodeRequest | undef
   if (!isRecord(body)) return undefined;
   for (const key of Object.keys(body)) if (!['clientNonce', 'serverNonce', 'proof', 'launcher'].includes(key)) return undefined;
   const { clientNonce, serverNonce, proof, launcher } = body;
-  if (typeof clientNonce !== 'string' || !NONCE_PATTERN.test(clientNonce) || typeof serverNonce !== 'string' || !NONCE_PATTERN.test(serverNonce)) return undefined;
+  if (typeof clientNonce !== 'string' || !NONCE_PATTERN.test(clientNonce) || typeof serverNonce !== 'string' || !SERVER_NONCE_PATTERN.test(serverNonce)) return undefined;
   if (typeof proof !== 'string' || !PROOF_PATTERN.test(proof)) return undefined;
   if (launcher !== undefined && (typeof launcher !== 'string' || !LAUNCHER_FILE_PATTERN.test(launcher))) return undefined;
   return { clientNonce, serverNonce, proof, ...(launcher !== undefined && { launcher }) };

@@ -8,10 +8,15 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
-import { findCoordinator, openDashboard } from '../../src/cli/dashboard.ts';
+import { CoordinatorUnreachableError, findCoordinator, openDashboard } from '../../src/cli/dashboard.ts';
+import { processIdentity } from '../../src/platform/lock.ts';
 import { discoveryPath, readDiscovery } from '../../src/coordinator/discovery.ts';
 import { startCoordinator } from '../../src/coordinator/main.ts';
 import { raw } from './helpers.ts';
+import { spawnSync } from 'node:child_process';
+
+/** The PID of a process that has exited. */
+const deadPid = (): number => Number(spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout);
 
 const root = mkdtempSync(path.join(tmpdir(), 'ah-coordmain-'));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -86,8 +91,9 @@ describe('the coordinator', () => {
     const first = await startCoordinator(paths, { version: '0', log: quiet, flags: { bind: { port: 0 } } });
     const stale = readFileSync(discoveryPath(paths), 'utf8');
     await first.close();
-    writeFileSync(discoveryPath(paths), stale);
-    assert.equal(await findCoordinator(paths), undefined, 'nothing answers on that port as that instance');
+    // As if the coordinator had died: the file stays and names a PID that is gone.
+    writeFileSync(discoveryPath(paths), JSON.stringify({ ...JSON.parse(stale), pid: deadPid() }));
+    assert.equal(await findCoordinator(paths), undefined, 'the recorded process is gone');
 
     writeFileSync(path.join(paths.runtime, `open-${'c'.repeat(32)}.html`), 'old');
     writeFileSync(path.join(paths.runtime, 'keep.txt'), 'not ours');
@@ -119,7 +125,7 @@ describe('the coordinator', () => {
         seen.push({ url: req.url ?? '', ...(req.headers.authorization !== undefined && { auth: req.headers.authorization }), body });
         res.setHeader('Content-Type', 'application/json');
         if (req.url === '/api/health') return res.end(JSON.stringify({ ok: true, protocol: 1 }));
-        if (req.url === '/api/auth/challenge') return res.end(JSON.stringify({ serverNonce: 'f'.repeat(64), proof: 'e'.repeat(64) }));
+        if (req.url === '/api/auth/challenge') return res.end(JSON.stringify({ serverNonce: 'f'.repeat(92), proof: 'e'.repeat(64) }));
         res.end(JSON.stringify({ code: 'A'.repeat(22), expiresAt: new Date().toISOString() }));
       });
     });
@@ -137,8 +143,7 @@ describe('the coordinator', () => {
 
       // With a dead PID in coordinator.json, the CLI doesn't even connect.
       const dead = JSON.parse(stale) as Record<string, unknown>;
-      const { spawnSync } = await import('node:child_process');
-      dead['pid'] = Number(spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout);
+      dead['pid'] = deadPid();
       delete dead['identity'];
       writeFileSync(discoveryPath(paths), JSON.stringify(dead));
       seen.length = 0;
@@ -146,6 +151,54 @@ describe('the coordinator', () => {
       assert.equal(seen.length, 0);
     } finally {
       squatter.close();
+    }
+  });
+
+  it('opening the dashboard works while another process floods the challenge route', async () => {
+    const { spawn } = await import('node:child_process');
+    const paths = fresh();
+    const coordinator = await startCoordinator(paths, { version: '0', log: quiet, flags: { bind: { port: 0 } } });
+    const flood = spawn(process.execPath, ['-e', `
+      const url = 'http://127.0.0.1:${coordinator.port}/api/auth/challenge';
+      const body = JSON.stringify({ clientNonce: 'c'.repeat(64) });
+      let sent = 0;
+      const loop = async () => { for (;;) { try { await (await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })).text(); sent++; } catch {} } };
+      for (let i = 0; i < 16; i++) loop();
+      setInterval(() => process.stdout.write(sent + '\\n'), 200);
+    `], { stdio: ['ignore', 'pipe', 'inherit'] });
+    let sent = 0;
+    flood.stdout.setEncoding('utf8').on('data', (chunk: string) => (sent = Number(chunk.trim().split('\n').pop())));
+    try {
+      while (sent < 500) await new Promise((r) => setTimeout(r, 50));
+      let ok = 0;
+      for (let i = 0; i < 10; i++) {
+        const found = await findCoordinator(paths);
+        if (found !== undefined && (await openDashboard(paths, found, { print: true })).codeUrl !== undefined) ok++;
+      }
+      assert.equal(ok, 10, `opened ${ok} of 10 times while ${sent} challenges were flooding in`);
+    } finally {
+      flood.kill();
+      await coordinator.close();
+    }
+  });
+
+  it('says plainly when the coordinator is alive but nothing answers', async () => {
+    const { createServer: createTcp } = await import('node:net');
+    const paths = fresh();
+    const coordinator = await startCoordinator(paths, { version: '0', log: quiet, flags: { bind: { port: 0 } } });
+    const recorded = JSON.parse(readFileSync(discoveryPath(paths), 'utf8')) as Record<string, unknown>;
+    await coordinator.close();
+    // A port that accepts connections and never answers, recorded for this (live) process with its identity.
+    const silent = createTcp(() => {});
+    await new Promise<void>((r) => silent.listen(0, '127.0.0.1', r));
+    const port = (silent.address() as { port: number }).port;
+    const identity = processIdentity(process.pid);
+    writeFileSync(discoveryPath(paths), JSON.stringify({ ...recorded, pid: process.pid, port, ...(identity !== undefined && { identity }) }));
+    try {
+      if (identity === undefined) assert.equal(await findCoordinator(paths), undefined, 'no identity: a live PID may be a reused one');
+      else await assert.rejects(findCoordinator(paths), (error: Error) => error instanceof CoordinatorUnreachableError && /refusing connections; another process may be flooding it/.test(error.message));
+    } finally {
+      silent.close();
     }
   });
 });

@@ -9,7 +9,8 @@
  *   `tokens/credentials.json` (0600), so a restart doesn't log the dashboard out. Idle expiry 12 h, absolute 7 days.
  * - The control secret (`tokens/control`) mints launch codes, through the control handshake (`ControlChallenges`):
  *   it is never sent. The coordinator proves it holds the secret first, so a process squatting a stale port
- *   learns nothing; the CLI's proof is bound to a single-use server nonce, so a recorded one can't be replayed.
+ *   learns nothing; the CLI's proof is bound to a single-use, 30 s server nonce, so a recorded one can't be
+ *   replayed, and the nonce is stateless, so a flood of challenges can't push a real one out.
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
@@ -206,7 +207,7 @@ export class CredentialStore {
   }
 }
 
-export function controlProof(secret: Buffer, role: 'coordinator' | 'cli', first: string, second: string, port: number): string {
+export function controlProof(secret: Buffer, role: 'coordinator' | 'cli' | 'nonce', first: string, second: string, port: number): string {
   return createHmac('sha256', secret).update(controlProofInput(role, first, second, port)).digest('hex');
 }
 
@@ -217,12 +218,17 @@ export function proofsEqual(given: string, expected: string): boolean {
   return a.length === b.length && a.length === 32 && timingSafeEqual(a, b);
 }
 
-/** The coordinator's half of the control handshake (protocol/http.ts). */
+/**
+ * The coordinator's half of the control handshake (protocol/http.ts). Stateless per challenge: the server nonce
+ * carries its issue time and a MAC over it, the client nonce and the port, so answering a challenge stores
+ * nothing and a flood of them can't push a real one out. The only state is the set of server nonces already
+ * redeemed by a valid CLI proof, which only a holder of the control secret can add to, kept until they expire.
+ */
 export class ControlChallenges {
   readonly #secret: Buffer;
   readonly #now: () => number;
-  /** serverNonce → the clientNonce it answered and when it expires. */
-  readonly #open = new Map<string, { clientNonce: string; expiresAt: number }>();
+  /** Redeemed server nonce → when it would have expired. */
+  readonly #used = new Map<string, number>();
 
   constructor(secret: Buffer, now: () => number = Date.now) {
     this.#secret = secret;
@@ -231,34 +237,36 @@ export class ControlChallenges {
 
   /** Answers a challenge: a fresh server nonce and the coordinator's proof. */
   answer(clientNonce: string, port: number): { serverNonce: string; proof: string } {
-    this.#prune();
-    if (this.#open.size >= CONTROL_LIMITS.maxChallenges) {
-      const [oldest] = this.#open.keys();
-      this.#open.delete(oldest!);
-    }
-    const serverNonce = randomBytes(32).toString('hex');
-    this.#open.set(serverNonce, { clientNonce, expiresAt: this.#now() + CONTROL_LIMITS.challengeTtlMs });
+    const stamp = this.#now().toString(16).padStart(12, '0').slice(-12) + randomBytes(8).toString('hex');
+    const serverNonce = stamp + controlProof(this.#secret, 'nonce', stamp, clientNonce, port);
     return { serverNonce, proof: controlProof(this.#secret, 'coordinator', clientNonce, serverNonce, port) };
   }
 
   /**
-   * Whether the CLI's proof is right for an open challenge. The server nonce is removed in the same synchronous
-   * step, right or wrong, so it can't be tried twice.
+   * Whether the CLI's proof is right, for a server nonce this coordinator issued for that client nonce and port
+   * in the last 30 s, and not redeemed before. A valid proof redeems the nonce, in the same synchronous step.
    */
   accept(request: { clientNonce: string; serverNonce: string; proof: string }, port: number): boolean {
-    const open = this.#open.get(request.serverNonce);
-    if (open === undefined) return false;
-    this.#open.delete(request.serverNonce);
-    if (open.expiresAt <= this.#now() || open.clientNonce !== request.clientNonce) return false;
-    return proofsEqual(request.proof, controlProof(this.#secret, 'cli', request.serverNonce, request.clientNonce, port));
+    const { clientNonce, serverNonce, proof } = request;
+    const stamp = serverNonce.slice(0, 28);
+    const issuedAt = Number.parseInt(stamp.slice(0, 12), 16);
+    const age = this.#now() - issuedAt;
+    if (!(age >= 0 && age < CONTROL_LIMITS.challengeTtlMs)) return false;
+    if (!proofsEqual(serverNonce.slice(28), controlProof(this.#secret, 'nonce', stamp, clientNonce, port))) return false;
+    if (!proofsEqual(proof, controlProof(this.#secret, 'cli', serverNonce, clientNonce, port))) return false;
+    this.#prune();
+    if (this.#used.has(serverNonce)) return false;
+    this.#used.set(serverNonce, issuedAt + CONTROL_LIMITS.challengeTtlMs);
+    return true;
   }
 
+  /** Redeemed nonces still remembered. */
   get size(): number {
-    return this.#open.size;
+    return this.#used.size;
   }
 
   #prune(): void {
     const now = this.#now();
-    for (const [nonce, open] of this.#open) if (open.expiresAt <= now) this.#open.delete(nonce);
+    for (const [nonce, expiresAt] of this.#used) if (expiresAt <= now) this.#used.delete(nonce);
   }
 }
