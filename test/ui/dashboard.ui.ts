@@ -484,6 +484,46 @@ describe('dashboard (browser)', () => {
     }
   });
 
+  it('groups: three quick Alt+↓ on a row move it three groups down, with focus on it and three announcements', async () => {
+    const dir = realpathSync.native(mkdtempSync(path.join(root, 'quick-')));
+    const s = await coordinator.sessions.launch({ kind: 'claude', cwd: dir, name: 'quick-one', cols: 80, rows: 24 });
+    const ids = ['g_01JH00000000000000000QK001', 'g_01JH00000000000000000QK002', 'g_01JH00000000000000000QK003', 'g_01JH00000000000000000QK004'];
+    coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: ids.map((id, i) => ({ id, name: `Q${i + 1}` })), collapsedBuckets: [] });
+    coordinator.sessions.patch(s.id, { groupId: ids[0]! });
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await page.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
+      const side = page.locator('.sidebar');
+      const inGroup = (name: string) => side.getByRole('region', { name, exact: true }).getByRole('button', { name: /^quick-one/ });
+      await inGroup('Q1').focus();
+      // A slower machine: the list takes a while to refresh after each move.
+      await page.route('**/api/state', async (route) => {
+        const response = await route.fetch();
+        await new Promise((r) => setTimeout(r, 300));
+        await route.fulfill({ response });
+      });
+      const announced: string[] = [];
+      await page.exposeFunction('__said', (t: string) => announced.push(t));
+      await page.evaluate(() => {
+        const status = document.querySelector('.sidebar [role="status"]')!;
+        new MutationObserver(() => (window as unknown as { __said: (t: string) => void }).__said(status.textContent ?? '')).observe(status, { childList: true, characterData: true, subtree: true });
+      });
+      await page.keyboard.press('Alt+ArrowDown');
+      await page.keyboard.press('Alt+ArrowDown');
+      await page.keyboard.press('Alt+ArrowDown');
+      await inGroup('Q4').waitFor();
+      await page.waitForFunction(() => document.activeElement?.closest('[data-group]')?.getAttribute('aria-label') === 'Q4');
+      assert.equal(coordinator.sessions.views().find((v) => v.id === s.id)?.groupId, ids[3]);
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual(announced.map((t) => t.trim()).filter((t) => t !== ''), ['Moved quick-one to Q2.', 'Moved quick-one to Q3.', 'Moved quick-one to Q4.']);
+    } finally {
+      await context.close();
+      await coordinator.sessions.stop(s.id).catch(() => {});
+      coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [], collapsedBuckets: [] });
+    }
+  });
+
   it('groups: an edit made after another window changed them is refused and says so; the launcher puts a session in a group, a new one too', async () => {
     const context = await browser.newContext();
     try {
@@ -504,6 +544,12 @@ describe('dashboard (browser)', () => {
       await side.getByRole('alert').filter({ hasText: 'The groups were changed in another window, so that change was not saved.' }).waitFor();
       await side.getByRole('region', { name: 'Theirs', exact: true }).waitFor();
       assert.equal(coordinator.sessions.groups.groups[0]!.name, 'Theirs', 'the other window\'s change stands');
+      // The field is open again with what was typed, on the groups as they are now: Enter saves it, Esc keeps theirs.
+      const again = side.getByLabel('Rename Theirs');
+      assert.equal(await again.inputValue(), 'Mine');
+      assert.equal(await again.evaluate((el) => el === document.activeElement), true);
+      await again.press('Escape');
+      await side.getByRole('region', { name: 'Theirs', exact: true }).waitFor();
 
       // Edits queued behind the refused one are dropped too, and the note stays until the person acts.
       await page.route('**/api/state', (route) => route.abort());

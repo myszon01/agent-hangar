@@ -123,7 +123,9 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   repository's bucket is no drop target. Each change is announced in a polite live region, and focus follows
   the moved row. Edits from one tab run one at a time on the model the last one saved, so only another window's
   change makes one stale: the tab then says so (until the person acts), drops the edits still queued behind
-  it, shows the current groups and leaves them as they are.
+  it, shows the current groups and leaves them as they are; a name being saved reopens with what was typed.
+  Session moves also run one at a time, each from where the last one put the session, so three quick Alt+↓
+  presses move it three groups even before the list has caught up.
   Each group is a heading holding a disclosure button (`aria-expanded`), with the group's sessions in a list
   under it, not an ARIA tree: a tree item can't hold its own buttons (each row has a ⋯ menu, each custom group
   one too), and a tree's arrow-key navigation would take Alt+↑/↓ and the menus' keys. Headings give a screen

@@ -93,8 +93,9 @@ function Menu(props: { label: string; items: MenuItem[]; onClose: (refocus: bool
 }
 
 /** A group name field: the counter, and the reason a name can't be used, as the person types. */
-function NameField(props: { label: string; initial: string; model: GroupModel; exceptId?: string; onSave: (name: string) => void; onCancel: () => void }) {
-  const [value, setValue] = useState(props.initial);
+function NameField(props: { label: string; initial: string; draft?: string; model: GroupModel; exceptId?: string; onSave: (name: string) => void; onCancel: () => void }) {
+  // `draft`: what the person typed before a save was refused because another window changed the groups.
+  const [value, setValue] = useState(props.draft ?? props.initial);
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
     ref.current?.focus();
@@ -170,9 +171,9 @@ export function Sidebar(props: {
   const [note, setNote] = useState<string | undefined>();
   const [announce, setAnnounce] = useState('');
   const [menu, setMenu] = useState<{ for: string; page: 'main' | 'colour' } | undefined>();
-  const [renaming, setRenaming] = useState<string | undefined>();
+  const [renaming, setRenaming] = useState<{ id: string; draft?: string } | undefined>();
   // A new group being named: from "+ New group", or from a session's "Move to → New group…" (then it moves there).
-  const [creating, setCreating] = useState<{ moving?: string } | undefined>();
+  const [creating, setCreating] = useState<{ moving?: string; draft?: string } | undefined>();
   const [confirmDelete, setConfirmDelete] = useState<string | undefined>();
   const [dropTarget, setDropTarget] = useState<string | undefined>();
   const drag = useRef<Drag | undefined>(undefined);
@@ -201,13 +202,15 @@ export function Sidebar(props: {
   // meant for the groups as this tab showed them): `epoch` counts refusals, and a step from before one is skipped.
   const epoch = useRef(0);
 
-  /** Saves a group edit; a refusal because another window changed them first reloads them and says so. */
-  const edit = (change: (current: GroupModel) => GroupModel, done?: string): Promise<boolean> => {
+  /** Saves a group edit; a refusal because another window changed them first reloads them and says so, then
+   * calls `stale` (a name field reopens with what was typed). */
+  const edit = (change: (current: GroupModel) => GroupModel, done?: string, stale?: () => void): Promise<boolean> => {
     const mine = epoch.current;
     const step = queue.current.then(async () => {
       if (mine !== epoch.current) return false;
       setNote(undefined);
       let saved = false;
+      let refused = false;
       try {
         latest.current = await saveGroups(change(latest.current));
         saved = true;
@@ -215,6 +218,7 @@ export function Sidebar(props: {
       } catch (e) {
         if (e instanceof ApiError && e.status === 409) {
           epoch.current++;
+          refused = true;
           setNote(STALE_GROUPS);
           latest.current = (await api<{ groups: GroupModel }>('GET', '/api/groups').catch(() => ({ groups: latest.current }))).groups;
         } else setNote(e instanceof Error ? e.message : String(e));
@@ -223,35 +227,58 @@ export function Sidebar(props: {
         // Said once the list shows it, so what is announced is what is on screen.
         await props.onChanged();
         if (saved && done !== undefined) say(done);
+        if (refused) stale?.();
       }
     });
     queue.current = step;
     return step;
   };
 
-  /** `name` for a group made just now, which this render's list doesn't have yet. */
-  const moveSession = async (id: string, groupId: string, name?: string) => {
-    const s = sessions.get(id);
-    if (s === undefined || s.groupId === groupId) return;
-    setNote(undefined);
-    refocus.current = `[data-group="${CSS.escape(groupId)}"] [data-session="${CSS.escape(id)}"]`;
-    const where = name ?? nameOf(groupId);
-    let moved = false;
-    try {
-      await api('PATCH', `/api/sessions/${id}`, { groupId: groupId === s.bucketId ? null : groupId });
-      moved = true;
-    } catch (e) {
-      setNote(e instanceof ApiError && e.code === 'unknown_group' ? `${where} no longer exists; the list now shows the current groups.` : e instanceof Error ? e.message : String(e));
-    }
-    await props.onChanged();
-    if (moved) say(`Moved ${s.name} to ${where}.`);
+  // Session moves run one at a time too, each from where this tab last put the session: three quick Alt+↓
+  // presses are three steps, even before the list has refreshed after the first.
+  const moves = useRef<Promise<unknown>>(Promise.resolve());
+  const placed = useRef(new Map<string, string>());
+  for (const [id, groupId] of placed.current) if (sessions.get(id)?.groupId === groupId) placed.current.delete(id);
+  const groupOf = (s: SessionView) => placed.current.get(s.id) ?? s.groupId;
+  const current = useRef(sessions);
+  current.current = sessions;
+
+  /** Moves a session to `groupId`, or (a function) to where it says from the session's current group; `name` is
+   * for a group made just now, which this render's list doesn't have yet. */
+  const moveSession = (id: string, to: string | ((s: SessionView, from: string) => string | undefined), name?: string): Promise<void> => {
+    const step = moves.current.then(async () => {
+      const s = current.current.get(id);
+      if (s === undefined) return;
+      const from = groupOf(s);
+      const groupId = typeof to === 'string' ? to : to(s, from);
+      if (groupId === undefined || groupId === from) return;
+      setNote(undefined);
+      refocus.current = `[data-group="${CSS.escape(groupId)}"] [data-session="${CSS.escape(id)}"]`;
+      const where = name ?? nameOf(groupId);
+      let moved = false;
+      try {
+        await api('PATCH', `/api/sessions/${id}`, { groupId: groupId === s.bucketId ? null : groupId });
+        placed.current.set(id, groupId);
+        moved = true;
+      } catch (e) {
+        setNote(e instanceof ApiError && e.code === 'unknown_group' ? `${where} no longer exists; the list now shows the current groups.` : e instanceof Error ? e.message : String(e));
+      }
+      await props.onChanged();
+      if (moved) say(`Moved ${s.name} to ${where}.`);
+    });
+    moves.current = step.catch(() => {});
+    return step;
   };
 
   const create = async (name: string) => {
     const moving = creating?.moving;
     setCreating(undefined);
     const id = newGroupId();
-    if (!(await edit((m) => createGroup(m, id, name), moving === undefined ? `Created group ${name}.` : undefined))) return;
+    const stale = () => {
+      refocus.current = undefined;
+      setCreating({ ...(moving !== undefined && { moving }), draft: name });
+    };
+    if (!(await edit((m) => createGroup(m, id, name), moving === undefined ? `Created group ${name}.` : undefined, stale))) return;
     if (moving !== undefined) await moveSession(moving, id, name);
     else refocus.current = `[data-group-toggle="${CSS.escape(id)}"]`;
   };
@@ -280,7 +307,7 @@ export function Sidebar(props: {
     }
     const at = model.groups.findIndex((g) => g.id === group.id);
     return [
-      { label: 'Rename (F2)', onSelect: () => (close(), setRenaming(group.id)) },
+      { label: 'Rename (F2)', onSelect: () => (close(), setRenaming({ id: group.id })) },
       { label: 'Colour…', onSelect: () => setMenu({ for: group.id, page: 'colour' }) },
       ...(at > 0 ? [{ label: 'Move up (Alt+↑)', onSelect: () => (close(), moveGroupBy(group, -1)) }] : []),
       ...(at < model.groups.length - 1 ? [{ label: 'Move down (Alt+↓)', onSelect: () => (close(), moveGroupBy(group, 1)) }] : []),
@@ -386,10 +413,12 @@ export function Sidebar(props: {
             }}
           >
             <div className="group-head">
-              {renaming === group.id ? (
+              {renaming?.id === group.id ? (
                 <NameField
+                  key={renaming.draft ?? ''}
                   label={`Rename ${group.name}`}
                   initial={group.name}
+                  {...(renaming.draft !== undefined && { draft: renaming.draft })}
                   model={model}
                   exceptId={group.id}
                   onCancel={() => {
@@ -399,7 +428,10 @@ export function Sidebar(props: {
                   onSave={(name) => {
                     setRenaming(undefined);
                     refocus.current = `[data-group-toggle="${CSS.escape(group.id)}"]`;
-                    void edit((m) => renameGroup(m, group.id, name), `Renamed ${group.name} to ${name}.`);
+                    void edit((m) => renameGroup(m, group.id, name), `Renamed ${group.name} to ${name}.`, () => {
+                      refocus.current = undefined;
+                      setRenaming({ id: group.id, draft: name });
+                    });
                   }}
                 />
               ) : (
@@ -433,13 +465,13 @@ export function Sidebar(props: {
                     if (!custom) return;
                     e.preventDefault();
                     clearTimeout(clickTimer.current);
-                    setRenaming(group.id);
+                    setRenaming({ id: group.id });
                   }}
                   onKeyDown={(e) => {
                     if (!custom) return;
                     if (e.key === 'F2') {
                       e.preventDefault();
-                      setRenaming(group.id);
+                      setRenaming({ id: group.id });
                     } else if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
                       e.preventDefault();
                       moveGroupBy(group, e.key === 'ArrowUp' ? -1 : 1);
@@ -460,7 +492,7 @@ export function Sidebar(props: {
                 </button>
                 </h2>
               )}
-              {custom && renaming !== group.id && (
+              {custom && renaming?.id !== group.id && (
                 <div className="menu-anchor">
                   <button
                     type="button"
@@ -546,9 +578,12 @@ export function Sidebar(props: {
                         onKeyDown={(e) => {
                           if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
                           e.preventDefault();
-                          const target = stepMoveTarget({ id: s.id, bucketKey: s.bucketId.slice(5), ...(s.groupId !== s.bucketId && { groupId: s.groupId }), createdAt: s.createdAt }, model, e.key === 'ArrowUp' ? -1 : 1);
-                          if (target === undefined) say(`${s.name} is already in the ${e.key === 'ArrowUp' ? 'first' : 'last'} group it can go to.`);
-                          else void moveSession(s.id, target);
+                          const up = e.key === 'ArrowUp';
+                          void moveSession(s.id, (current, from) => {
+                            const target = stepMoveTarget({ id: current.id, bucketKey: current.bucketId.slice(5), ...(from !== current.bucketId && { groupId: from }), createdAt: current.createdAt }, latest.current, up ? -1 : 1);
+                            if (target === undefined) say(`${current.name} is already in the ${up ? 'first' : 'last'} group it can go to.`);
+                            return target;
+                          });
                         }}
                       >
                         <span className="session-name">{s.name}</span>
@@ -590,7 +625,9 @@ export function Sidebar(props: {
         <div className="new-group">
           <NameField
             label={creating.moving === undefined ? 'New group name' : `New group for ${sessions.get(creating.moving)?.name ?? 'the session'}`}
+            key={creating.draft ?? ''}
             initial=""
+            {...(creating.draft !== undefined && { draft: creating.draft })}
             model={model}
             onCancel={() => {
               const moving = creating.moving;
