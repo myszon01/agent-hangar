@@ -155,8 +155,14 @@ Claude Code made.
 
 1. In the dashboard, stop every session. Then run `agent-hangar stop`.
 2. A background **session host** process may still be running (it is what keeps sessions alive). End it from
-   Activity Monitor or Task Manager, or with `ps aux | grep "agent-hangar"` and `kill <pid>` on macOS or Linux.
-   (A `stop --all` command comes later.)
+   Activity Monitor or Task Manager (a **node** process), or on macOS or Linux:
+
+   ```sh
+   pgrep -fl "host/entry.js --state"
+   ```
+
+   It prints the host's process id (pid) and command line, or nothing if no host is running. Then end it with
+   `kill <pid>`, using the number it printed. (A `stop --all` command comes later.)
 3. Remove the command: `npm unlink -g agent-hangar` (option A) or `npm uninstall -g agent-hangar` (option B).
 4. Delete the folders in the table above, the trial folder, and the cloned `agent-hangar` folder (option A).
 

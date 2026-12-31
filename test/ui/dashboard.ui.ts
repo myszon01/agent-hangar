@@ -188,7 +188,9 @@ describe('dashboard (browser)', () => {
     );
     assert.deepEqual(overChannel, [], 'no tab answers a request for the credential');
     await second.getByText('This tab is not signed in').waitFor();
-    await second.getByRole('button', { name: 'Copy' }).waitFor();
+    // Copy says whether it worked: Copied, or (clipboard denied) how to copy by hand. Never silent.
+    await second.getByRole('button', { name: 'Copy' }).click();
+    await second.getByText(/^Copied$|Couldn't copy; select the command/).first().waitFor();
     await second.close();
 
     // A reload signs the tab out (nothing survives it); a fresh `open` link signs it in, and the terminal replays.

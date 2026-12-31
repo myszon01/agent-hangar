@@ -41,6 +41,34 @@ const SELECTED_KEY = 'agent-hangar.selected';
 
 type Phase = 'signing-in' | 'signed-out' | 'ready';
 
+/** A command with a Copy button that says whether it worked (a denied clipboard permission says so too). */
+function CopyCommand({ command }: { command: string }) {
+  const [result, setResult] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const copy = async () => {
+    try {
+      if (navigator.clipboard === undefined) throw new Error('no clipboard');
+      await navigator.clipboard.writeText(command);
+      setResult('copied');
+    } catch {
+      setResult('failed');
+    }
+  };
+  return (
+    <p>
+      <code className="command">{command}</code>{' '}
+      <button type="button" onClick={() => void copy()}>
+        {result === 'copied' ? 'Copied' : 'Copy'}
+      </button>
+      {result === 'failed' && (
+        <span className="note" role="status">
+          {' '}
+          Couldn&apos;t copy; select the command.
+        </span>
+      )}
+    </p>
+  );
+}
+
 export function App() {
   const [phase, setPhase] = useState<Phase>('signing-in');
   const [state, setState] = useState<DashboardState | undefined>();
@@ -139,12 +167,7 @@ export function App() {
       <main className="center">
         <h1>Agent Hangar</h1>
         <p>This tab is not signed in. To sign in, run this in a terminal:</p>
-        <p>
-          <code className="command">agent-hangar open</code>{' '}
-          <button type="button" onClick={() => void navigator.clipboard?.writeText('agent-hangar open')}>
-            Copy
-          </button>
-        </p>
+        <CopyCommand command="agent-hangar open" />
         <p className="note">
           For your safety, Hangar keeps your sign-in only in this tab, so a reload or a new tab asks again. Use{' '}
           <code>agent-hangar open --print</code> to get a link you can paste here.
