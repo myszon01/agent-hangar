@@ -112,10 +112,16 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   characters counted as code points (so 31 emoji are 31). No controls, line breaks or tabs, and no format
   characters (bidi controls, zero-width space, soft hyphen, invisible operators, BOM...) except a joiner between
   two emoji, a non-joiner between two letters and the tags of a flag; no variation selector except after an
-  emoji; no combining mark at the start, after a space or on an emoji; no fillers (U+3164 and the like). So
+  emoji; no combining mark at the start, after a space, on an emoji or more than 4 on one letter; no fillers or
+  blanks (U+3164, the blank Braille pattern U+2800, U+FFFC/FFFD and the like). Lengths are checked before any of
+  this (60 code points, and at most 600 UTF-16 units before normalising), and the scan is one pass, so a huge
+  name costs nothing; a loaded file's names are cut to that size first too. So
   "Focus" followed by U+3164, U+200D, U+FE0F or a tag can't pass for "Focus", while 👩‍💻 and 🏴󠁧󠁢󠁳󠁣󠁴󠁿 can be
   used. Unique by a key that ignores case (lower case without locale rules) and the invisible characters
-  allowed (joiners, selectors, tags), checked against the other groups of the same write too. At most 100 groups. Names already stored are loaded leniently (what the
+  allowed (joiners, selectors, tags), checked against the other groups of the same write too. Letters from
+  different scripts that look alike (Cyrillic "а" for Latin "a") are not caught: that needs a confusables table,
+  out of scope for v0.1. A groups.json whose names count as the same under this rule (written by hand, or before
+  it) loads with " (2)", " (3)"... on the later ones, saved at once, and the dashboard says which were renamed. At most 100 groups. Names already stored are loaded leniently (what the
   rule refuses is dropped), and only new or renamed names are checked on a write.
   In the dashboard (8b): **+ New group** (or a session's ⋯ **Move to new group…**, or the launcher's **Group**
   field) makes one. The launcher's new group goes with the launch (`newGroup`) and is made only once the session
@@ -134,8 +140,11 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   or the coordinator has caught up. The keys are handled on the page, so a press while the row is being
   re-created in its next group still counts.
   After a refusal, edits are refused until the tab shows the reloaded groups, so nothing pressed meanwhile is
-  saved on groups the person hasn't seen. In the 260px sidebar a name keeps its first 8 or so characters (all
-  of a short one); the summary or status is cut first, its icon leading and its full text in the tooltip.
+  saved on groups the person hasn't seen; a name typed for one of them reopens with its text. A reload that
+  fails is retried after 0.5, 1 and 2 s ("Couldn't reload the groups; retrying…"), then left to a Reload
+  button. In a narrow sidebar (260px, or less when the window is) a name keeps its first 8 or so characters
+  (all of a short one), and a status or summary never ends mid-word: it steps down to a shorter form ("✓ Review",
+  "✓4 ○1"), then to its icon, while the full text stays the accessible name and the tooltip.
   Each group is a heading holding a disclosure button (`aria-expanded`), with the group's sessions in a list
   under it, not an ARIA tree: a tree item can't hold its own buttons (each row has a ⋯ menu, each custom group
   one too), and a tree's arrow-key navigation would take Alt+↑/↓ and the menus' keys. Headings give a screen

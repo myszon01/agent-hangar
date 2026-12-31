@@ -194,11 +194,14 @@ export function App() {
   const [launching, setLaunching] = useState(false);
   const [connection, setConnection] = useState<'ok' | 'lost' | 'impostor'>('ok');
 
-  const refresh = useCallback(async () => {
+  /** Reloads the dashboard's state; false when that failed (the sidebar retries after a refused edit). */
+  const refresh = useCallback(async (): Promise<boolean> => {
     try {
       setState(await api<DashboardState>('GET', '/api/state'));
+      return true;
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) setPhase('signed-out');
+      return false;
     }
   }, []);
 

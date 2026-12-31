@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { groupSummary, monogram } from '../../web/src/group-labels.ts';
+import { groupSummary, groupSummaryForms, monogram, statusForms } from '../../web/src/group-labels.ts';
 import { restoreWarning } from '../../web/src/restore-warning.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 
@@ -17,6 +17,14 @@ describe('sidebar labels', () => {
     const s = (status: SessionView['status'], attention: SessionView['attention']) => ({ status, attention }) as SessionView;
     assert.equal(groupSummary([]), 'empty');
     assert.equal(groupSummary([s('running', 'running'), s('running', 'needs-you'), s('running', 'running'), s('exited', 'idle')]), '◆ 1 need you · 2 working · 1 ended');
+    assert.deepEqual(groupSummaryForms([s('exited', 'review'), s('exited', 'review'), s('running', 'idle')]), ['✓ 2 to review · 1 idle', '✓2 ○1', '✓2']);
+    assert.deepEqual(groupSummaryForms([]), ['empty']);
+  });
+
+  it('a status has a shorter form and an icon, never a cut word', () => {
+    assert.deepEqual(statusForms('✓ Ready for review'), ['✓ Ready for review', '✓ Review', '✓']);
+    assert.deepEqual(statusForms('? Status unknown'), ['? Status unknown', '? Unknown', '?']);
+    assert.deepEqual(statusForms('◆ Needs you'), ['◆ Needs you', '◆']);
   });
 });
 

@@ -29,7 +29,7 @@ import {
 import { makeId } from '../../src/protocol/ids.ts';
 import { SESSION_COLOURS, type SessionColour, type SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api } from './api.ts';
-import { AGENT_TAG, groupSummary, monogram } from './group-labels.ts';
+import { AGENT_TAG, groupSummaryForms, monogram, statusForms } from './group-labels.ts';
 
 /** A fresh `g_…` ID; the coordinator checks the shape and that it is new. */
 export function newGroupId(): string {
@@ -155,6 +155,50 @@ function NameField(props: { label: string; initial: string; draft?: string; mode
   );
 }
 
+/**
+ * Text that never ends in an ellipsis mid-word: the first of `forms` that fits is shown (they get shorter), and
+ * the first is what a screen reader reads and the tooltip shows. It doesn't shrink; it steps down a form while
+ * the row overflows or the name beside it is cut, so the name keeps the room. Measured before paint, and again
+ * when the row's width changes.
+ */
+function FitText(props: { forms: readonly string[]; className: string }) {
+  const [level, setLevel] = useState(0);
+  const ref = useRef<HTMLSpanElement>(null);
+  const key = props.forms.join('\u0000');
+  const measured = useRef(key);
+  if (measured.current !== key) {
+    measured.current = key;
+    if (level !== 0) setLevel(0);
+  }
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const row = el?.parentElement;
+    if (el === null || row === null || row === undefined || level >= props.forms.length - 1) return;
+    const name = row.querySelector<HTMLElement>('.session-name, .group-name');
+    const cut = (e: HTMLElement) => e.scrollWidth > e.clientWidth;
+    if (cut(el) || cut(row) || (name !== null && cut(name))) setLevel(level + 1);
+  });
+  useEffect(() => {
+    const parent = ref.current?.parentElement;
+    if (parent === null || parent === undefined) return;
+    let width = parent.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (parent.clientWidth === width) return;
+      width = parent.clientWidth;
+      setLevel(0);
+    });
+    observer.observe(parent);
+    return () => observer.disconnect();
+  }, []);
+  const shown = props.forms[Math.min(level, props.forms.length - 1)];
+  return (
+    <span ref={ref} className={`fit ${props.className}`} title={props.forms[0]} data-full={props.forms[0]}>
+      <span className="visually-hidden">{props.forms[0]}</span>
+      <span aria-hidden="true">{shown}</span>
+    </span>
+  );
+}
+
 type Drag = { kind: 'session'; id: string; bucketId: string } | { kind: 'group'; id: string };
 
 export function Sidebar(props: {
@@ -164,7 +208,8 @@ export function Sidebar(props: {
   selected: string | undefined;
   statusText: (s: SessionView) => string;
   onSelect: (id: string) => void;
-  onChanged: () => Promise<void>;
+  /** Reloads the list; false when that failed. */
+  onChanged: () => Promise<boolean | void>;
   children?: ReactNode;
 }) {
   const { sidebar, model, sessions } = props;
@@ -205,6 +250,50 @@ export function Sidebar(props: {
   // (`blocked` is the revision it must show), since anything pressed before then was meant for the old ones.
   const blocked = useRef<number | undefined>(undefined);
   if (blocked.current !== undefined && model.revision >= blocked.current) blocked.current = undefined;
+  const renderedRevision = useRef(model.revision);
+  renderedRevision.current = model.revision;
+  // A reload after a refusal that fails is retried (0.5, 1, 2 s), then left to the Reload button.
+  const [reload, setReload] = useState<'retrying' | 'failed' | undefined>();
+  const recovering = useRef<{ restart: boolean } | undefined>(undefined);
+  const recover = async (): Promise<void> => {
+    // Already retrying: start its tries over, since there is something new to load.
+    if (recovering.current !== undefined) {
+      recovering.current.restart = true;
+      return;
+    }
+    const run = { restart: false };
+    recovering.current = run;
+    let ok = false;
+    try {
+      const waits = [0, 500, 1000, 2000];
+      for (let i = 0; i < waits.length; i++) {
+        const wait = waits[i]!;
+        // The list caught up some other way (an event's refresh): nothing left to do.
+        if (blocked.current === undefined) break;
+        if (wait > 0) {
+          setReload('retrying');
+          await new Promise((r) => setTimeout(r, wait));
+        }
+        const reloaded = await api<{ groups: GroupModel }>('GET', '/api/groups').catch(() => undefined);
+        if (reloaded !== undefined) {
+          if (reloaded.groups.revision > latest.current.revision) latest.current = reloaded.groups;
+          // Edits wait until this tab shows these groups (or newer ones).
+          blocked.current = renderedRevision.current >= reloaded.groups.revision ? undefined : reloaded.groups.revision;
+        }
+        if (reloaded !== undefined && (await props.onChanged()) !== false) {
+          ok = true;
+          break;
+        }
+        if (run.restart) {
+          run.restart = false;
+          i = 0;
+        }
+      }
+      setReload(ok || blocked.current === undefined ? undefined : 'failed');
+    } finally {
+      recovering.current = undefined;
+    }
+  };
 
   /** Saves a group edit; a refusal because another window changed them first reloads them and says so, then
    * calls `stale` (a name field reopens with what was typed). */
@@ -212,11 +301,16 @@ export function Sidebar(props: {
     if (blocked.current !== undefined) {
       setNote(STALE_GROUPS);
       stale?.();
+      void recover();
       return Promise.resolve(false);
     }
     const mine = epoch.current;
     const step = queue.current.then(async () => {
-      if (mine !== epoch.current || blocked.current !== undefined) return false;
+      if (mine !== epoch.current || blocked.current !== undefined) {
+        // Meant for the groups as they were: a name being saved reopens with what was typed.
+        stale?.();
+        return false;
+      }
       setNote(undefined);
       let saved = false;
       let refused = false;
@@ -230,16 +324,12 @@ export function Sidebar(props: {
           refused = true;
           setNote(STALE_GROUPS);
           blocked.current = latest.current.revision + 1;
-          const reloaded = await api<{ groups: GroupModel }>('GET', '/api/groups').catch(() => undefined);
-          if (reloaded !== undefined) {
-            latest.current = reloaded.groups;
-            blocked.current = reloaded.groups.revision;
-          }
+          await recover();
         } else setNote(e instanceof Error ? e.message : String(e));
         return false;
       } finally {
         // Said once the list shows it, so what is announced is what is on screen.
-        await props.onChanged();
+        if (!refused) await props.onChanged();
         if (saved && done !== undefined) say(done);
         if (refused) stale?.();
       }
@@ -299,12 +389,7 @@ export function Sidebar(props: {
     const target = stepMoveTarget({ id: s.id, bucketKey: s.bucketId.slice(5), ...(from !== s.bucketId && { groupId: from }), createdAt: s.createdAt }, latest.current, up ? -1 : 1);
     if (target === undefined) return say(`${s.name} is already in the ${up ? 'first' : 'last'} group it can go to.`);
     keyRow.current = id;
-    void moveSession(id, target).then(() => {
-      if (sent.current.get(id)?.inFlight === 0 || !sent.current.has(id)) {
-        refocus.current = `[data-session="${CSS.escape(id)}"]`;
-        keyRow.current = undefined;
-      }
-    });
+    void moveSession(id, target);
   };
   const keyMoveRef = useRef(keyMove);
   keyMoveRef.current = keyMove;
@@ -319,8 +404,18 @@ export function Sidebar(props: {
       e.preventDefault();
       keyMoveRef.current(id, e.key === 'ArrowUp');
     };
+    // Focus going anywhere but the moving row (or the page, while the row is re-created) ends the following.
+    const onFocus = (e: FocusEvent) => {
+      const id = keyRow.current;
+      if (id === undefined || !(e.target instanceof HTMLElement)) return;
+      if (e.target.closest('[data-session]')?.getAttribute('data-session') !== id) keyRow.current = undefined;
+    };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    document.addEventListener('focusin', onFocus);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('focusin', onFocus);
+    };
   }, []);
   // While a keyboard move is under way, focus stays on the row wherever the list shows it now.
   useEffect(() => {
@@ -447,6 +542,14 @@ export function Sidebar(props: {
           </button>
         </p>
       )}
+      {reload !== undefined && (
+        <p className="note warn groups-note" role="status">
+          {reload === 'retrying' ? "Couldn't reload the groups; retrying…" : "Couldn't reload the groups."}{' '}
+          <button type="button" onClick={() => void recover()}>
+            Reload
+          </button>
+        </p>
+      )}
       {props.children}
       {sidebar.map((group) => {
         const members = group.sessionIds.map((id) => sessions.get(id)).filter((s): s is SessionView => s !== undefined);
@@ -545,10 +648,8 @@ export function Sidebar(props: {
                     {monogram(group.name)}
                   </span>
                   <span className={`group-name${[...group.name].length <= 8 ? ' short' : ''}`}>{group.name}</span>
-                  <span className="group-summary">
-                    <span className="visually-hidden">, </span>
-                    {groupSummary(members)}
-                  </span>
+                  <span className="visually-hidden">, </span>
+                  <FitText className="group-summary" forms={groupSummaryForms(members)} />
                 </button>
                 </h2>
               )}
@@ -638,7 +739,7 @@ export function Sidebar(props: {
                       >
                         <span className={`session-name${[...s.name].length <= 8 ? ' short' : ''}`}>{s.name}</span>
                         <span className="agent-tag">{AGENT_TAG[s.kind]}</span>
-                        <span className={`badge attention-${s.status === 'running' ? s.attention : s.status}`} title={props.statusText(s)}>{props.statusText(s)}</span>
+                        <FitText className={`badge attention-${s.status === 'running' ? s.attention : s.status}`} forms={statusForms(props.statusText(s))} />
                       </button>
                       <div className="menu-anchor">
                         <button

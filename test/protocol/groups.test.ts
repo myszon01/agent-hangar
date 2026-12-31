@@ -12,6 +12,7 @@ import {
   groupNameError,
   groupWriteError,
   layoutGroups,
+  uniqueGroupNames,
   moveGroup,
   moveTargets,
   renameGroup,
@@ -250,6 +251,34 @@ describe('the group name rule (shared by the dashboard and the coordinator)', ()
     // Selector or not, the same emoji is the same name.
     assert.deepEqual(checkGroupName('❤\uFE0F ops', [{ name: '❤ ops' }]), { ok: false, error: 'Another group has this name.' });
     assert.deepEqual(checkGroupName('Team', [{ name: 'Te\u200Cam' }]), { ok: false, error: 'Another group has this name.' });
+  });
+
+  it('blank-looking characters and piles of marks are refused; long input is refused before any scan', () => {
+    for (const bad of ['Focus\u2800', '\u2800', 'Fo\uFFFCcus', 'a\uFFFD', `x${'\u0301'.repeat(5)}`, `x${'\u0301'.repeat(50)}`]) assert.equal(checkGroupName(bad).ok, false, JSON.stringify(bad));
+    assert.equal(checkGroupName(`x${'\u0300\u0301\u0302\u0303'}`).ok, true, 'four marks on a letter are fine');
+    assert.equal(checkGroupName('Tiếng Việt').ok, true);
+    const flood = `🏴${'\u{E0067}'.repeat(15000)}`;
+    const start = performance.now();
+    assert.deepEqual(checkGroupName(flood), { ok: false, error: 'At most 60 characters.' });
+    assert.equal(checkGroupName('x'.repeat(100_000)).ok, false);
+    const loaded = sanitizeGroupModel({ revision: 1, groups: [{ id: G1, name: flood }, { id: G2, name: `${'\u0301'.repeat(30000)}ok` }], collapsedBuckets: [] });
+    assert.ok(performance.now() - start < 50, `took ${Math.round(performance.now() - start)} ms`);
+    assert.deepEqual(loaded.groups.map((g) => g.name), ['🏴'], 'the flag without its tags; the marks alone are nothing');
+  });
+
+  it('names that count as the same get " (2)", " (3)"... after the first, within 60 characters', () => {
+    const { groups, renamed } = uniqueGroupNames([
+      { id: G1, name: 'Focus' },
+      { id: G2, name: 'focus' },
+      { id: 'g_01JH0000000000000000000003', name: 'Focus (2)' },
+      { id: 'g_01JH0000000000000000000004', name: 'A B' },
+      { id: 'g_01JH0000000000000000000005', name: 'a b' },
+      { id: 'g_01JH0000000000000000000006', name: 'x'.repeat(60) },
+      { id: 'g_01JH0000000000000000000007', name: 'X'.repeat(60) },
+    ]);
+    assert.deepEqual(groups.map((g) => g.name), ['Focus', 'focus (3)', 'Focus (2)', 'A B', 'a b (2)', 'x'.repeat(60), `${'X'.repeat(56)} (2)`]);
+    assert.deepEqual(renamed[0], { from: 'focus', to: 'focus (3)' });
+    assert.equal(uniqueGroupNames([{ id: G1, name: 'One' }]).renamed.length, 0);
   });
 
   it('spaces of any kind collapse to one, before trimming and comparing, and that is what is stored', () => {

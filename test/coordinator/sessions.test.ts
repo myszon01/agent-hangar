@@ -387,6 +387,13 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal((await put([...h.coordinator.sessions.groups.groups, { id: 'g_01JH0000000000000000000003', name: 'CAF\u00c9' }])).status, 422, 'NFC and case folded');
       assert.equal(h.coordinator.sessions.groups.groups[2]!.name, 'Caf\u00e9', 'stored as NFC');
 
+      // A flood of tag characters is refused at once, before any scan.
+      const flood = `🏴${'\u{E0067}'.repeat(15000)}`;
+      const t0 = performance.now();
+      const floodPut = await put([...h.coordinator.sessions.groups.groups, { id: 'g_01JH0000000000000000000007', name: flood }]);
+      assert.equal(floodPut.status, 422);
+      assert.ok(performance.now() - t0 < 50, `answered in ${Math.round(performance.now() - t0)} ms`);
+
       // The launcher's new group: a launch that fails makes none; a name the rule refuses starts nothing.
       const before = h.coordinator.sessions.groups;
       const failed = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: path.join(work, 'no-such-folder'), newGroup: 'Launched' });
@@ -415,6 +422,30 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.ok(made !== undefined);
       assert.equal(sessionOf(started).groupId, made.id);
       assert.equal(h.coordinator.sessions.groups.revision, before2 + 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a groups.json with names that now count as the same loads with " (2)" and says so; the next save keeps it', async () => {
+    const paths = fresh();
+    mkdirSync(paths.state, { recursive: true });
+    const names = ['Focus', 'Focus\u200D', 'A  B', 'A B', `🏴${'\u{E0067}'.repeat(15000)}`];
+    const groups = names.map((name, i) => ({ id: `g_01JH000000000000000000000${i}`, name }));
+    writeFileSync(path.join(paths.state, 'groups.json'), JSON.stringify({ schemaVersion: 1, revision: 4, groups, collapsedBuckets: [] }));
+    const t0 = performance.now();
+    const h = await harness(paths);
+    try {
+      assert.ok(performance.now() - t0 < 5000);
+      assert.deepEqual(h.coordinator.sessions.groups.groups.map((g) => g.name), ['Focus', 'Focus (2)', 'A B', 'A B (2)', '🏴']);
+      const warnings = (await h.api('GET', '/api/state')).body['warnings'] as { code: string; reason: string; renamed: unknown[] }[];
+      const changed = warnings.find((w) => w.reason === 'duplicate_names');
+      assert.ok(changed !== undefined, JSON.stringify(warnings));
+      assert.equal(changed.code, 'changed');
+      assert.deepEqual(changed.renamed, [{ from: 'Focus', to: 'Focus (2)' }, { from: 'A B', to: 'A B (2)' }]);
+      await h.coordinator.sessions.flush();
+      const saved = JSON.parse(readFileSync(path.join(paths.state, 'groups.json'), 'utf8')) as { groups: { name: string }[] };
+      assert.deepEqual(saved.groups.map((g) => g.name), ['Focus', 'Focus (2)', 'A B', 'A B (2)', '🏴']);
     } finally {
       await h.close();
     }

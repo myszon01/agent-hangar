@@ -484,9 +484,9 @@ describe('dashboard (browser)', () => {
     }
   });
 
-  it('groups: in the 260px sidebar names keep their room, and the summary or status is cut first', async () => {
+  it('groups: in a 260px or 235px sidebar names keep their room, and statuses and summaries shorten to whole words', async () => {
     const dir = realpathSync.native(mkdtempSync(path.join(root, 'narrow-')));
-    const started = await Promise.all(['s-oc', 'a-much-longer-session-name'].map((name) => coordinator.sessions.launch({ kind: 'claude', cwd: dir, name, cols: 80, rows: 24 })));
+    const started = await Promise.all(['s-oc', 'a-much-longer-session-name', 'emp'].map((name) => coordinator.sessions.launch({ kind: 'claude', cwd: dir, name, cols: 80, rows: 24 })));
     const G = 'g_01JH00000000000000000NRW01';
     coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [{ id: G, name: 'Café' }, { id: 'g_01JH00000000000000000NRW02', name: 'A group with a long name' }], collapsedBuckets: [] });
     for (const s of started) coordinator.sessions.patch(s.id, { groupId: G });
@@ -496,25 +496,45 @@ describe('dashboard (browser)', () => {
       await page.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
       const side = page.locator('.sidebar');
       await side.getByRole('region', { name: 'Café', exact: true }).waitFor();
-      assert.equal(Math.round((await side.boundingBox())!.width), 260);
-      // The longest status and summary there are, so the squeeze is the worst case.
-      await page.evaluate(() => {
-        for (const b of document.querySelectorAll('.sidebar .badge')) b.textContent = '✓ Ready for review';
-        for (const g of document.querySelectorAll('.sidebar .group-summary')) g.textContent = '◆ 2 need you · ✓ 3 to review · 1 idle';
-      });
-      const widths = await page.evaluate(() =>
-        [...document.querySelectorAll<HTMLElement>('.sidebar .session-name, .sidebar .group-name')].map((el) => ({
-          text: el.textContent ?? '',
-          shown: el.clientWidth,
-          full: el.scrollWidth,
-          ch: parseFloat(getComputedStyle(el).fontSize) * 0.5,
-        })),
-      );
-      for (const w of widths) {
-        if ([...w.text].length <= 8) assert.ok(w.shown >= w.full, `${w.text}: shown whole (${w.shown} of ${w.full}px)`);
-        else assert.ok(w.shown >= 8 * w.ch, `${w.text}: at least about 8 characters (${w.shown}px)`);
+      // Finished turns, so the rows say "✓ Ready for review" and the group "✓ 3 to review": the longest there are.
+      for (const s of started) {
+        await new Promise((r) => setTimeout(r, 300));
+        coordinator.hosts.current!.client.write(coordinator.sessions.record(s.id)!.hostTarget!.hostId, 'stop\r');
       }
-      assert.ok(widths.some((w) => w.text === 's-oc') && widths.some((w) => w.text === 'Café'));
+      await page.waitForFunction(() => [...document.querySelectorAll('.sidebar .badge')].filter((b) => b.getAttribute('data-full') === '✓ Ready for review').length >= 3);
+      for (const width of [260, 235]) {
+        // The page's CSP refuses a style tag; the style property is allowed.
+        if (width !== 260) await page.evaluate((w) => ((document.querySelector('.app') as HTMLElement).style.gridTemplateColumns = `${w}px 1fr 280px`), width);
+        await page.waitForFunction((w) => Math.round(document.querySelector('.sidebar')!.getBoundingClientRect().width) === w, width);
+        await new Promise((r) => setTimeout(r, 200));
+        const names = await page.evaluate(() =>
+          [...document.querySelectorAll<HTMLElement>('.sidebar .session-name, .sidebar .group-name')].map((el) => ({ text: el.textContent ?? '', shown: el.clientWidth, full: el.scrollWidth, ch: parseFloat(getComputedStyle(el).fontSize) * 0.5 })),
+        );
+        for (const w of names) {
+          if ([...w.text].length <= 8) assert.ok(w.shown >= w.full, `${width}px: ${w.text} shown whole (${w.shown} of ${w.full}px)`);
+          else assert.ok(w.shown >= 8 * w.ch, `${width}px: ${w.text} keeps about 8 characters (${w.shown}px)`);
+        }
+        const fits = await page.evaluate(() =>
+          [...document.querySelectorAll<HTMLElement>('.sidebar .fit')].map((el) => ({
+            full: el.dataset['full'] ?? '',
+            title: el.title,
+            spoken: el.querySelector('.visually-hidden')?.textContent ?? '',
+            shown: el.querySelector('[aria-hidden="true"]')?.textContent ?? '',
+            fits: el.scrollWidth <= el.clientWidth,
+          })),
+        );
+        assert.ok(fits.length >= 5, JSON.stringify(fits));
+        for (const f of fits) {
+          assert.ok(!f.shown.endsWith('…'), `${width}px: "${f.shown}" is not cut`);
+          assert.ok(f.full.startsWith(f.shown) || ['✓ Review', '? Unknown'].includes(f.shown) || /^([◆✕◌✓○■]\d+ ?)+$/.test(f.shown), `${width}px: "${f.shown}" is a form of "${f.full}"`);
+          assert.equal(f.spoken, f.full, 'a screen reader hears the full text');
+          assert.equal(f.title, f.full);
+          assert.ok(f.fits, `${width}px: "${f.shown}" fits`);
+        }
+        const rows = fits.filter((f) => f.full === '✓ Ready for review').map((f) => f.shown);
+        assert.ok(rows.length >= 3 && rows.every((t) => ['✓ Ready for review', '✓ Review', '✓'].includes(t)), JSON.stringify(rows));
+        assert.equal(await side.getByRole('button', { name: /^s-oc.*Ready for review/ }).count(), 1, "the row's name says the full status");
+      }
     } finally {
       await context.close();
       for (const s of started) await coordinator.sessions.stop(s.id).catch(() => {});
@@ -626,6 +646,47 @@ describe('dashboard (browser)', () => {
       await new Promise((r) => setTimeout(r, 300));
       await side.getByRole('alert').filter({ hasText: 'The groups were changed in another window' }).waitFor();
       await side.getByRole('button', { name: 'Dismiss' }).click();
+      coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [{ id: 'g_01JH0000000000000000000ABC', name: 'Theirs' }], collapsedBuckets: [] });
+      await side.getByRole('region', { name: 'Theirs', exact: true }).waitFor();
+
+      // A reload that fails after a refusal is retried, saying so; a rename queued behind the refused edit comes
+      // back with its text; once the list is current, edits work again.
+      coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [{ id: 'g_01JH0000000000000000000ABC', name: 'Theirs' }, { id: 'g_01JH0000000000000000000ABE', name: 'Other' }], collapsedBuckets: [] });
+      await side.getByRole('region', { name: 'Other', exact: true }).waitFor();
+      // Held (the tab misses the other window's change), then one 500, then through.
+      let mode: 'hold' | 'fail-once' | 'through' = 'hold';
+      await page.route('**/api/state', async (route) => {
+        if (mode === 'hold') return route.abort();
+        if (mode === 'fail-once') {
+          mode = 'through';
+          return route.fulfill({ status: 500, contentType: 'application/json', body: '{}' });
+        }
+        return route.continue();
+      });
+      await new Promise((r) => setTimeout(r, 100));
+      coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [{ id: 'g_01JH0000000000000000000ABC', name: 'Theirs' }, { id: 'g_01JH0000000000000000000ABE', name: 'Other' }, { id: 'g_01JH0000000000000000000ABD', name: 'Another' }], collapsedBuckets: [] });
+      await new Promise((r) => setTimeout(r, 300));
+      const toggle = side.getByRole('region', { name: 'Theirs', exact: true }).locator('.group-toggle');
+      await toggle.press('F2');
+      await side.getByLabel('Rename Theirs').fill('Renamed');
+      mode = 'fail-once';
+      // A collapse that will be refused, and the rename queued behind it.
+      await page.evaluate(() => {
+        const input = document.querySelector<HTMLInputElement>('.sidebar input[aria-label="Rename Theirs"]')!;
+        const toggleEl = document.querySelector<HTMLElement>('.sidebar [data-group-toggle="g_01JH0000000000000000000ABE"]')!;
+        toggleEl.click();
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      });
+      await side.getByRole('status').filter({ hasText: "Couldn't reload the groups; retrying…" }).waitFor();
+      await side.getByRole('region', { name: 'Another', exact: true }).waitFor();
+      await side.getByRole('status').filter({ hasText: "Couldn't reload the groups" }).waitFor({ state: 'detached' });
+      assert.equal(await side.getByLabel('Rename Theirs').inputValue(), 'Renamed', 'the queued rename is back with its text');
+      assert.equal(coordinator.sessions.groups.groups.some((g) => g.collapsed === true) || coordinator.sessions.groups.collapsedBuckets.length > 0, false, 'nothing from before the reload was saved');
+      await side.getByLabel('Rename Theirs').press('Enter');
+      await side.getByRole('region', { name: 'Renamed', exact: true }).waitFor();
+      assert.equal(coordinator.sessions.groups.groups[0]!.name, 'Renamed');
+      await page.unroute('**/api/state');
+      await side.getByRole('button', { name: 'Dismiss' }).click().catch(() => {});
       coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [{ id: 'g_01JH0000000000000000000ABC', name: 'Theirs' }], collapsedBuckets: [] });
       await side.getByRole('region', { name: 'Theirs', exact: true }).waitFor();
 

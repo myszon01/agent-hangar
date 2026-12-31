@@ -23,7 +23,7 @@ import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
 import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
 import { TERMINAL_SIZE, type AgentInfo, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
-import { GROUP_LIMIT_TEXT, GROUP_LIMITS, bucketKeyFor, checkGroupName, checkRevision, groupNameKey, groupWriteError, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
+import { GROUP_LIMIT_TEXT, GROUP_LIMITS, bucketKeyFor, checkGroupName, checkRevision, groupNameKey, groupWriteError, uniqueGroupNames, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
 import { HOST_LIMITS, parseTailResult, type HostSessionInfo } from '../protocol/host.ts';
 import { makeId } from '../protocol/ids.ts';
 import { defaultSessionName, projectSessionView, type ConversationRef, type SessionRecord, type SessionView } from '../protocol/session.ts';
@@ -142,10 +142,12 @@ function canonicalDirectory(requested: string): string {
 
 /** A stored file that could not be restored: kept as `backup` (or left in place if that failed). */
 export interface RestoreWarning {
-  code: 'not_restored';
+  /** not_restored: the file was set aside. changed: it loaded, with `renamed` groups (`reason` duplicate_names). */
+  code: 'not_restored' | 'changed';
   file: string;
   reason: string;
   backup?: string;
+  renamed?: { from: string; to: string }[];
 }
 
 function readStored<T>(file: string, load: (raw: string) => LoadResult<T>, log: (line: string) => void, warn: (w: RestoreWarning) => void): T | undefined {
@@ -241,7 +243,17 @@ export class SessionManager {
     for (const record of fitted.kept) this.#records.set(record.id, record);
     for (const record of fitted.evicted) void this.#dropFiles(record.id);
     const groups = readStored(this.#groupsFile, loadGroupsFile, this.#o.log, warn);
-    if (groups !== undefined) this.#groups = { revision: groups.revision, groups: groups.groups, collapsedBuckets: groups.collapsedBuckets };
+    if (groups !== undefined) {
+      // Names that count as the same under today's rule get " (2)"..., saved straight away.
+      const unique = uniqueGroupNames(groups.groups);
+      this.#groups = { revision: groups.revision, groups: unique.groups, collapsedBuckets: groups.collapsedBuckets };
+      if (unique.renamed.length > 0) {
+        this.#dirty.groups = true;
+        this.#write();
+        warn({ code: 'changed', file: this.#groupsFile, reason: 'duplicate_names', renamed: unique.renamed });
+        this.#o.log(`groups.json: renamed ${unique.renamed.length} group(s) whose names were the same as another's`);
+      }
+    }
   }
 
   // -------------------------------------------------------------------------------------------------------

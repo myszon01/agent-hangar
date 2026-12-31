@@ -16,7 +16,10 @@ const RESTORE_RESET: Record<string, string> = {
   'settings.json': 'Settings are back to their defaults',
 };
 
-export function restoreWarning(w: { file: string; reason: string; backup?: string }): string {
+export function restoreWarning(w: { file: string; reason: string; backup?: string; renamed?: { from: string; to: string }[] }): string {
+  if (w.reason === 'duplicate_names' && w.renamed !== undefined) {
+    return `Some group names were changed so each is unique: ${w.renamed.map((r) => `"${r.from}" is now "${r.to}"`).join(', ')}.`;
+  }
   const name = w.file.split(/[\\/]/).pop() ?? w.file;
   const why = RESTORE_REASON[w.reason] ?? 'it could not be read';
   const reset = RESTORE_RESET[name] ?? 'It was reset';

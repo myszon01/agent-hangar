@@ -161,11 +161,46 @@ export function checkRevision(current: GroupModel, ifMatch: string | undefined):
  */
 function storedGroupName(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
-  let chars = [...normalGroupName(raw.replace(/[\p{Cc}\u2028\u2029]+/gu, ' '))];
-  for (let pass = 0; pass < 3; pass++) chars = chars.filter((_, i, all) => !refusedAt(all, i));
+  // Bounded first (a hand-edited file can hold anything), then cleaned in a few linear passes.
+  let chars = [...normalGroupName(raw.slice(0, MAX_RAW_UNITS).replace(/[\p{Cc}\u2028\u2029]+/gu, ' '))];
+  for (let pass = 0; pass < 3; pass++) {
+    const refused = refusedMask(chars);
+    chars = chars.filter((_, i) => !refused[i]);
+  }
   const name = normalGroupName(chars.join(''));
   const clipped = [...name].slice(0, GROUP_LIMITS.maxNameChars).join('').trim();
   return clipped === '' ? undefined : clipped;
+}
+
+/**
+ * Gives groups whose names count as the same (groupNameKey) names that don't: the first keeps its name, later
+ * ones get " (2)", " (3)"... (shortened to fit 60 characters). For a groups.json from before the name rule, or
+ * edited by hand, where "Focus" and "Focus" + U+200D would otherwise look like two groups of one name.
+ */
+export function uniqueGroupNames(groups: readonly CustomGroup[]): { groups: CustomGroup[]; renamed: { from: string; to: string }[] } {
+  // Every name that is the first of its kind stays, wherever it is in the list; only the later copies change.
+  const firsts = new Set<number>();
+  const taken = new Set<string>();
+  groups.forEach((g, i) => {
+    const key = groupNameKey(g.name);
+    if (taken.has(key)) return;
+    taken.add(key);
+    firsts.add(i);
+  });
+  const renamed: { from: string; to: string }[] = [];
+  const out = groups.map((g, i) => {
+    if (firsts.has(i)) return g;
+    for (let n = 2; ; n++) {
+      const suffix = ` (${n})`;
+      const base = [...g.name].slice(0, GROUP_LIMITS.maxNameChars - suffix.length).join('').trimEnd();
+      const name = `${base}${suffix}`;
+      if (taken.has(groupNameKey(name))) continue;
+      taken.add(groupNameKey(name));
+      renamed.push({ from: g.name, to: name });
+      return { ...g, name };
+    }
+  });
+  return { groups: out, renamed };
 }
 
 /**
@@ -208,9 +243,10 @@ export function replaceGroupModel(current: GroupModel, next: GroupModel): GroupM
 /** What the dashboard says when there are as many custom groups as Hangar keeps. */
 export const GROUP_LIMIT_TEXT = `You have ${GROUP_LIMITS.maxGroups} groups, the most Hangar keeps. Delete one to add another.`;
 
-// Letters that render as nothing (Hangul fillers, the combining grapheme joiner, Khmer inherent vowels). The
+// Letters that render as nothing or as a box (Hangul fillers, the combining grapheme joiner, Khmer inherent
+// vowels, the blank Braille pattern, the object and replacement characters). The
 // general rule below refuses format characters (Cf) and controls; these are letters or marks it would let by.
-const NAME_FILLERS = new Set([0x034f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x3164, 0xffa0]);
+const NAME_FILLERS = new Set([0x034f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x2800, 0x3164, 0xfffc, 0xfffd, 0xffa0]);
 const ZWJ = 0x200d;
 const PICTOGRAPHIC = /^\p{Extended_Pictographic}$/u;
 const EMOJI = /^\p{Emoji}$/u;
@@ -231,44 +267,55 @@ function baseBefore(chars: readonly string[], i: number): string | undefined {
   return j >= 0 ? chars[j] : undefined;
 }
 
+/** The most combining marks one letter may carry (Devanagari and Vietnamese need two or three). */
+const MAX_MARKS = 4;
+/** Longer than any 60-character name can be in UTF-16 (even 60 flags with their tags): refused before any scan. */
+const MAX_RAW_UNITS = 600;
+
 /**
- * Whether the character at `i` of a name (already NFC with spaces collapsed) is one the name rule refuses.
+ * Which characters of a name (already NFC with spaces collapsed) the name rule refuses, in one pass.
  * Refused: controls and line or paragraph separators; format characters (bidi controls and marks, zero-width
  * space, word joiner, soft hyphen, invisible operators, BOM, tags...) except a joiner between two emoji, a
- * non-joiner between two letters and the tags of a flag (U+1F3F4, tags, U+E007F); a variation selector not after an emoji; a combining mark at the
- * start, after a space or after an emoji; and the fillers above.
+ * non-joiner between two letters and the tags of a flag (U+1F3F4, tags, U+E007F); a variation selector not
+ * right after an emoji; a combining mark at the start, after a space, on an emoji or beyond MAX_MARKS on one
+ * letter; and the fillers above.
  */
-function refusedAt(chars: readonly string[], i: number): boolean {
-  const char = chars[i]!;
-  const code = char.codePointAt(0)!;
-  if (code < 0x20 || (code >= 0x7f && code < 0xa0) || code === 0x2028 || code === 0x2029 || NAME_FILLERS.has(code)) return true;
-  if (code >= 0xd800 && code <= 0xdfff) return true;
-  if (code === ZWJ) {
-    const before = baseBefore(chars, i);
-    const after = chars[i + 1];
-    return !(before !== undefined && PICTOGRAPHIC.test(before) && after !== undefined && PICTOGRAPHIC.test(after));
+function refusedMask(chars: readonly string[]): boolean[] {
+  const codes = chars.map((c) => c.codePointAt(0)!);
+  const out = new Array<boolean>(chars.length).fill(false);
+  let marks = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const char = chars[i]!;
+    const code = codes[i]!;
+    if (isTag(code)) {
+      let k = i;
+      while (k + 1 < chars.length && isTag(codes[k + 1]!)) k++;
+      const flag = i > 0 && codes[i - 1] === BLACK_FLAG && k > i && codes[k] === 0xe007f && !codes.slice(i, k).includes(0xe007f);
+      for (let t = i; t <= k; t++) out[t] = !flag;
+      i = k;
+      marks = 0;
+      continue;
+    }
+    const isMark = MARK.test(char) && !VARIATION.test(char);
+    marks = isMark ? marks + 1 : 0;
+    if (code < 0x20 || (code >= 0x7f && code < 0xa0) || code === 0x2028 || code === 0x2029 || NAME_FILLERS.has(code) || (code >= 0xd800 && code <= 0xdfff)) out[i] = true;
+    else if (code === ZWJ) {
+      const before = baseBefore(chars, i);
+      const after = chars[i + 1];
+      out[i] = !(before !== undefined && PICTOGRAPHIC.test(before) && after !== undefined && PICTOGRAPHIC.test(after));
+    } else if (code === 0x200c) {
+      // ZWNJ between two letters is part of writing Persian and several Indic scripts; groupNameKey ignores it.
+      out[i] = !(i > 0 && /^[\p{L}\p{M}]$/u.test(chars[i - 1]!) && i + 1 < chars.length && /^\p{L}$/u.test(chars[i + 1]!));
+    } else if (FORMAT.test(char)) out[i] = true;
+    else if (VARIATION.test(char)) {
+      const before = chars[i - 1];
+      out[i] = before === undefined || !EMOJI.test(before);
+    } else if (isMark) {
+      const before = chars[i - marks];
+      out[i] = before === undefined || before === ' ' || PICTOGRAPHIC.test(before) || marks > MAX_MARKS;
+    }
   }
-  if (isTag(code)) {
-    let j = i;
-    while (j > 0 && isTag(chars[j - 1]!.codePointAt(0)!)) j--;
-    let k = i;
-    while (k + 1 < chars.length && isTag(chars[k + 1]!.codePointAt(0)!)) k++;
-    const run = chars.slice(j, k + 1).map((c) => c.codePointAt(0)!);
-    const flag = j > 0 && chars[j - 1]!.codePointAt(0) === BLACK_FLAG && run.length >= 2 && run.at(-1) === 0xe007f && run.slice(0, -1).every((c) => c !== 0xe007f);
-    return !flag;
-  }
-  // ZWNJ between two letters is part of writing Persian and several Indic scripts; groupNameKey ignores it.
-  if (code === 0x200c) return !(i > 0 && /^[\p{L}\p{M}]$/u.test(chars[i - 1]!) && i + 1 < chars.length && /^\p{L}$/u.test(chars[i + 1]!));
-  if (FORMAT.test(char)) return true;
-  if (VARIATION.test(char)) {
-    const before = baseBefore(chars, i);
-    return before === undefined || !EMOJI.test(before) || chars[i - 1] !== before;
-  }
-  if (MARK.test(char)) {
-    const before = chars[i - 1];
-    return before === undefined || before === ' ' || PICTOGRAPHIC.test(before);
-  }
-  return false;
+  return out;
 }
 
 /** A name as stored and compared: NFC, runs of spaces collapsed to one, trimmed. */
@@ -289,19 +336,22 @@ export type GroupNameCheck = { ok: true; name: string } | { ok: false; error: st
 /**
  * The one rule for a group name, applied by the dashboard as you type and by the coordinator on every write:
  * NFC, spaces collapsed, trimmed; 1-60 characters counted as code points (what the counter shows); none of the
- * characters `refusedAt` refuses; and unique among `others` by groupNameKey (case and invisible differences ignored).
+ * characters `refusedMask` refuses; and unique among `others` by groupNameKey (case and invisible differences ignored).
  */
 export function checkGroupName(raw: unknown, others: readonly { name: string }[] = []): GroupNameCheck {
   if (typeof raw !== 'string') return { ok: false, error: 'A group needs a name.' };
+  const tooLong = { ok: false, error: `At most ${GROUP_LIMITS.maxNameChars} characters.` } as const;
+  // Lengths first, so no scan below ever runs on more than a name's worth of text.
+  if (raw.length > MAX_RAW_UNITS) return tooLong;
   // Line breaks and tabs are refused before spaces are collapsed, so they never quietly become a space.
   if (/[\p{Cc}\u2028\u2029]/u.test(raw)) return { ok: false, error: REFUSED };
   const name = normalGroupName(raw);
   if (name === '') return { ok: false, error: 'A group needs a name.' };
   const chars = [...name];
-  if (chars.some((_, i) => refusedAt(chars, i))) return { ok: false, error: REFUSED };
-  if (groupNameKey(name) === '') return { ok: false, error: REFUSED };
-  if (chars.length > GROUP_LIMITS.maxNameChars) return { ok: false, error: `At most ${GROUP_LIMITS.maxNameChars} characters.` };
+  if (chars.length > GROUP_LIMITS.maxNameChars) return tooLong;
+  if (refusedMask(chars).includes(true)) return { ok: false, error: REFUSED };
   const key = groupNameKey(name);
+  if (key === '') return { ok: false, error: REFUSED };
   if (others.some((g) => groupNameKey(g.name) === key)) return { ok: false, error: 'Another group has this name.' };
   return { ok: true, name };
 }

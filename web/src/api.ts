@@ -19,7 +19,7 @@ export interface DashboardState {
   inbox: InboxItem[];
   review: InboxItem[];
   host: { connected: boolean };
-  warnings: { code: string; file: string; reason: string; backup?: string }[];
+  warnings: { code: string; file: string; reason: string; backup?: string; renamed?: { from: string; to: string }[] }[];
 }
 
 export class ApiError extends Error {
