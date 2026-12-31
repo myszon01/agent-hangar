@@ -327,8 +327,9 @@ collect this for you, comes in step 10.)
 
 - Codex: approval requests show in the Inbox but are answered in the terminal, and stay until the turn ends.
   Hangar's `notify` replaces your own Codex `notify` in sessions Hangar starts.
-- Bells and terminal notifications (OSC 9 / 777) are hints: any program in the session can ring the bell, and
-  what such an item says is whatever was printed.
+- Bells and terminal notifications (OSC 9 / 777) are hints: anything printed in the session's terminal (a `cat`
+  of a file, `ssh`, a test that rings the bell) can raise a **Needs you** item, and what it says is whatever was
+  printed. It can't do anything from Hangar: look at the terminal, then dismiss it, or carry on and it goes.
 - Spend is recorded for OpenCode and pi but not shown, and there is no spend cap yet (step 8). Claude Code and
   Codex report no spend Hangar can read, and Codex no token counts.
 - Codex, OpenCode and pi were checked against their sources at the versions in section 1 and tested with

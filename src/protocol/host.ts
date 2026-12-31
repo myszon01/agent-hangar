@@ -245,7 +245,14 @@ export type HostRequest =
   /** The last `bytes` of output (or less, from a replay checkpoint), as one reply: kept when a session exits. */
   | { op: 'tail'; hostId: string; bytes: number }
   | { op: 'detach'; hostId: string }
-  | { op: 'forget'; hostId: string };
+  | { op: 'forget'; hostId: string }
+  /**
+   * Whether the host answers DA1 for this session (section 5.4): yes while no tab owns the terminal. On `answer`,
+   * the DA1 queries read since `fromOffset` while it wasn't answering are answered first, in order. Answers
+   * `{ offset }`, the output offset at the switch. A session starts not answering; a host that predates this
+   * request refuses it as unknown, and its tabs answer as before.
+   */
+  | { op: 'da1'; hostId: string; answer: boolean; fromOffset: number };
 
 export type HostOp = HostRequest['op'];
 
@@ -403,6 +410,11 @@ export function parseHostRequest(payload: Uint8Array): ParseResult<{ id: number;
       const fromOffset = r['fromOffset'];
       if (!withHost(['fromOffset']) || !isInt(fromOffset, 0, Number.MAX_SAFE_INTEGER)) return { ok: false, reason: 'bad_attach' };
       return { ok: true, value: { id, request: { op, hostId: hostId as string, fromOffset } } };
+    }
+    case 'da1': {
+      const { answer, fromOffset } = r;
+      if (!withHost(['answer', 'fromOffset']) || typeof answer !== 'boolean' || !isInt(fromOffset, 0, Number.MAX_SAFE_INTEGER)) return { ok: false, reason: 'bad_da1' };
+      return { ok: true, value: { id, request: { op, hostId: hostId as string, answer, fromOffset } } };
     }
     case 'tail': {
       const bytes = r['bytes'];

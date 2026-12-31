@@ -65,9 +65,29 @@ interface Stream {
   detector: FallbackDetector;
   /** When the last signal was passed on, to bound a program that rings in a loop. */
   lastSignalAt: number;
+  /** A signal held back by the interval (the latest one), and the timer that passes it on. */
+  heldSignal: FallbackSignal | undefined;
+  heldTimer: ReturnType<typeof setTimeout> | undefined;
+  /** DA1 (section 5.4): whether the host answers it (what it was last told), and what it may have answered. */
+  da1: Da1State;
 }
 
-/** Signals closer together than this, in one session, are one (a bell in a loop doesn't flood the inbox). */
+interface Da1State {
+  /** What the host was last told; a new session's host starts not answering. */
+  host: boolean;
+  /** Just after a launch: the launching tab may still attach and answer from offset 0. */
+  grace: boolean;
+  /** When the host next starts answering, the queries it read after this offset are answered first. */
+  from: number;
+  /** The host answered DA1 below this offset (when it stopped), or up to now while `host`. */
+  answeredTo: number | undefined;
+  chain: Promise<void>;
+}
+
+/** How long a just-launched session waits for its launching tab before the host answers its DA1 queries. */
+export const LAUNCH_GRACE_MS = 1500;
+
+/** At most one signal per session this often: a flood of bells or forged notifications costs one item change a second. */
 export const SIGNAL_MIN_INTERVAL_MS = 1000;
 
 /** How long the PTY stays one column off before it goes back, during a repaint nudge. */
@@ -87,6 +107,7 @@ export class TerminalHub {
   readonly #clients = new WeakSet<HostClient>();
 
   readonly #onSignal: (sessionId: string, signal: FallbackSignal) => void;
+  readonly #da1Unsupported = new WeakSet<HostClient>();
   readonly #now: () => number;
 
   constructor(options: TerminalHubOptions) {
@@ -108,7 +129,43 @@ export class TerminalHub {
     if (stream.watched) return;
     stream.watched = true;
     stream.scanned = fromStart ? 0 : undefined;
+    if (fromStart) {
+      // The tab that launched it answers its startup queries, DA1 included, in order (5.4); if none comes, the host.
+      stream.da1.grace = true;
+      setTimeout(() => {
+        stream.da1.grace = false;
+        stream.da1.from = 0;
+        this.#syncDa1(stream);
+      }, LAUNCH_GRACE_MS).unref();
+    } else this.#syncDa1(stream); // adopted: from now on (what it sent before was a past coordinator's to answer)
     await this.#reattach(stream, undefined);
+  }
+
+  /**
+   * DA1 is answered by the size owner's tab, in order with its other replies, and by the host while no tab owns
+   * the terminal (section 5.4). Told to the host here, one switch at a time; a host that predates the switch
+   * answers nothing, as before, and its tabs answer DA1 as owner.
+   */
+  #syncDa1(stream: Stream): void {
+    const da1 = stream.da1;
+    da1.chain = da1.chain.then(async () => {
+      const want = stream.sizeOwner === undefined && !da1.grace;
+      if (want === da1.host || this.#da1Unsupported.has(stream.client) || this.#streams.get(stream.hostId) !== stream) return;
+      try {
+        const offset = await stream.client.da1(stream.hostId, want, Math.min(da1.from, Number.MAX_SAFE_INTEGER));
+        if (offset === undefined) {
+          this.#da1Unsupported.add(stream.client);
+          return;
+        }
+        da1.host = want;
+        da1.answeredTo = want ? Number.MAX_SAFE_INTEGER : offset;
+        da1.from = Number.MAX_SAFE_INTEGER;
+      } catch {
+        // The session ended, or the host went away: a new stream starts afresh.
+      }
+      // Ownership may have changed again while the host answered.
+      if ((stream.sizeOwner === undefined && !da1.grace) !== da1.host && !this.#da1Unsupported.has(stream.client)) this.#syncDa1(stream);
+    });
   }
 
   get viewerCount(): number {
@@ -161,7 +218,12 @@ export class TerminalHub {
   #stream(sessionId: string, hostId: string, client: HostClient): Stream {
     let stream = this.#streams.get(hostId);
     if (stream === undefined || stream.client !== client) {
-      stream = { sessionId, hostId, client, viewers: new Set(), cols: 0, rows: 0, sizeOwner: undefined, chain: Promise.resolve(), attached: false, start: { offset: 0, preamble: undefined }, repainting: false, watched: false, scanned: undefined, detector: new FallbackDetector(), lastSignalAt: Number.NEGATIVE_INFINITY };
+      stream = {
+        sessionId, hostId, client, viewers: new Set(), cols: 0, rows: 0, sizeOwner: undefined, chain: Promise.resolve(), attached: false,
+        start: { offset: 0, preamble: undefined }, repainting: false, watched: false, scanned: undefined, detector: new FallbackDetector(),
+        lastSignalAt: Number.NEGATIVE_INFINITY, heldSignal: undefined, heldTimer: undefined,
+        da1: { host: false, grace: false, from: Number.MAX_SAFE_INTEGER, answeredTo: undefined, chain: Promise.resolve() },
+      };
       this.#streams.set(hostId, stream);
     }
     return stream;
@@ -235,7 +297,8 @@ export class TerminalHub {
   #started(stream: Stream, viewer: Viewer, startOffset: number, endOffset: number): void {
     const pending = viewer.pending ?? [];
     viewer.pending = undefined;
-    send(viewer.ws, { type: 'hello', offset: endOffset, cols: stream.cols, rows: stream.rows, readOnly: false, sizeOwner: stream.sizeOwner === viewer });
+    const answeredTo = stream.da1.answeredTo === undefined ? undefined : Math.min(stream.da1.answeredTo, endOffset);
+    send(viewer.ws, { type: 'hello', offset: endOffset, cols: stream.cols, rows: stream.rows, readOnly: false, sizeOwner: stream.sizeOwner === viewer, ...(answeredTo !== undefined && answeredTo > 0 && { answeredTo }) });
     // Still ahead (output can't shrink, so only if the list above failed): start again from what the ring holds.
     if (viewer.sent > endOffset) viewer.sent = startOffset;
     if (startOffset > viewer.sent) this.#gap(stream, viewer, startOffset);
@@ -258,15 +321,32 @@ export class TerminalHub {
       from = chunk.offset;
     }
     stream.scanned = end;
-    for (const signal of stream.detector.feed(chunk.data.subarray(from - chunk.offset))) {
-      const now = this.#now();
-      if (now - stream.lastSignalAt < SIGNAL_MIN_INTERVAL_MS && signal.kind === 'bell') continue;
-      stream.lastSignalAt = now;
-      try {
-        this.#onSignal(stream.sessionId, signal);
-      } catch (error) {
-        this.#o.log(`terminal: a fallback signal for session ${stream.sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
+    const signal = stream.detector.feed(chunk.data.subarray(from - chunk.offset));
+    if (signal !== undefined) this.#signal(stream, signal);
+  }
+
+  /**
+   * Passes a signal on, at most one per SIGNAL_MIN_INTERVAL_MS per session: one that comes sooner is held, the
+   * latest replacing an earlier one (a notification's text over a bell), and passed on when the interval ends.
+   */
+  #signal(stream: Stream, signal: FallbackSignal): void {
+    const now = this.#now();
+    const wait = stream.lastSignalAt + SIGNAL_MIN_INTERVAL_MS - now;
+    if (wait > 0) {
+      if (signal.kind === 'notify' || stream.heldSignal === undefined) stream.heldSignal = signal;
+      stream.heldTimer ??= setTimeout(() => {
+        stream.heldTimer = undefined;
+        const held = stream.heldSignal;
+        stream.heldSignal = undefined;
+        if (held !== undefined && this.#streams.get(stream.hostId) === stream) this.#signal(stream, held);
+      }, wait).unref();
+      return;
+    }
+    stream.lastSignalAt = now;
+    try {
+      this.#onSignal(stream.sessionId, signal);
+    } catch (error) {
+      this.#o.log(`terminal: a fallback signal for session ${stream.sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -366,6 +446,7 @@ export class TerminalHub {
   #takeSize(stream: Stream, viewer: Viewer): void {
     if (stream.sizeOwner === viewer) return;
     stream.sizeOwner = viewer;
+    this.#syncDa1(stream);
     this.#applySize(stream, viewer);
   }
 
@@ -380,6 +461,11 @@ export class TerminalHub {
       stream.sizeOwner = undefined;
       const next = [...stream.viewers].reverse().find((v) => v.size !== undefined && v.pending === undefined);
       if (next !== undefined) this.#takeSize(stream, next);
+      else {
+        // The host takes over DA1, from what the owner's tab was last sent (later queries it never saw).
+        stream.da1.from = Math.min(stream.da1.from, viewer.sent);
+        this.#syncDa1(stream);
+      }
     }
     if (stream.viewers.size > 0 || stream.watched) return;
     // The stream stays (until the session exits) so the next viewer's attach queues behind this detach.

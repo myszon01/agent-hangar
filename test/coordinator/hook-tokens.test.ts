@@ -1,16 +1,26 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import { HookTokens } from '../../src/coordinator/auth.ts';
+
+const temps: string[] = [];
+const temp = (prefix: string) => {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  temps.push(dir);
+  return dir;
+};
+after(() => {
+  for (const dir of temps) rmSync(dir, { recursive: true, force: true });
+});
 
 const S1 = 's_01JH0000000000000000000001';
 const S2 = 's_01JH0000000000000000000002';
 
 describe('HookTokens', () => {
   it('checks a token against its own session only, keeps only hashes, and survives a restart', async () => {
-    const file = path.join(mkdtempSync(path.join(tmpdir(), 'ah-hooks-')), 'tokens', 'hooks.json');
+    const file = path.join(temp('ah-hooks-'), 'tokens', 'hooks.json');
     const tokens = new HookTokens(file);
     const t1 = tokens.issue(S1);
     const t2 = tokens.issue(S2);

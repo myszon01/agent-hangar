@@ -34,42 +34,79 @@ type State = (typeof STATE)[keyof typeof STATE];
 
 /** `tmux;`, the start of a tmux passthrough DCS. */
 const PASSTHROUGH = [0x74, 0x6d, 0x75, 0x78, 0x3b];
+/** `notify;` after `777;`. */
+const NOTIFY = [0x6e, 0x6f, 0x74, 0x69, 0x66, 0x79, 0x3b];
 
+const decoder = new TextDecoder();
+
+/**
+ * Feeds bytes in stream order and says what they signalled: per `feed`, at most one signal, the latest
+ * notification's text, else a bell. The work is linear in the bytes, with no allocation per sequence, so a flood
+ * of forged notifications costs what reading its bytes costs.
+ */
 export class FallbackDetector {
   #state: State = STATE.ground;
   /** The state the ESC in stringEscape came from (an OSC is read when it ends; a string isn't). */
   #inOsc = false;
-  #osc: number[] = [];
+  readonly #osc = new Uint8Array(MAX_OSC_BYTES);
+  #oscLength = 0;
   #oscTooLong = false;
   /** The previous byte was C2, the lead byte of a UTF-8 C1 control (U+0080 to U+009F). */
   #c2 = false;
-  /** The bytes of the DCS being read, while they may be a tmux passthrough; undefined in other strings. */
-  #dcs: number[] | undefined;
+  /** A DCS that may be a tmux passthrough: its bytes after `tmux;`, while it may still be one. */
+  #dcs = false;
+  readonly #dcsBytes = new Uint8Array(PASSTHROUGH.length + MAX_OSC_BYTES);
+  #dcsLength = 0;
+  /** What the bytes fed so far signalled, since the last `feed` returned. */
+  #bell = false;
+  readonly #notify = new Uint8Array(MAX_OSC_BYTES);
+  /** The latest notification: its bytes in #notify, and whether it was OSC 777 (title ; body). */
+  #notifyLength = -1;
+  #notify777 = false;
+  /** Reads a tmux passthrough's contents; made when the first one is seen. */
+  #inner: FallbackDetector | undefined;
 
-  /** Feeds output bytes in stream order; returns the signals they complete. */
-  feed(data: Uint8Array): FallbackSignal[] {
-    const out: FallbackSignal[] = [];
-    for (const b of data) this.#byte(b, out);
-    return out;
+  feed(data: Uint8Array): FallbackSignal | undefined {
+    for (let i = 0; i < data.length; i++) this.#byte(data[i]!);
+    return this.#take();
   }
 
   /** Output was skipped (a gap): whatever sequence was open is gone. */
   reset(): void {
     this.#state = STATE.ground;
-    this.#osc = [];
+    this.#oscLength = 0;
     this.#oscTooLong = false;
     this.#inOsc = false;
     this.#c2 = false;
-    this.#dcs = undefined;
+    this.#dcs = false;
   }
 
-  #byte(b: number, out: FallbackSignal[]): void {
+  #take(): FallbackSignal | undefined {
+    const bell = this.#bell;
+    const length = this.#notifyLength;
+    this.#bell = false;
+    this.#notifyLength = -1;
+    if (length >= 0) {
+      const payload = decoder.decode(this.#notify.subarray(0, length));
+      let text = payload;
+      if (this.#notify777) {
+        const semi = payload.indexOf(';');
+        const title = semi < 0 ? payload : payload.slice(0, semi);
+        const body = semi < 0 ? '' : payload.slice(semi + 1);
+        text = body.trim() || title;
+      }
+      if (text.trim() !== '') return { kind: 'notify', text: text.trim() };
+    }
+    return bell ? { kind: 'bell' } : undefined;
+  }
+
+  #byte(b: number): void {
     if (this.#c2) {
       this.#c2 = false;
       if (b >= 0x80 && b <= 0x9f) {
         // The C2 already went into an OSC payload as text: take it back, then act on the control.
-        if (this.#state === STATE.osc && this.#osc.length > 0 && this.#osc[this.#osc.length - 1] === 0xc2) this.#osc.pop();
-        this.#c1(b, out);
+        if (this.#state === STATE.osc && this.#oscLength > 0 && this.#osc[this.#oscLength - 1] === 0xc2) this.#oscLength--;
+        this.#c1(b);
         return;
       }
     }
@@ -81,35 +118,35 @@ export class FallbackDetector {
     }
     switch (this.#state) {
       case STATE.ground:
-        if (b === 0x07) out.push({ kind: 'bell' });
+        if (b === 0x07) this.#bell = true;
         else if (b === 0x1b) this.#state = STATE.escape;
         return;
       case STATE.escape:
         if (b === 0x5b) this.#state = STATE.csi; // [
         else if (b === 0x5d) this.#startOsc(); // ]
         else if (b === 0x50) this.#startString(true); // P: DCS
-        else if (b === 0x58 || b === 0x5e || b === 0x5f) this.#startString(); // X ^ _
+        else if (b === 0x58 || b === 0x5e || b === 0x5f) this.#startString(false); // X ^ _
         else if (b >= 0x20 && b <= 0x2f) this.#state = STATE.escapeIntermediate;
-        else if (b === 0x07) out.push({ kind: 'bell' }); // C0 controls are executed here
+        else if (b === 0x07) this.#bell = true; // C0 controls are executed here
         else if (b === 0x1b) this.#state = STATE.escape;
         else if (b >= 0x30) this.#state = STATE.ground; // a final byte: done
         return;
       case STATE.escapeIntermediate:
-        if (b === 0x07) out.push({ kind: 'bell' });
+        if (b === 0x07) this.#bell = true;
         else if (b === 0x1b) this.#state = STATE.escape;
         else if (b >= 0x30 && b <= 0x7e) this.#state = STATE.ground;
         return;
       case STATE.csi:
-        if (b === 0x07) out.push({ kind: 'bell' }); // executed inside CSI without ending it, as xterm does
+        if (b === 0x07) this.#bell = true; // executed inside CSI without ending it, as xterm does
         else if (b === 0x1b) this.#state = STATE.escape;
         else if (b >= 0x40 && b <= 0x7e) this.#state = STATE.ground;
         return;
       case STATE.osc:
-        if (b === 0x07) this.#endOsc(out);
+        if (b === 0x07) this.#endOsc();
         else if (b === 0x1b) {
           this.#inOsc = true;
           this.#state = STATE.stringEscape;
-        } else if (this.#osc.length < MAX_OSC_BYTES) this.#osc.push(b);
+        } else if (this.#oscLength < MAX_OSC_BYTES) this.#osc[this.#oscLength++] = b;
         else this.#oscTooLong = true;
         return;
       case STATE.string:
@@ -120,8 +157,8 @@ export class FallbackDetector {
         return;
       case STATE.stringEscape:
         if (b === 0x5c) {
-          if (this.#inOsc) this.#endOsc(out);
-          else this.#endDcs(out);
+          if (this.#inOsc) this.#endOsc();
+          else this.#endDcs();
           this.#state = STATE.ground;
         } else if (b === 0x1b && !this.#inOsc && this.#isPassthrough()) {
           // A doubled ESC inside tmux's passthrough is one ESC of the wrapped sequence.
@@ -130,76 +167,90 @@ export class FallbackDetector {
         } else {
           // Any other ESC sequence ends the string unread and starts a new one (xterm does the same).
           this.#state = STATE.escape;
-          this.#byte(b, out);
+          this.#byte(b);
         }
         return;
     }
   }
 
-  #c1(b: number, out: FallbackSignal[]): void {
+  /** A C1 control (sent as UTF-8): like its ESC form, in any state, as xterm.js and the host's VT tracker do. */
+  #c1(b: number): void {
     if (b === 0x9c) {
       // ST
-      if (this.#state === STATE.osc) this.#endOsc(out);
+      if (this.#state === STATE.osc) this.#endOsc();
+      else if (this.#state === STATE.string) this.#endDcs();
       this.#state = STATE.ground;
     } else if (b === 0x9b) this.#state = STATE.csi;
     else if (b === 0x9d) this.#startOsc();
     else if (b === 0x90) this.#startString(true);
-    else if (b === 0x98 || b === 0x9e || b === 0x9f) this.#startString();
-    else if (this.#state === STATE.osc || this.#state === STATE.string) return; // other C1 controls: ignored there
-    else this.#state = STATE.ground;
+    else if (b === 0x98 || b === 0x9e || b === 0x9f) this.#startString(false);
+    else this.#state = STATE.ground; // any other: a complete ESC sequence, which ends a string unread
   }
 
   #startOsc(): void {
     this.#state = STATE.osc;
-    this.#osc = [];
+    this.#oscLength = 0;
     this.#oscTooLong = false;
   }
 
-  #startString(dcs = false): void {
+  #startString(dcs: boolean): void {
     this.#state = STATE.string;
-    this.#dcs = dcs ? [] : undefined;
+    this.#dcs = dcs;
+    this.#dcsLength = 0;
   }
 
   #dcsByte(b: number): void {
-    const dcs = this.#dcs;
-    if (dcs === undefined) return;
-    if (dcs.length >= MAX_OSC_BYTES + PASSTHROUGH.length || (dcs.length < PASSTHROUGH.length && b !== PASSTHROUGH[dcs.length])) {
-      this.#dcs = undefined; // not a passthrough, or too long to be a notification: skipped
+    if (!this.#dcs) return;
+    const n = this.#dcsLength;
+    if (n >= this.#dcsBytes.length || (n < PASSTHROUGH.length && b !== PASSTHROUGH[n])) {
+      this.#dcs = false; // not a passthrough, or too long to be a notification: skipped
       return;
     }
-    dcs.push(b);
+    this.#dcsBytes[this.#dcsLength++] = b;
   }
 
   #isPassthrough(): boolean {
-    return this.#dcs !== undefined && this.#dcs.length >= PASSTHROUGH.length;
+    return this.#dcs && this.#dcsLength >= PASSTHROUGH.length;
   }
 
-  #endDcs(out: FallbackSignal[]): void {
-    const dcs = this.#dcs;
-    this.#dcs = undefined;
-    if (dcs === undefined || dcs.length < PASSTHROUGH.length) return;
+  #endDcs(): void {
+    if (!this.#isPassthrough()) return;
+    this.#dcs = false;
     // The wrapped sequence on its own: what it starts or leaves open doesn't carry into the outer stream.
-    out.push(...new FallbackDetector().feed(Uint8Array.from(dcs.slice(PASSTHROUGH.length))));
+    const inner = (this.#inner ??= new FallbackDetector());
+    inner.reset();
+    const signal = inner.feed(this.#dcsBytes.subarray(PASSTHROUGH.length, this.#dcsLength));
+    if (signal?.kind === 'bell') this.#bell = true;
+    else if (signal !== undefined) {
+      const bytes = new TextEncoder().encode(signal.text).subarray(0, MAX_OSC_BYTES);
+      this.#notify.set(bytes);
+      this.#notifyLength = bytes.length;
+      this.#notify777 = false;
+    }
   }
 
-  #endOsc(out: FallbackSignal[]): void {
+  #endOsc(): void {
     this.#state = STATE.ground;
-    const bytes = this.#osc;
-    this.#osc = [];
     if (this.#oscTooLong) return;
-    const payload = new TextDecoder().decode(Uint8Array.from(bytes));
-    const semi = payload.indexOf(';');
-    const id = semi < 0 ? payload : payload.slice(0, semi);
-    const rest = semi < 0 ? '' : payload.slice(semi + 1);
-    if (id === '9') {
-      // ConEmu's OSC 9 commands (9;4;… progress, 9;9;… cwd, …) start with a number: not notifications.
-      if (/^\d+(;|$)/.test(rest) || rest.trim() === '') return;
-      out.push({ kind: 'notify', text: rest });
-    } else if (id === '777') {
-      const [command, title, ...body] = rest.split(';');
-      if (command !== 'notify') return;
-      const text = body.join(';').trim() || (title ?? '').trim();
-      if (text !== '') out.push({ kind: 'notify', text });
-    }
+    const osc = this.#osc;
+    const n = this.#oscLength;
+    let start: number;
+    let is777 = false;
+    if (n >= 2 && osc[0] === 0x39 && osc[1] === 0x3b) {
+      // OSC 9. ConEmu's commands (9;4;… progress, 9;9;… cwd, …) start with a number: not notifications.
+      start = 2;
+      let i = start;
+      while (i < n && osc[i]! >= 0x30 && osc[i]! <= 0x39) i++;
+      if (i > start && (i === n || osc[i] === 0x3b)) return;
+    } else if (n >= 4 + NOTIFY.length && osc[0] === 0x37 && osc[1] === 0x37 && osc[2] === 0x37 && osc[3] === 0x3b && NOTIFY.every((c, k) => osc[4 + k] === c)) {
+      start = 4 + NOTIFY.length;
+      is777 = true;
+    } else return;
+    let blank = true;
+    for (let i = start; i < n && blank; i++) if (osc[i]! > 0x20) blank = false;
+    if (blank) return;
+    this.#notify.set(osc.subarray(start, n));
+    this.#notifyLength = n - start;
+    this.#notify777 = is777;
   }
 }

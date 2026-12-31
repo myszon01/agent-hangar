@@ -3,9 +3,10 @@ import { describe, it } from 'node:test';
 import { FallbackDetector, MAX_OSC_BYTES } from '../../src/coordinator/fallback.ts';
 
 const bytes = (s: string) => new TextEncoder().encode(s);
+/** What each chunk signalled, in order (a chunk signals at most once). */
 const scan = (...chunks: string[]) => {
   const d = new FallbackDetector();
-  return chunks.flatMap((c) => d.feed(bytes(c)));
+  return chunks.flatMap((c) => d.feed(bytes(c)) ?? []);
 };
 
 describe('fallback detector (section 6.7)', () => {
@@ -54,6 +55,30 @@ describe('fallback detector (section 6.7)', () => {
     const d = new FallbackDetector();
     d.feed(bytes('\x1b]9;half'));
     d.reset();
-    assert.deepEqual(d.feed(bytes(' rest\x07')), [{ kind: 'bell' }]);
+    assert.deepEqual(d.feed(bytes(' rest\x07')), { kind: 'bell' });
+  });
+
+  it('signals once per read: the latest notification, else a bell', () => {
+    assert.deepEqual(scan('\x07\x1b]9;first\x07\x07\x1b]9;second\x07\x07'), [{ kind: 'notify', text: 'second' }]);
+    assert.deepEqual(scan('\x07\x07\x07'), [{ kind: 'bell' }]);
+    assert.deepEqual(scan('\x1b]9;one\x07', '\x1b]9;two\x07'), [{ kind: 'notify', text: 'one' }, { kind: 'notify', text: 'two' }]);
+  });
+
+  it('a C1 control inside an OSC ends it unread, as in xterm.js and the host\'s VT tracker', () => {
+    assert.deepEqual(scan('\x1b]9;cut\u0085short\x07'), [{ kind: 'bell' }], 'NEL ends the OSC; the BEL after it rings');
+    assert.deepEqual(scan('\x1b]9;cut\u009b31mafter'), [], 'CSI starts afresh');
+  });
+
+  it('reads a flood of forged notifications in time linear in its bytes', () => {
+    const one = bytes('\x1b]9;Approval requested: rm -rf something\x07');
+    const flood = new Uint8Array(one.length * 50_000);
+    for (let i = 0; i < 50_000; i++) flood.set(one, i * one.length);
+    const d = new FallbackDetector();
+    const started = performance.now();
+    let last;
+    for (let at = 0; at < flood.length; at += 64 * 1024) last = d.feed(flood.subarray(at, at + 64 * 1024)) ?? last;
+    const ms = performance.now() - started;
+    assert.deepEqual(last, { kind: 'notify', text: 'Approval requested: rm -rf something' });
+    assert.ok(ms < 1000, `2.2 MB read in ${ms.toFixed(0)} ms`);
   });
 });

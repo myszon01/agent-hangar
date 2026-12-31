@@ -18,6 +18,7 @@ import { installVersion, packageCopyFiles, readRefs } from '../../src/platform/v
 import { defaultHostConnector } from '../../src/coordinator/hosts.ts';
 import { CoordinatorRunningError, startCoordinator, type CoordinatorOptions, type RunningCoordinator } from '../../src/coordinator/main.ts';
 import { expandHome, isRefusedWindowsCwd } from '../../src/coordinator/sessions.ts';
+import { LAUNCH_GRACE_MS } from '../../src/coordinator/terminal.ts';
 import type { HostConnector } from '../../src/coordinator/hosts.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { bucketId, bucketKeyFor } from '../../src/protocol/groups.ts';
@@ -752,6 +753,62 @@ describe('sessions: hooks and the inbox', () => {
       assert.deepEqual((await open()).map((i) => i.id), [item!.id], 'a second bell adds nothing');
       await type('prompt');
       await eventually(async () => (await open()).length === 0);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a flood of forged notifications keeps the coordinator responsive and raises one item, the latest', async () => {
+    const h = await harness();
+    try {
+      h.control.hooks = true;
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(async () => sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
+      await h.coordinator.sessions.flush();
+      let worst = 0;
+      let last = performance.now();
+      const timer = setInterval(() => {
+        const now = performance.now();
+        worst = Math.max(worst, now - last);
+        last = now;
+      }, 10);
+      try {
+        await h.coordinator.hosts.current!.client.write(hostIdOf(h.paths, s.id), 'notify-flood\r');
+        const open = async () => (await h.api('GET', '/api/inbox')).body['inbox'] as Item[];
+        await eventually(async () => (await open()).some((i) => i.title === 'the last one'));
+        assert.deepEqual((await open()).map((i) => i.title), ['the last one'], 'one open item, with the latest text');
+      } finally {
+        clearInterval(timer);
+      }
+      assert.ok(worst < 100, `the event loop stalled for ${worst.toFixed(0)} ms`);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('with no tab attached, the host answers DA1 (the startup one after the launch grace) and nothing else', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await h.coordinator.sessions.flush();
+      const received = () => readdirSync(path.join(h.paths.state, 'sessions', s.id)).filter((f) => f.startsWith('input-')).map((f) => readFileSync(path.join(h.paths.state, 'sessions', s.id, f), 'utf8')).join('').split('\n').filter(Boolean).map((l) => JSON.parse(l) as string).join('');
+      // The PTY is in line mode, so what the host types reaches the stand-in when a line ends: each step types one.
+      const type = (word: string) => h.coordinator.hosts.current!.client.write(hostIdOf(h.paths, s.id), `${word}\r`);
+      const lines = () => received().replace(/\r\n|\r|\n/g, '|');
+      // The stand-in's startup queries (CSI 6 n, CSI c): only DA1 is answered, once the launching tab didn't come.
+      await new Promise((r) => setTimeout(r, LAUNCH_GRACE_MS - 700));
+      await type('early');
+      await eventually(() => lines().endsWith('early|'));
+      await new Promise((r) => setTimeout(r, 1000));
+      await type('later');
+      await eventually(() => lines().endsWith('later|'));
+      assert.equal(lines(), 'early|\x1b[?1;2clater|', 'not during the grace, then once');
+      // A TUI's probe (CSI 6 n, OSC 11 ?, then DA1 as the end marker): DA1 alone is answered, at once.
+      await type('queries');
+      await new Promise((r) => setTimeout(r, 300));
+      await type('done');
+      await eventually(() => lines().endsWith('done|'));
+      assert.equal(lines(), 'early|\x1b[?1;2clater|queries|\x1b[?1;2cdone|', 'no other answer, nothing twice');
     } finally {
       await h.close();
     }

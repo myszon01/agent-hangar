@@ -69,7 +69,15 @@ interface Session {
   exited: Promise<void>;
   markExited: () => void;
   killing: boolean;
+  /**
+   * DA1 (section 5.4): answered here while no tab owns the terminal (the coordinator says when); otherwise the
+   * offsets just past the queries read, kept for a later switch to answering.
+   */
+  da1: { answering: boolean; pending: number[] };
 }
+
+/** DA1 queries kept while not answering: a program waits on one or two at a time, not more. */
+const MAX_PENDING_DA1 = 8;
 
 interface Connection {
   socket: Socket;
@@ -347,6 +355,13 @@ export class HostServer {
       case 'write':
         this.#running(request.hostId).proc.write(request.data);
         return null;
+      case 'da1': {
+        const session = this.#running(request.hostId);
+        const { pending } = session.da1;
+        session.da1 = { answering: request.answer, pending: [] };
+        if (request.answer) for (const at of pending) if (at > request.fromOffset) session.proc.write(DA1_REPLY);
+        return { offset: session.ring.endOffset };
+      }
       case 'resize': {
         const session = this.#running(request.hostId);
         session.proc.resize(request.cols, request.rows);
@@ -428,12 +443,18 @@ export class HostServer {
       hostId,
       proc,
       ring: new RingBuffer(this.#options.ringBytes),
-      // The host answers DA1 itself, viewers or not (section 5.4): many programs wait for it at start.
       vt: new VtTracker({
         onPrimaryDeviceAttributes: () => {
-          if (session.info.running) proc.write(DA1_REPLY);
+          if (!session.info.running) return;
+          if (session.da1.answering) proc.write(DA1_REPLY);
+          else {
+            session.da1.pending.push(session.vt.offset + 1);
+            if (session.da1.pending.length > MAX_PENDING_DA1) session.da1.pending.shift();
+          }
         },
       }),
+      // Not answering until told: a coordinator from before section 5.4's DA1 rule leaves DA1 to its tabs.
+      da1: { answering: false, pending: [] },
       subscribers: new Set(),
       pausedBy: new Set(),
       info: {

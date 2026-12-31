@@ -131,8 +131,8 @@ upgrades.
     through a node-pty running `tmux attach` on a grouped session. Never required, never the default.
 - **Ring buffer**: the last N bytes of output per session (default 2 MiB, configurable), each chunk tagged with a
   monotonically increasing byte offset. Used for reconnect ([7](#7-reconnect-and-resync)).
-- **No meaning in the output**: the host streams bytes and answers one terminal query, DA1, itself
-  ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)). What a bell or a notification means is decided by
+- **No meaning in the output**: the host streams bytes and answers one terminal query, DA1, while no tab owns
+  the terminal ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)), as the coordinator tells it. What a bell or a notification means is decided by
   the coordinator's fallback detector ([6.7](#67-fallback-bell-and-osc)), so a change in it never restarts the
   process whose restart kills sessions.
 - **Exited sessions** stay in `list` with their exit code and signal, and their ring buffer stays readable,
@@ -498,22 +498,42 @@ is from another instance or older than the buffer, the server sends a single `re
   new tab or a reconnect never types old answers into the agent. The tab that launched or resumed the run treats
   it as live from offset 0 and answers as owner, so the agent's startup queries get exactly one answer. A query
   sent while no viewer is attached gets no answer (as in a terminal nobody watches), except DA1, below.
-- **DA1 is the host's** (step 7b): the primary device attributes query (`CSI c`, `CSI 0 c`) is the one many
-  programs send at start and wait for, a session can start with no tab open (a launch from another tab that is
-  then closed, a resume after a coordinator restart), and a program may wait on it before drawing anything. So
-  the session host answers it, always, with xterm.js's own reply `CSI ? 1 ; 2 c`, as soon as its VT tracker reads
-  it ([7](#7-reconnect-and-resync)); and the dashboard never answers DA1, live or not, owner or not. Every DA1
-  then gets exactly one answer, at once, with no race between a viewer arriving and the host deciding whether to
-  answer. Only DA1 is answered this way: its answer doesn't depend on the screen or on the viewer. DA2, DA3 and
-  the cursor, mode and colour reports stay with the size owner, as above.
+- **DA1 when no tab owns the terminal** (step 7b): the primary device attributes query (`CSI c`, `CSI 0 c`) is
+  the one many programs send at start and wait for, and a session can run with no tab open (launched from a tab
+  that was then closed, adopted after a coordinator restart). Programs also use DA1 as an end marker: crossterm
+  and Neovim send their real queries (`CSI ? u`, `OSC 11 ?`, …) and then DA1, and take whatever hasn't been
+  answered by the time DA1's answer arrives as unsupported. So DA1's answer must come after the others, as in a
+  real terminal, and exactly once. The rule:
+  - While a tab owns the terminal, that tab answers DA1, like every other query and in order with them.
+  - While no tab does, the session host answers it with xterm.js's own reply, `CSI ? 1 ; 2 c`, as soon as its VT
+    tracker reads it ([7](#7-reconnect-and-resync)). Nobody answers the other queries then, so order can't break.
+  - The terminal hub tells the host which, with the host's `da1` request, whenever the size owner comes or goes.
+    When the owner leaves with no tab to take over, the host also answers the queries its tab was never sent
+    (after the offset that tab had reached), in order.
+  - A new session starts with the host not answering, for `LAUNCH_GRACE_MS` (1.5 s): the tab that launched it
+    treats its output from offset 0 as live and answers its startup queries in order. If no tab owns it by then,
+    the host answers the DA1 queries read so far, then each one as it comes. `hello.answeredTo` tells a tab where
+    the host has answered, and the launching tab treats the output below it as replay.
+  - Handover: the switch is one request to the host, sent when ownership changes, so a DA1 that arrives in the few
+    milliseconds between the owner tab's change and the host's can be answered twice or not at all. A program
+    that waits on DA1 at that moment is rare (it is at start, or when someone opens or closes the terminal).
+  - Compatibility: a host from before 7b refuses the `da1` request as unknown (the coordinator then leaves it
+    alone) and never answers DA1, so its tabs answer as before. A tab from before 7b answers DA1 only as owner,
+    which is when the host doesn't. Only DA1 is answered by the host: its answer doesn't depend on the screen or
+    on the viewer. DA2, DA3 and the cursor, mode and colour reports are only ever the owner tab's.
 - **Queries in flight at replay-start**: a query the agent sent before a viewer attached is replay to that viewer
-  and isn't answered. An agent still waiting on one when someone opens its terminal keeps waiting (most time out
-  and carry on). That is accepted: answering replayed queries would type a stale answer into the agent whenever
-  it isn't waiting, which is worse, and the one query that is common at start, DA1, the host answers. The
-  boundary is the `hello.offset` of the attach, and what counts is where a query ends: xterm.js acts on its final
-  byte, so a query that starts before `hello.offset` and ends after it is live, and the owner answers it once.
-  On Windows, ConPTY answers or forwards DA1 as it did before 7b; whatever reaches the host gets the host's
-  answer, and no tab adds one.
+  and isn't answered by it. An agent still waiting on one when someone opens its terminal keeps waiting (most time
+  out and carry on). That is accepted: answering replayed queries would type a stale answer into the agent
+  whenever it isn't waiting, which is worse; and DA1, the one query that is common at start, was answered by the
+  host when it was sent, since no tab owned the terminal then. The boundary is the `hello.offset` of the attach,
+  and what counts is where a query ends: xterm.js acts on its final byte, so a query that starts before
+  `hello.offset` and ends after it is live, and the owner answers it once. On Windows, ConPTY answers or forwards
+  DA1 as it did before 7b; whatever reaches the host follows the rule above.
+- **Output can raise "Needs you"**: anything printed in a session's terminal (a `cat` of a file, the output of
+  `ssh`, a test that rings the bell) can raise a fallback inbox item with any text up to 200 characters
+  ([6.7](#67-fallback-bell-and-osc)). That is accepted: the item can't be answered or acted on from Hangar, it
+  only asks the person to look at the terminal, it is cleaned like all inbox text, and there is at most one per
+  session, at most one change a second.
 - **Other sequences in replay**: replaying a session's output (live or the last output of an ended session)
   re-runs its OSC sequences too. That is accepted: the title is not shown, an OSC 8 link still asks before it
   opens, OSC 52 (clipboard) is not loaded, and an ended session takes no input.
@@ -941,7 +961,8 @@ The coordinator (`src/coordinator/fallback.ts`, step 7b; the host only streams b
 output with a small state machine, not regexes over text: BEL (`0x07`) outside any string, `OSC 9 ; <text>` and
 `OSC 777 ; notify ; <title> ; <body>`, each ended by BEL or ST. It follows xterm's parser where that matters: BEL
 rings inside CSI and escape sequences but not inside an OSC, DCS, SOS, PM or APC; CAN and SUB cancel; another ESC
-ends a string; C1 controls sent as UTF-8 act like their ESC forms. ConEmu's numeric OSC 9 commands (`9;4;…`
+ends a string; C1 controls sent as UTF-8 act like their ESC forms, also inside an OSC (U+0085 ends one unread),
+as in xterm.js and the host's VT tracker. ConEmu's numeric OSC 9 commands (`9;4;…`
 progress and the like) and other OSC 777 commands aren't notifications, and an OSC longer than 4 KiB (a clipboard
 write) is skipped. A notification wrapped in tmux's passthrough (`ESC P tmux; … ESC \`, which an agent sends when
 it believes it runs in tmux, say because Hangar was started inside one) is unwrapped and read.
@@ -955,8 +976,11 @@ it believes it runs in tmux, say because Hangar was started inside one) is unwra
   bounded, cleaned text; a bell raises "The agent rang the terminal bell". A hook item within 2 s supersedes it,
   and a fallback signal within 2 s after a hook item is ignored, since it is the same event seen twice (6.1). There
   is at most one open fallback item per session: a bell adds nothing to it, a notification replaces it (the
-  newest text wins), and a new prompt or a finished turn supersedes it like any wait. Bells closer together than
-  1 s count once, so a program that rings in a loop doesn't flood the inbox.
+  newest text wins), and a new prompt or a finished turn supersedes it like any wait.
+- **Bounded work.** A session passes on at most one signal a second: one that comes sooner is held and passed on
+  when the second is up, the latest replacing an earlier one (a notification's text over a bell). The detector's
+  work is linear in the bytes, with fixed buffers and at most one signal per read, so 50 000 forged
+  notifications in 1.4 MB cost what reading 1.4 MB costs (a test checks the event loop keeps running).
 - **Limits.** A fallback item is a hint: it can't carry a request to answer, and its text is whatever the agent
   printed. We don't scrape screen contents for prompts. Any program in the session can ring the bell, so a bell
   item may not be the agent's; it ends with the turn, or is dismissed.
@@ -1528,8 +1552,8 @@ Small PRs, each green on all three OSes, each merged by the Founder:
     pinned versions ([6.4](#64-codex)–[6.6](#66-pi)), model choice in the launcher, each adapter's spend source
     ([6.12](#612-spend-as-reported-by-the-agent)), and stand-ins for all four agents (`scripts/stand-ins.mjs`).
   - **7b**: the fallback detector in the coordinator (BEL, OSC 9, OSC 777, moved out of the host), which also
-    gives Codex its approval waits through `tui.notifications`; DA1 answered by the host (whether or not a viewer
-    is attached, so no tab answers it); queries in flight at replay-start ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)).
+    gives Codex its approval waits through `tui.notifications`; DA1 answered by the host while no tab owns the
+    terminal, in order with the owner's replies otherwise; queries in flight at replay-start ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)).
 - **8. Dashboard**: launcher, groups, inbox and Ready for review, command palette, accessibility pass.
 - **9. Packs**: crew-core loader and per-session apply (depends on hangar-crew PR #1).
 - **10. `doctor`**, packaging smoke test from a packed tarball.
