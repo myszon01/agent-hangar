@@ -47,7 +47,11 @@ function openLink(_event: MouseEvent, uri: string): void {
   if (window.confirm(`Open this link in a new tab?\n\n${url.href}`)) window.open(url.href, '_blank', 'noopener,noreferrer');
 }
 
-export function Terminal({ sessionId }: { sessionId: string }) {
+/**
+ * `claimLaunch` says (once) whether this tab launched or resumed the session's current run: then its output from
+ * the start is live here, so the agent's startup queries are answered by this tab.
+ */
+export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimLaunch?: () => boolean }) {
   const host = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<Status>('connecting');
   const [exit, setExit] = useState<string | undefined>();
@@ -90,12 +94,33 @@ export function Terminal({ sessionId }: { sessionId: string }) {
     /**
      * Terminal queries (where is the cursor, what terminal is this, ...) are answered only by the tab that owns the
      * terminal, and only for live output: a replay re-runs the agent's old queries, and every tab would answer
-     * them into the agent's input. Between replay-start and the replay being drawn, and in a tab that doesn't
-     * own the size, xterm's automatic replies are swallowed. What the person types is never affected.
+     * them into the agent's input. Output the host already had when this tab attached is replay (except in the
+     * tab that launched the run, where all of it is live, so startup queries get their one answer); in replay,
+     * and in a tab that doesn't own the size, xterm's automatic replies are swallowed. What the person types is
+     * never affected.
      */
     let replaying = true;
     let owner = false;
     const swallow = () => replaying || !owner;
+    /** Output at or after this offset is live; before it, the replay of what the host had when we attached. */
+    let liveFrom = Number.POSITIVE_INFINITY;
+    let launched = claimLaunch?.() ?? false;
+    /** Whether the last write queued to xterm is live (xterm parses writes in order, after we queue them). */
+    let queuedLive = false;
+    const writeAs = (isLive: boolean, data: Uint8Array) => {
+      if (isLive !== queuedLive) {
+        queuedLive = isLive;
+        term.write('', () => {
+          replaying = !isLive;
+        });
+      }
+      term.write(data);
+    };
+    const writeOutput = (at: number, data: Uint8Array) => {
+      const split = Math.max(0, Math.min(data.length, liveFrom - at));
+      if (split > 0) writeAs(false, data.subarray(0, split));
+      if (split < data.length) writeAs(true, data.subarray(split));
+    };
     const hooks = [
       term.parser.registerCsiHandler({ final: 'n' }, swallow), // DSR: cursor position, status
       term.parser.registerCsiHandler({ prefix: '?', final: 'n' }, swallow),
@@ -169,14 +194,18 @@ export function Terminal({ sessionId }: { sessionId: string }) {
         if (typeof event.data !== 'string') {
           const frame = decodeOutputFrame(new Uint8Array(event.data));
           if (frame === undefined) return;
-          term.write(frame.data);
+          writeOutput(frame.offset, frame.data);
           offset = frame.offset + frame.data.length;
           return;
         }
         const message = JSON.parse(event.data) as TerminalServerMessage;
         switch (message.type) {
           case 'hello':
-            owner = message.sizeOwner === true && message.readOnly !== true;
+            // What the host had before this attach is replay; what streams after it is live. A tab that launched
+            // the run treats it all as live (its first connection only) and answers as owner until told otherwise.
+            liveFrom = message.readOnly === true ? Number.POSITIVE_INFINITY : launched ? 0 : message.offset;
+            owner = message.readOnly !== true && (message.sizeOwner === true || launched);
+            launched = false;
             setStatus('live');
             live = true;
             attempts = 0;
@@ -187,7 +216,6 @@ export function Terminal({ sessionId }: { sessionId: string }) {
             requestAnimationFrame(() => requestAnimationFrame(() => !disposed && sendSize()));
             break;
           case 'replay-start':
-            replaying = true;
             // The server replays from before what this screen holds (it couldn't use our offset): start clean.
             if (offset !== null && message.from < offset) term.reset();
             offset = message.from;
@@ -200,12 +228,6 @@ export function Terminal({ sessionId }: { sessionId: string }) {
             setTrimmed(true);
             if (typeof message.preamble === 'string' && PREAMBLE_PATTERN.test(message.preamble)) term.write(message.preamble);
             offset = message.to;
-            break;
-          case 'replay-end':
-            // Live from here, once xterm has drawn the replay (writes are processed in order).
-            term.write('', () => {
-              replaying = false;
-            });
             break;
           case 'size':
             owner = message.sizeOwner === true;
@@ -223,7 +245,7 @@ export function Terminal({ sessionId }: { sessionId: string }) {
       socket.onclose = (event) => {
         if (disposed || ws !== socket) return;
         live = false;
-        replaying = true;
+        liveFrom = Number.POSITIVE_INFINITY;
         const retryable = event.code === TERMINAL_CLOSE.restart || event.code === TERMINAL_CLOSE.tryAgain || event.code === 1006;
         setStatus((s) => (s === 'exited' ? s : retryable ? 'reconnecting' : 'closed'));
         if (retryable) {
@@ -300,7 +322,7 @@ export function Terminal({ sessionId }: { sessionId: string }) {
         {status === 'reconnecting' && (
           <div className="terminal-overlay" role="alert">
             <span>
-              {retryAt !== undefined && retryAt - Date.now() >= 1000 ? `Reconnecting in ${Math.ceil((retryAt - Date.now()) / 1000)}s…` : 'Reconnecting…'} What you type now is not sent.
+              {retryAt !== undefined && retryAt - Date.now() >= 1000 ? `Reconnecting in ${Math.ceil((retryAt - Date.now()) / 1000)}s…` : 'Reconnecting…'} Agents keep running. What you type now is not sent.
             </span>
             <button type="button" onClick={() => retryNow.current()}>
               Retry now

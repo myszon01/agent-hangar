@@ -129,8 +129,8 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    **Remove** to remove it with its inbox items.
 8. **Restart Hangar under a running session** (reconnect): start a new session, click its terminal and type a
    few characters. In the first terminal press Ctrl+C (or run `agent-hangar stop` in another). You should see:
-   - the banner **Lost connection to Hangar**, and over the terminal **Reconnecting in 2s… What you type now is
-     not sent.** (counting down to the next try; just **Reconnecting…** while it tries) and a **Retry now** button.
+   - the banner **Lost connection to Hangar**, and over the terminal **Reconnecting in 2s… Agents keep running.
+     What you type now is not sent.** (counting down to the next try; just **Reconnecting…** while it tries) and a **Retry now** button.
      Type something: the overlay adds "Some keystrokes were not sent; type them again once connected". Hangar
      never sends keystrokes later; check the agent didn't get them;
    - run `agent-hangar start` again within a minute: within about 10 seconds (at once with **Retry now**) the

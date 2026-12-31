@@ -273,6 +273,14 @@ code {
   pointer-events: auto;
 }
 
+/* The terminal is black in both themes, so its buttons have fixed colours (about 15:1). */
+.terminal-overlay button,
+.terminal-trimmed button {
+  color: #16161a;
+  background: #e8e8ee;
+  border-color: #e8e8ee;
+}
+
 .item {
   display: flex;
   gap: 8px;

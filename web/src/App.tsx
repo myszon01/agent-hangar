@@ -146,6 +146,9 @@ export function App() {
   const sessions = useMemo(() => new Map((state?.sessions ?? []).map((s) => [s.id, s])), [state]);
   // Each run of a session (a Resume starts a new one) gets a fresh terminal, attached to the new run.
   const runs = useRef(new Map<string, { live: boolean; run: number }>());
+  // Sessions this tab launched or resumed: its terminal treats that run's output from the start as live, so the
+  // agent's startup queries (cursor position, device attributes) get their one answer from here.
+  const launchedHere = useRef(new Set<string>());
   for (const s of sessions.values()) {
     const live = s.status === 'running' || s.status === 'starting';
     const seen = runs.current.get(s.id);
@@ -235,6 +238,7 @@ export function App() {
         )}
         {launching && <Launcher onCancel={() => setLaunching(false)} onLaunch={(body) => run(async () => {
           const res = await api<{ session: SessionView }>('POST', '/api/sessions', body);
+          launchedHere.current.add(res.session.id);
           setLaunching(false);
           setSelected(res.session.id);
         })} />}
@@ -251,7 +255,10 @@ export function App() {
               </div>
               <span className="badge">{statusText(current)}</span>
               {current.status === 'running' && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/stop`, {}))}>Stop</button>}
-              {current.resumable && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/resume`, {}))}>Resume</button>}
+              {current.resumable && <button type="button" onClick={() => void run(async () => {
+                launchedHere.current.add(current.id);
+                await api('POST', `/api/sessions/${current.id}/resume`, {});
+              })}>Resume</button>}
               {!running && !confirmRemove && (
                 <button type="button" onClick={() => setConfirmRemove(true)}>
                   Close &amp; remove
@@ -282,7 +289,7 @@ export function App() {
               </p>
             )}
             {!running && <p className="note">This session has ended{exitText(current)}. Its last output, as Hangar kept it, is below.</p>}
-            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} />
+            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} claimLaunch={() => launchedHere.current.delete(current.id)} />
           </>
         )}
       </main>

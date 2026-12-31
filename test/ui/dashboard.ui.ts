@@ -351,7 +351,27 @@ describe('dashboard (browser)', () => {
     const overlay = page.getByRole('alert').filter({ hasText: 'What you type now is not sent.' });
     await overlay.waitFor();
     // With the backoff it counts down to the next attempt.
-    await overlay.filter({ hasText: /Reconnecting in \d+s…/ }).waitFor({ timeout: 20_000 });
+    await overlay.filter({ hasText: /Reconnecting in \d+s… Agents keep running\./ }).waitFor({ timeout: 20_000 });
+    // Retry now is readable on the black terminal in both colour schemes (WCAG AA, 4.5:1).
+    const retryButton = overlay.getByRole('button', { name: 'Retry now' });
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme });
+      const ratio = await retryButton.evaluate((el) => {
+        const rgb = (c: string) => (c.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
+        const lum = (c: string) => {
+          const [r, g, b] = rgb(c).map((v) => {
+            const x = v / 255;
+            return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+          });
+          return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+        };
+        const style = getComputedStyle(el);
+        const [a, b] = [lum(style.color), lum(style.backgroundColor)].sort((x, y) => y - x);
+        return (a! + 0.05) / (b! + 0.05);
+      });
+      assert.ok(ratio >= 4.5, `Retry now contrast ${ratio.toFixed(1)}:1 in ${colorScheme}`);
+    }
+    await page.emulateMedia({ colorScheme: null });
     await page.keyboard.type('lost');
     await page.keyboard.press('Enter');
     await overlay.filter({ hasText: 'Some keystrokes were not sent' }).waitFor();
@@ -383,7 +403,15 @@ describe('dashboard (browser)', () => {
       const sessions = path.join(dir.state, 'sessions');
       const inputs = readdirSync(sessions).flatMap((id) => readdirSync(path.join(sessions, id)).filter((f) => f.startsWith('input-')).map((f) => readFileSync(path.join(sessions, id, f), 'utf8')));
       const received = inputs.join('').split('\n').filter(Boolean).map((line) => JSON.parse(line) as string).join('');
-      assert.ok(!received.includes('\x1b'), `no terminal replies reached the agent: ${JSON.stringify(received)}`);
+      // The agent's startup queries (ESC[6n, ESC[c) were answered once, by this tab, which launched it; nothing
+      // else (the reconnect after the restart, the second tab) answered again.
+      /* eslint-disable no-control-regex -- terminal replies */
+      const replies = received.match(/\x1b\[[0-9;?]*[Rc]/g) ?? [];
+      assert.equal(replies.length, 2, `one answer to each startup query: ${JSON.stringify(received)}`);
+      assert.match(replies[0]!, /^\x1b\[\d+;\d+R$/);
+      assert.match(replies[1]!, /^\x1b\[\?[\d;]+c$/);
+      assert.equal(received.replace(/\x1b\[[0-9;?]*[Rc]/g, '').includes('\x1b'), false, `nothing else: ${JSON.stringify(received)}`);
+      /* eslint-enable no-control-regex */
       assert.match(received, /before[\r\n].*after[\r\n].*probe[\r\n]/s);
       await other.close();
 
