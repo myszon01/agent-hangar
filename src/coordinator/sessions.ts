@@ -15,12 +15,13 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { constants as osConstants } from 'node:os';
-import { mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
-import type { AgentAdapters } from '../agents/adapter.ts';
+import { fileURLToPath } from 'node:url';
+import { LaunchRefusedError, type AgentAdapters, type LaunchSpec } from '../agents/adapter.ts';
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
-import { removeVersionRef } from '../platform/versions.ts';
+import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
 import { TERMINAL_SIZE, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
 import { bucketKeyFor, checkRevision, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
 import type { HostSessionInfo } from '../protocol/host.ts';
@@ -76,6 +77,11 @@ export function gitCommonDir(cwd: string): Promise<string | undefined> {
     });
   });
 }
+
+const OWN_NOTIFY = ((): string => {
+  const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'cli');
+  return ['notify.js', 'notify.ts'].map((name) => path.join(dir, name)).find((file) => existsSync(file)) ?? path.join(dir, 'notify.js');
+})();
 
 const SIGNAL_NAMES = new Map<number, string>(Object.entries(osConstants.signals).map(([name, n]) => [n, name]));
 
@@ -299,7 +305,13 @@ export class SessionManager {
     }
     const sessionDir = path.join(this.#o.paths.state, 'sessions', record.id);
     mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
-    const spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, ...(resume !== undefined && { resume }) });
+    let spec: LaunchSpec;
+    try {
+      spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, notifyCommand: this.#notifyCommand(host.info.versionId), ...(resume !== undefined && { resume }) });
+    } catch (error) {
+      if (error instanceof LaunchRefusedError) throw new SessionError(resume !== undefined ? 'not_resumable' : 'launch_refused', error.message);
+      throw error;
+    }
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(this.#env())) if (value !== undefined && !key.startsWith('AGENT_HANGAR_')) env[key] = value;
     Object.assign(env, spec.env, { AGENT_HANGAR_SESSION_ID: record.id });
@@ -316,6 +328,14 @@ export class SessionManager {
     this.#track(record.id);
     // Not awaited: the caller registers the record synchronously after this returns, before any exit event.
     void recordRef(this.#o.paths, host.info.versionId, `session:${record.id}`, this.#o.log);
+  }
+
+  /**
+   * `notify` from the copy the host runs, so the hooks of this session keep working through an upgrade or a
+   * cache clean (section 6.2); this coordinator's own script when the host runs no installed copy.
+   */
+  #notifyCommand(versionId: string): string[] {
+    return [process.execPath, copyNotifyEntry(this.#o.paths, versionId) ?? OWN_NOTIFY];
   }
 
   #track(id: string): Live {

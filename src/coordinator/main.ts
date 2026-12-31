@@ -29,6 +29,12 @@ import { EventLog } from './events.ts';
 import { removeLauncherPage, sweepLauncherPages } from './launcher.ts';
 import { CoordinatorServer } from './server.ts';
 import type { AgentAdapters } from '../agents/adapter.ts';
+import { claudeAdapter } from '../agents/claude.ts';
+
+/** The agents this version supports (section 2.4); the other adapters land in step 7. */
+function defaultAdapters(): AgentAdapters {
+  return new Map([['claude', claudeAdapter()]]);
+}
 import { HostLink, HostNotRunningError, defaultHostConnector, tidyCopies, type HostConnector } from './hosts.ts';
 import { SessionManager } from './sessions.ts';
 
@@ -128,7 +134,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
     paths,
     events,
     hosts,
-    adapters: options.adapters ?? new Map(),
+    adapters: options.adapters ?? defaultAdapters(),
     maxSessions: settings.maxSessions,
     log,
     ...(options.agentEnv !== undefined && { env: options.agentEnv }),

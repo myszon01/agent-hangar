@@ -86,6 +86,7 @@ export function sessionIdFromPath(segment: string | undefined): string | undefin
 export const SESSION_ERRORS = {
   bad_request: 400,
   agent_not_found: 422,
+  launch_refused: 422,
   cwd_not_found: 422,
   unknown_group: 422,
   too_many_sessions: 409,
