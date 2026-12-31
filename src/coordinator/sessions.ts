@@ -468,9 +468,11 @@ export class SessionManager {
     if (result === undefined) return true;
     if (result.conversation !== undefined) this.setConversationRef(id, result.conversation);
     if (result.spendUsd !== undefined) {
-      // The agent reports this run's spend; earlier runs of the session (before a resume) are added (6.12).
-      const spent = (record.spend?.earlierRunsUsd ?? 0) + result.spendUsd;
-      if (spent !== record.spend?.usd) {
+      // The agent reports this run's spend, cumulative; earlier runs of the session (before a resume) are added
+      // (6.12). A run's spend never goes down: a lower report (forged, or out of order) is ignored.
+      const earlier = record.spend?.earlierRunsUsd ?? 0;
+      const spent = earlier + result.spendUsd;
+      if (spent > (record.spend?.usd ?? 0)) {
         record.spend = { usd: spent, earlierRunsUsd: record.spend?.earlierRunsUsd ?? 0 };
         this.#persistSessions();
       }

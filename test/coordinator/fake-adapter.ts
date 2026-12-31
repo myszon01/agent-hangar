@@ -2,6 +2,7 @@
 import { fileURLToPath } from 'node:url';
 import type { AgentAdapter, AgentAdapters } from '../../src/agents/adapter.ts';
 import { parseClaudeHook } from '../../src/agents/claude.ts';
+import { payloadSpend } from '../../src/agents/script.ts';
 
 export const FAKE_AGENT = fileURLToPath(new URL('./fixtures/fake-agent.mjs', import.meta.url));
 
@@ -36,7 +37,12 @@ export function fakeAdapters(): { adapters: AgentAdapters; control: FakeAgentCon
       ],
       env: { FAKE_AGENT: '1' },
     }),
-    parseHook: parseClaudeHook,
+    // Claude's parser, plus a `spend` event (as OpenCode and pi report it) for the spend tests.
+    parseHook: (event, payload) => {
+      if (event !== 'spend') return parseClaudeHook(event, payload);
+      const usd = payloadSpend(payload);
+      return { signals: [], ...(usd !== undefined && { spendUsd: usd }) };
+    },
   };
   return { adapters: new Map([['claude', adapter]]), control };
 }

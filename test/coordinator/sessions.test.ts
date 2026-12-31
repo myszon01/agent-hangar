@@ -1170,6 +1170,39 @@ describe('the host link', () => {
   });
 });
 
+describe('sessions: reported spend', () => {
+  it('a run\'s spend never goes down: forged or out-of-order reports below it are ignored; a resume adds runs', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(() => startedFiles(h.paths, s.id).length === 1);
+      const token = () => (startedFiles(h.paths, s.id).at(-1) as unknown as { hookToken: string }).hookToken;
+      const report = (spendUsd: unknown) => h.coordinator.sessions.hook(s.id, token(), { v: 1, agent: 'claude', event: 'spend', payload: { spendUsd } });
+      const spend = () => h.coordinator.sessions.record(s.id)?.spend;
+      report(0.5);
+      assert.deepEqual(spend(), { usd: 0.5, earlierRunsUsd: 0 });
+      for (const forged of [0, 0.2, -5, Number.NaN, 1e7, '9']) report(forged);
+      assert.deepEqual(spend(), { usd: 0.5, earlierRunsUsd: 0 }, 'a lower, negative, NaN, huge or non-number report changes nothing');
+      report(1e6);
+      assert.equal(spend()?.usd, 1e6, 'the sanity bound itself is accepted');
+      report(0.75);
+      assert.equal(spend()?.usd, 1e6);
+
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 200);
+      await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+      h.coordinator.sessions.setConversationRef(s.id, { kind: 'claude', value: '01940000-0000-7000-8000-000000000000' });
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, {})).status, 200);
+      await eventually(() => startedFiles(h.paths, s.id).length === 2);
+      report(0.25);
+      assert.deepEqual(spend(), { usd: 1e6 + 0.25, earlierRunsUsd: 1e6 }, 'the new run reports from zero and is added');
+      report(0.1);
+      assert.equal(spend()?.usd, 1e6 + 0.25);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
 describe('sessions: every agent kind, through the real adapters and the stand-ins', () => {
   // scripts/stand-ins.mjs, as the clients use it: claude, codex, opencode and pi on PATH, each reporting
   // through the hook path its real agent uses, from the flags Hangar's adapter passed.
