@@ -11,7 +11,7 @@
  */
 import type { WebSocket } from 'ws';
 import type { HostClient } from '../host/client.ts';
-import type { OutputChunk } from '../protocol/host.ts';
+import { HOST_LIMITS, type OutputChunk } from '../protocol/host.ts';
 import {
   TERMINAL_CLOSE,
   TERMINAL_LIMITS,
@@ -82,11 +82,7 @@ export class TerminalHub {
   async open(id: string, ws: WebSocket, offset: number | null): Promise<void> {
     const target = this.#o.sessions.terminalTarget(id);
     if (target === undefined) return ws.close(TERMINAL_CLOSE.unknownSession, 'unknown session');
-    if (!target.running) {
-      send(ws, { type: 'hello', offset: offset ?? 0, cols: 0, rows: 0, readOnly: true, sizeOwner: false });
-      send(ws, { type: 'exit', code: target.exit.code, signal: target.exit.signal });
-      return ws.close(1000, 'the session is not running');
-    }
+    if (!target.running) return this.#ended(id, ws, offset, target.exit);
     this.#listen(target.host);
     const stream = this.#stream(id, target.hostId, target.host.client);
     const viewer: Viewer = { ws, sent: offset ?? 0, replayEnd: undefined, pending: [] };
@@ -95,6 +91,32 @@ export class TerminalHub {
     ws.on('close', () => this.#leave(stream, viewer));
     ws.on('error', () => ws.terminate());
     await this.#reattach(stream, viewer);
+  }
+
+  /**
+   * An ended session: its kept last output (section 7), read-only, then the exit. A viewer that already has some
+   * of it (a reconnect) gets only the rest; one that has less gets a gap and the output from its start.
+   */
+  #ended(id: string, ws: WebSocket, offset: number | null, exit: { code: number | null; signal: string | null }): void {
+    const last = this.#o.sessions.lastOutput(id);
+    const end = last?.endOffset ?? offset ?? 0;
+    send(ws, { type: 'hello', offset: end, cols: 0, rows: 0, readOnly: true, sizeOwner: false });
+    if (last !== undefined) {
+      let from = offset ?? 0;
+      if (from > last.endOffset) from = last.startOffset; // from another run: start over
+      if (from < last.startOffset) {
+        send(ws, { type: 'gap', from, to: last.startOffset, ...(last.preamble !== undefined && { preamble: last.preamble }) });
+        from = last.startOffset;
+      }
+      send(ws, { type: 'replay-start', from });
+      for (let at = from - last.startOffset; at < last.data.length; at += HOST_LIMITS.maxOutputChunkBytes) {
+        const piece = last.data.subarray(at, at + HOST_LIMITS.maxOutputChunkBytes);
+        ws.send(encodeOutputFrame(last.startOffset + at, piece), { binary: true });
+      }
+      send(ws, { type: 'replay-end', offset: last.endOffset });
+    }
+    send(ws, { type: 'exit', code: exit.code, signal: exit.signal });
+    ws.close(1000, 'the session is not running');
   }
 
   #stream(sessionId: string, hostId: string, client: HostClient): Stream {

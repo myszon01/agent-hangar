@@ -175,6 +175,19 @@ describe('sessions', () => {
     assert.deepEqual(result, { startOffset: 116 - 64, endOffset: 116, gap: true, preamble: '\x1b[?1049h\x1b[?2004h' });
   });
 
+  it('tail: the last bytes of output, from the start when they fit, with the modes when they start later', async () => {
+    const c = await client();
+    const { hostId } = await c.spawn(spawnReq);
+    backend.processes[0]!.emit('\x1b[?1049h' + 'y'.repeat(20));
+    assert.deepEqual(await c.tail(hostId, 1000), { startOffset: 0, endOffset: 28, data: Buffer.from('\x1b[?1049h' + 'y'.repeat(20)).toString('base64') });
+    const cut = await c.tail(hostId, 5);
+    assert.deepEqual(cut, { startOffset: 23, endOffset: 28, data: Buffer.from('yyyyy').toString('base64'), preamble: '\x1b[?1049h' });
+    // It works after the exit too: that is when the coordinator keeps it.
+    backend.processes[0]!.exit({ exitCode: 0 });
+    await tick();
+    assert.equal((await c.tail(hostId, 5))?.endOffset, 28);
+  });
+
   it('broadcasts exit to every client, keeps the record, and forgets it on request', async () => {
     const a = await client();
     const b = await client();

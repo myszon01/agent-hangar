@@ -81,7 +81,6 @@ export function App() {
     else localStorage.setItem(SELECTED_KEY, id);
   }, []);
   // The session whose terminal is open: it stays on screen (last output) after the session ends.
-  const [shown, setShown] = useState<string | undefined>();
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [error, setError] = useState<string | undefined>();
   const [launching, setLaunching] = useState(false);
@@ -157,9 +156,6 @@ export function App() {
     if (s?.attention === 'review' && s.status === 'running') void run(() => api('POST', `/api/sessions/${id}/attention/ack`, {}));
   };
   const running = current !== undefined && (current.status === 'running' || current.status === 'starting');
-  useEffect(() => {
-    if (running) setShown(current.id);
-  }, [running, current?.id]);
 
   if (phase === 'signing-in') return <main className="center">Signing in…</main>;
   if (phase === 'signed-out') {
@@ -279,8 +275,8 @@ export function App() {
                 Status unknown: no Hangar hooks heard from this agent. Its hooks may not be installed or may be failing; the terminal still works.
               </p>
             )}
-            {!running && <p className="note">This session has ended{exitText(current)}.{shown === current.id ? ' Its last output is below.' : ''}</p>}
-            {running || shown === current.id ? <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} /> : null}
+            {!running && <p className="note">This session has ended{exitText(current)}. Its last output, as Hangar kept it, is below.</p>}
+            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} />
           </>
         )}
       </main>

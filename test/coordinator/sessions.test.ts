@@ -837,6 +837,44 @@ function viewer(h: Harness, id: string, options: { offset?: number; origin?: str
 }
 
 describe('sessions: terminal WebSocket', () => {
+  it('an ended session keeps its last output: replayed read-only after a reconnect and after a coordinator restart', async () => {
+    const paths = fresh();
+    const h = await harness(paths);
+    const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+    const a = await viewer(h, s.id);
+    await eventually(() => a.output().includes('fake agent ready'));
+    a.ws.send(JSON.stringify({ type: 'input', data: 'remember me\r' }));
+    a.ws.send(JSON.stringify({ type: 'input', data: 'quit\r' }));
+    await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+    await a.closed;
+    const kept = path.join(paths.state, 'sessions', s.id, 'last-output.json');
+    await eventually(() => existsSync(kept));
+    await h.close();
+
+    const next = await harness(paths);
+    try {
+      // From the start (a reload): everything kept, then the exit; read-only.
+      const b = await viewer(next, s.id);
+      await b.closed;
+      assert.match(b.output(), /got remember me/);
+      assert.equal(b.messages[0]!['readOnly'], true);
+      assert.deepEqual(b.messages.map((m) => m['type']).filter((t) => t !== 'output'), ['hello', 'replay-start', 'replay-end', 'exit']);
+      // From where a tab left off: only the rest (here nothing).
+      const end = b.messages.find((m) => m['type'] === 'replay-end')!['offset'] as number;
+      const c = await viewer(next, s.id, { offset: end });
+      await c.closed;
+      assert.equal(c.output(), '');
+      // A file that was tampered with is not shown.
+      writeFileSync(kept, '{"schemaVersion":1,"data":"\u001b]0;x"}');
+      const d = await viewer(next, s.id);
+      await d.closed;
+      assert.equal(d.output(), '');
+      assert.deepEqual(d.messages.map((m) => m['type']), ['hello', 'exit']);
+    } finally {
+      await next.close();
+    }
+  });
+
   it('a viewer whose history was evicted gets a gap with the modes in force, a clean start, and a repaint', async () => {
     const paths = fresh();
     // The smallest ring the settings allow (64 KiB), so a little output evicts the start (read by the host).
@@ -1016,9 +1054,12 @@ describe('sessions: terminal WebSocket', () => {
       const exit = a.messages.find((m) => m['type'] === 'exit');
       assert.equal(exit?.['code'], 3);
       await eventually(async () => (await statusOf(h, s.id)) === 'crashed');
+      // A later viewer gets the output kept at the exit (once it is kept), read-only, then the exit.
+      await eventually(() => existsSync(path.join(h.paths.state, 'sessions', s.id, 'last-output.json')));
       const later = await viewer(h, s.id);
       await later.closed;
-      assert.deepEqual(later.messages.map((m) => m['type']), ['hello', 'exit']);
+      assert.deepEqual(later.messages.map((m) => m['type']).filter((t) => t !== 'output'), ['hello', 'replay-start', 'replay-end', 'exit']);
+      assert.match(later.output(), /fake agent ready/);
     } finally {
       await h.close();
     }

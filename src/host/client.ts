@@ -15,6 +15,8 @@ import {
   encodeJsonFrame,
   handshakeProofInput,
   parseAttachResult,
+  parseTailResult,
+  type TailResult,
   parseChallenge,
   parseHostInfo,
   parseHostServerMessage,
@@ -253,6 +255,20 @@ export class HostClient extends EventEmitter<HostClientEvents> {
   }
 
   /** Subscribes to output from `fromOffset`; replayed chunks follow as `data` events, then live output. */
+  /** The last `bytes` of a session's output, from a replay checkpoint; undefined from a host too old to have it. */
+  async tail(hostId: string, bytes: number): Promise<TailResult | undefined> {
+    let raw: unknown;
+    try {
+      raw = await this.#request({ op: 'tail', hostId, bytes });
+    } catch (error) {
+      if (error instanceof HostRequestError && error.code === 'bad_request') return undefined;
+      throw error;
+    }
+    const result = parseTailResult(raw);
+    if (result === undefined) throw new Error('bad tail result from the session host');
+    return result;
+  }
+
   async attach(hostId: string, fromOffset: number): Promise<AttachResult> {
     const result = parseAttachResult(await this.#request({ op: 'attach', hostId, fromOffset }));
     if (result === undefined) throw new Error('bad attach result from the session host');

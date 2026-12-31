@@ -21,6 +21,7 @@ import {
   parseHostRequest,
   requestIdOf,
   type AttachResult,
+  type TailResult,
   type HostErrorCode,
   type HostInfo,
   type HostMessage,
@@ -371,6 +372,17 @@ export class HostServer {
         const startOffset = checkpoint?.offset ?? read.startOffset;
         const preamble = modePreamble(checkpoint?.modes ?? session.vt.modes());
         return { startOffset, endOffset: read.endOffset, gap: true, ...(preamble !== '' && { preamble }) } satisfies AttachResult;
+      }
+      case 'tail': {
+        // From a checkpoint at or after the cut, so the tail doesn't start inside a sequence (section 7).
+        const session = this.#session(request.hostId);
+        const cut = Math.max(session.ring.startOffset, session.ring.endOffset - request.bytes);
+        const checkpoint = cut === 0 ? undefined : session.vt.checkpointFrom(cut);
+        const startOffset = cut === 0 ? 0 : (checkpoint?.offset ?? cut);
+        const read = session.ring.readFrom(startOffset);
+        const preamble = startOffset === 0 ? '' : modePreamble(checkpoint?.modes ?? session.vt.modes());
+        const data = Buffer.concat(read.chunks).toString('base64');
+        return { startOffset: read.startOffset, endOffset: read.endOffset, data, ...(preamble !== '' && { preamble }) } satisfies TailResult;
       }
       case 'detach': {
         const session = this.#session(request.hostId);

@@ -59,5 +59,6 @@ process.stdin.on('data', (data) => {
       for (let i = 0; i < n * 16; i++) process.stdout.write(`\x1b[3${i % 8}mflood ${String(i).padStart(6, '0')} é ✓ ${'.'.repeat(36)}\x1b[0m\r\n`);
     }
     process.stdout.write(`got ${word}\r\n`);
+    if (word === 'quit') setTimeout(() => process.exit(0), 50);
   }
 });
