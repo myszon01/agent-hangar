@@ -16,6 +16,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import { CONTROL_LIMITS, HTTP_LIMITS, controlProofInput, type ControlRole } from '../protocol/http.ts';
 import { isIsoTime, isRecord, parseJsonStrict } from '../protocol/json.ts';
+import { isSessionId } from '../protocol/ids.ts';
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const base64url = (bytes: Buffer) => bytes.toString('base64url');
@@ -268,5 +269,67 @@ export class ControlChallenges {
   #prune(): void {
     const now = this.#now();
     for (const [nonce, expiresAt] of this.#used) if (expiresAt <= now) this.#used.delete(nonce);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Hook tokens (section 5.5)
+
+/**
+ * One random token per spawn of a session, put in the agent's environment as AGENT_HANGAR_HOOK_TOKEN. Only its
+ * SHA-256 is kept, in `tokens/hooks.json` (0600), so an agent still running after a coordinator restart keeps
+ * reporting. A token reaches only its own session's hook route (section 6.11).
+ */
+export class HookTokens {
+  readonly #file: string;
+  readonly #hashes = new Map<string, string>();
+  #writing: Promise<void> = Promise.resolve();
+
+  constructor(file: string) {
+    this.#file = file;
+  }
+
+  load(): void {
+    const read = readFileBounded(this.#file, 1024 * 1024);
+    if (!read.ok) return;
+    try {
+      const parsed = JSON.parse(read.text) as { hooks?: unknown };
+      if (typeof parsed.hooks !== 'object' || parsed.hooks === null) return;
+      for (const [id, hash] of Object.entries(parsed.hooks as Record<string, unknown>)) {
+        if (isSessionId(id) && typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)) this.#hashes.set(id, hash);
+      }
+    } catch {
+      // A damaged file: the running agents' hooks are refused until they are restarted.
+    }
+  }
+
+  /** A new token for a session's next spawn; the previous one stops working. */
+  issue(sessionId: string): string {
+    const token = randomBytes(32).toString('base64url');
+    this.#hashes.set(sessionId, sha256(token));
+    this.#persist();
+    return token;
+  }
+
+  /** Constant-time check of a presented token against the session's. */
+  check(sessionId: string, token: string): boolean {
+    const stored = this.#hashes.get(sessionId);
+    const presented = Buffer.from(sha256(token), 'hex');
+    const expected = Buffer.from(stored ?? '0'.repeat(64), 'hex');
+    return timingSafeEqual(presented, expected) && stored !== undefined;
+  }
+
+  revoke(sessionId: string): void {
+    if (this.#hashes.delete(sessionId)) this.#persist();
+  }
+
+  #persist(): void {
+    this.#writing = this.#writing
+      .then(() => writeFileAtomic(this.#file, `${JSON.stringify({ schemaVersion: 1, hooks: Object.fromEntries(this.#hashes) }, null, 2)}\n`, { ensureDir: true }))
+      .catch(() => {});
+  }
+
+  flush(): Promise<void> {
+    return this.#writing;
   }
 }

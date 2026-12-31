@@ -69,15 +69,16 @@ interface Harness {
   close: () => Promise<void>;
 }
 
-async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector } = {}): Promise<Harness> {
+async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; log?: (line: string) => void } = {}): Promise<Harness> {
   const { adapters, control } = fakeAdapters();
   const base = defaultHostConnector(paths, { version: options.version ?? '0.0.0', log: quiet, distRoot: SRC });
   const connect = options.wrap?.(base) ?? base;
   const coordinator = await startCoordinator(paths, {
     version: options.version ?? '0.0.0',
-    log: quiet,
+    log: options.log ?? quiet,
     flags: { bind: { port: 0 } },
     adapters,
+    ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),
     // Every host a test connects to is killed at the end, even one connected before this function returns.
     hostConnector: async (o) => {
       const host = await connect(o);
@@ -129,7 +130,7 @@ describe('sessions: launch, stop, resume, remove', () => {
       const started = await eventually(() => startedFiles(h.paths, view.id)[0]);
       assert.equal(started.cwd, work);
       assert.equal(started.sessionId, view.id);
-      assert.deepEqual(started.secretSeen, [], 'no AGENT_HANGAR_* variable but the session ID reaches the agent');
+      assert.deepEqual(started.secretSeen, [], 'no AGENT_HANGAR_* variable reaches the agent but the session ID, the URL and its hook token');
 
       // Persisted with its host target; never in the view.
       await h.coordinator.sessions.flush();
@@ -554,6 +555,97 @@ describe('sessions: adoption, lost hosts and stopping the coordinator', () => {
       const proof = controlProof(secret, 'cli', found!.serverNonce, found!.clientNonce, h.coordinator.port);
       const res = await raw(h.coordinator.port, { method: 'POST', path: '/api/control/stop', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientNonce: found!.clientNonce, serverNonce: found!.serverNonce, proof }) });
       assert.equal(res.status, 401);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+describe('sessions: hooks and the inbox', () => {
+  const hostIdOf = (paths: Paths, id: string) =>
+    (JSON.parse(readFileSync(path.join(paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; hostTarget: { hostId: string } }[] }).sessions.find((s) => s.id === id)!.hostTarget.hostId;
+  type Item = { id: string; sessionId: string; kind: string; title: string; confidence: string; resolution?: { outcome: string; resolvedBy: { via: string } } };
+
+  it('the agent reports through notify: conversation, attention, inbox and Ready for review', async () => {
+    const h = await harness();
+    try {
+      h.control.hooks = true;
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      // session-start records the conversation (so it can be resumed) and the session is idle.
+      await eventually(async () => sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
+      await h.coordinator.sessions.flush();
+      const stored = (JSON.parse(readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; conversationRef?: { kind: string; value: string } }[] }).sessions.find((r) => r.id === s.id);
+      assert.equal(stored?.conversationRef?.kind, 'claude');
+      assert.match(stored?.conversationRef?.value ?? '', /^[0-9a-f-]{36}$/);
+
+      const host = h.coordinator.hosts.current!;
+      const type = (word: string) => host.client.write(hostIdOf(h.paths, s.id), `${word}\r`);
+      await type('permission');
+      const inbox = await eventually(async () => {
+        const items = (await h.api('GET', '/api/inbox')).body['inbox'] as Item[];
+        return items.length === 1 ? items : undefined;
+      });
+      assert.equal(inbox[0]!.kind, 'permission');
+      assert.equal(inbox[0]!.title, 'Fake agent needs your permission to use Bash');
+      assert.equal(inbox[0]!.confidence, 'hook');
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'needs-you');
+      assert.equal(((await h.api('GET', '/api/state')).body['inbox'] as Item[]).length, 1, '/api/state carries the inbox');
+
+      // The agent carried on (the user answered in the terminal): the permission is superseded, the turn is for review.
+      await type('stop');
+      await eventually(async () => ((await h.api('GET', '/api/inbox')).body['inbox'] as Item[]).length === 0);
+      const review = await eventually(async () => {
+        const items = (await h.api('GET', '/api/inbox')).body['review'] as Item[];
+        return items.length === 1 ? items : undefined;
+      });
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'review');
+      assert.equal((await h.api('POST', `/api/inbox/${review[0]!.id}/resolve`, { outcome: 'denied' })).status, 400, 'v0.1 resolves only accepted or dismissed');
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/acknowledge`, {})).status, 200);
+      assert.equal(((await h.api('GET', '/api/inbox')).body['review'] as Item[]).length, 0);
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'idle');
+      assert.equal((await h.api('POST', `/api/inbox/${review[0]!.id}/resolve`, { outcome: 'dismissed' })).status, 409, 'already resolved');
+
+      // Persisted, so attention survives a restart; the token only as a hash.
+      await h.coordinator.sessions.flush();
+      await new Promise((r) => setTimeout(r, 100));
+      const inboxFile = JSON.parse(readFileSync(path.join(h.paths.state, 'inbox.json'), 'utf8')) as { items: Item[] };
+      assert.equal(inboxFile.items.length, 2);
+      const hooksFile = readFileSync(path.join(h.paths.state, 'tokens', 'hooks.json'), 'utf8');
+      assert.match(hooksFile, new RegExp(`"${s.id}": "[0-9a-f]{64}"`));
+      assert.ok(!readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8').includes('AGENT_HANGAR'), 'no token in sessions.json');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('the hook route takes only the session\'s own token, never a browser request, and only valid bodies', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      const port = h.coordinator.port;
+      const body = JSON.stringify({ v: 1, agent: 'claude', event: 'permission', payload: { message: 'forged' } });
+      const post = (id: string, token: string, extra: Record<string, string> = {}, text = body) =>
+        raw(port, { method: 'POST', path: `/api/hooks/${id}`, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...extra }, body: text });
+      assert.equal((await post(s.id, 'x'.repeat(43))).status, 401, 'a wrong token');
+      assert.equal((await post('s_01JH0000000000000000000000', 'x'.repeat(43))).status, 401, 'an unknown session looks the same');
+      assert.equal((await post(s.id, 'x'.repeat(43), { Origin: `http://127.0.0.1:${port}` })).status, 403, 'never from a browser');
+      assert.equal((await raw(port, { method: 'POST', path: `/api/hooks/${s.id}`, headers: { 'Content-Type': 'application/json' }, body })).status, 401);
+      // A body that isn't a valid hook event is refused before any token is looked at.
+      assert.equal((await post(s.id, 'y'.repeat(43), {}, JSON.stringify({ v: 2, agent: 'claude', event: 'stop' }))).status, 422, 'an unknown body version');
+      assert.equal((await post(s.id, 'y'.repeat(43), {}, '{"v":1,"agent":"claude","event":"stop","extra":1}')).status, 400);
+      assert.equal(((await h.api('GET', '/api/inbox')).body['inbox'] as unknown[]).length, 0, 'nothing forged got in');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a session that sends no hook soon after it starts is reported as possibly broken', async () => {
+    const lines: string[] = [];
+    const h = await harness(fresh(), { hookSilenceMs: 300, log: (l) => lines.push(l) });
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(() => lines.some((l) => l.includes(`session ${s.id} sent no hook`)));
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'unknown');
     } finally {
       await h.close();
     }

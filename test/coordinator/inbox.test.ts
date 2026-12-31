@@ -1,0 +1,63 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { EventLog } from '../../src/coordinator/events.ts';
+import { InboxError, InboxManager } from '../../src/coordinator/inbox.ts';
+import type { SseEvent } from '../../src/protocol/events.ts';
+
+const S1 = 's_01JH0000000000000000000001';
+
+function manager(state: string, lines: string[] = []): { inbox: InboxManager; events: SseEvent[] } {
+  const log = new EventLog('test');
+  const events: SseEvent[] = [];
+  log.subscribe((e) => events.push(e));
+  const inbox = new InboxManager({ state, events: log, log: (l) => lines.push(l) });
+  inbox.load();
+  return { inbox, events };
+}
+
+describe('InboxManager', () => {
+  it('applies signals, publishes inbox and attention events, and survives a restart (but not as running)', async () => {
+    const state = mkdtempSync(path.join(tmpdir(), 'ah-inbox-'));
+    const { inbox, events } = manager(state);
+    assert.equal(inbox.attention(S1), 'unknown');
+    inbox.apply(S1, [{ type: 'session-started' }, { type: 'prompt-submitted' }]);
+    assert.equal(inbox.attention(S1), 'running');
+    inbox.apply(S1, [{ type: 'permission', title: 'Needs your permission' }]);
+    assert.equal(inbox.attention(S1), 'needs-you');
+    assert.deepEqual(events.map((e) => e.type), ['attention.changed', 'attention.changed', 'inbox.created', 'attention.changed']);
+    await inbox.flush();
+
+    const again = manager(state).inbox;
+    assert.equal(again.inbox().length, 1, 'the open item is still there');
+    assert.equal(again.inbox()[0]!.title, 'Needs your permission');
+    again.resolve(again.inbox()[0]!.id, { outcome: 'dismissed' });
+    assert.equal(again.attention(S1), 'unknown', 'running is not trusted across a restart');
+    assert.throws(() => again.resolve('i_01JH0000000000000000000000', { outcome: 'dismissed' }), (e: unknown) => e instanceof InboxError && e.code === 'not_found');
+  });
+
+  it('a session started again is unknown until its first hook; removing it drops its items', async () => {
+    const state = mkdtempSync(path.join(tmpdir(), 'ah-inbox-'));
+    const { inbox } = manager(state);
+    inbox.apply(S1, [{ type: 'session-started' }, { type: 'turn-finished', title: 'Done' }]);
+    assert.equal(inbox.attention(S1), 'review');
+    inbox.restarted(S1);
+    assert.equal(inbox.hasLifecycle(S1), false);
+    assert.equal(inbox.review().length, 1, 'an earlier turn stays for review');
+    inbox.removeSession(S1);
+    assert.equal(inbox.review().length, 0);
+    await inbox.flush();
+    assert.deepEqual((JSON.parse(readFileSync(path.join(state, 'inbox.json'), 'utf8')) as { items: unknown[] }).items, []);
+  });
+
+  it('a damaged inbox.json is reported and the inbox starts empty', () => {
+    const state = mkdtempSync(path.join(tmpdir(), 'ah-inbox-'));
+    writeFileSync(path.join(state, 'inbox.json'), '{not json');
+    const lines: string[] = [];
+    const { inbox } = manager(state, lines);
+    assert.equal(inbox.inbox().length, 0);
+    assert.match(lines.join('\n'), /^WARNING: inbox\.json could not be loaded/m);
+  });
+});

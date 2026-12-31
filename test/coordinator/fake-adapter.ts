@@ -1,6 +1,7 @@
 /** A fake agent adapter for the coordinator's session tests: runs fixtures/fake-agent.mjs with Node. */
 import { fileURLToPath } from 'node:url';
 import type { AgentAdapter, AgentAdapters } from '../../src/agents/adapter.ts';
+import { parseClaudeHook } from '../../src/agents/claude.ts';
 
 export const FAKE_AGENT = fileURLToPath(new URL('./fixtures/fake-agent.mjs', import.meta.url));
 
@@ -9,17 +10,29 @@ export interface FakeAgentControl {
   extra: string[];
   /** When false, detect() finds nothing (agent not installed). */
   installed: boolean;
+  /** When true, the agent reports through `notify` like Claude Code (off by default). */
+  hooks: boolean;
 }
 
+/** Kind `claude`, with Claude's hook parser: the fake agent reports through the real `notify`. */
 export function fakeAdapters(): { adapters: AgentAdapters; control: FakeAgentControl } {
-  const control: FakeAgentControl = { extra: [], installed: true };
+  const control: FakeAgentControl = { extra: [], installed: true, hooks: false };
   const adapter: AgentAdapter = {
     kind: 'claude',
     detect: async () => (control.installed ? { executable: process.execPath, version: 'fake' } : undefined),
-    buildLaunch: ({ install, sessionDir, resume }) => ({
-      argv: [install.executable, FAKE_AGENT, '--dir', sessionDir, ...(resume !== undefined ? ['--resume', resume.value] : []), ...control.extra],
+    buildLaunch: ({ install, sessionDir, resume, notifyCommand }) => ({
+      argv: [
+        install.executable,
+        FAKE_AGENT,
+        '--dir',
+        sessionDir,
+        ...(control.hooks ? ['--notify', JSON.stringify(notifyCommand)] : []),
+        ...(resume !== undefined ? ['--resume', resume.value] : []),
+        ...control.extra,
+      ],
       env: { FAKE_AGENT: '1' },
     }),
+    parseHook: parseClaudeHook,
   };
   return { adapters: new Map([['claude', adapter]]), control };
 }

@@ -16,7 +16,7 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { encodeSseEvent, parseLastEventId } from '../protocol/events.ts';
+import { encodeSseEvent, parseHookIngress, parseLastEventId } from '../protocol/events.ts';
 import {
   HTTP_API_VERSION,
   HTTP_LIMITS,
@@ -34,6 +34,9 @@ import { parseJsonStrict } from '../protocol/json.ts';
 import { CREDENTIAL_PATTERN } from '../protocol/terminal.ts';
 import { ControlChallenges, type CredentialStore, type LaunchCodes } from './auth.ts';
 import type { EventLog } from './events.ts';
+import { InboxError, type InboxManager } from './inbox.ts';
+import { parseResolveRequest } from '../protocol/inbox.ts';
+import { isInboxItemId } from '../protocol/ids.ts';
 import { SessionError, type SessionManager } from './sessions.ts';
 import { SESSION_ERRORS, parseLaunchRequest, parseSessionPatch, sessionIdFromPath } from '../protocol/api.ts';
 import { revisionTag } from '../protocol/groups.ts';
@@ -68,6 +71,8 @@ export interface CoordinatorServerOptions {
   /** Shorter limits, for tests. */
   timings?: ServerTimings;
   now?: () => number;
+  /** The attention inbox; without it the inbox routes answer 503. */
+  inbox?: InboxManager;
   /** The session registry; without it the session and group routes answer 503. */
   sessions?: SessionManager;
   /** `POST /api/control/stop` succeeded: the coordinator should stop (after the answer is sent). */
@@ -107,7 +112,16 @@ function sendError(res: ServerResponse, status: number, code: string, message: s
 }
 
 /** Reads a JSON body of at most 64 KiB; `Content-Type: application/json` required. */
-function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const text = await readBodyText(req);
+  if (text === '') return {};
+  const parsed = parseJsonStrict(text);
+  if (!parsed.ok) throw new HttpError(400, 'bad_json', 'the body is not acceptable JSON');
+  return parsed.value;
+}
+
+/** Reads a body of at most 64 KiB as text; `Content-Type: application/json` required. */
+function readBodyText(req: IncomingMessage): Promise<string> {
   const type = req.headers['content-type'];
   if (type === undefined || !/^application\/json(\s*;\s*charset=utf-8)?$/i.test(type)) {
     return Promise.reject(new HttpError(415, 'unsupported_media_type', 'requests with a body must be application/json'));
@@ -129,11 +143,7 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
     });
     req.on('error', () => reject(new HttpError(400, 'bad_request', 'the request body could not be read')));
     req.on('end', () => {
-      const text = Buffer.concat(chunks).toString('utf8');
-      if (text === '') return resolve({});
-      const parsed = parseJsonStrict(text);
-      if (!parsed.ok) return reject(new HttpError(400, 'bad_json', 'the body is not acceptable JSON'));
-      resolve(parsed.value);
+      resolve(Buffer.concat(chunks).toString('utf8'));
     });
   });
 }
@@ -233,7 +243,12 @@ export class CoordinatorServer {
         return this.#eventStream(req, res, this.#requireCredential(req));
       case 'POST /api/control/stop':
         return this.#stop(req, res);
+      case 'GET /api/inbox':
+        this.#requireCredential(req);
+        return sendJson(res, 200, { inbox: this.#inbox().inbox(), review: this.#inbox().review() });
       default:
+        if (url.pathname.startsWith('/api/hooks/')) return this.#hook(req, res, method, url.pathname);
+        if (url.pathname.startsWith('/api/inbox/')) return this.#inboxRoutes(req, res, method, url.pathname);
         return this.#sessionRoutes(req, res, method, url.pathname);
     }
   }
@@ -279,12 +294,62 @@ export class CoordinatorServer {
         if (patch === undefined) throw new HttpError(400, 'bad_request', 'expected one or more of {name, colour, groupId}');
         return sendJson(res, 200, { session: sessions.patch(id, patch) });
       }
-      if (method !== 'POST' || (action !== 'stop' && action !== 'resume')) throw notFound();
+      if (method !== 'POST' || (action !== 'stop' && action !== 'resume' && action !== 'acknowledge')) throw notFound();
       await readJsonBody(req);
+      if (action === 'acknowledge') {
+        sessions.acknowledge(id);
+        return sendJson(res, 200, { session: sessions.view(id) });
+      }
       return sendJson(res, 200, { session: action === 'stop' ? await sessions.stop(id) : await sessions.resume(id) });
     } catch (error) {
       if (error instanceof SessionError) throw new HttpError(SESSION_ERRORS[error.code], error.code, error.message);
       throw error;
+    }
+  }
+
+  #inbox(): InboxManager {
+    const inbox = this.#options.inbox;
+    if (inbox === undefined) throw new HttpError(503, 'host_unavailable', 'the inbox is not available');
+    return inbox;
+  }
+
+  /**
+   * `POST /api/hooks/:sessionId` (section 5.5): from `notify`, never a browser, so any Origin is refused. The
+   * hook token is checked against that session's in constant time; an unknown session and a wrong token get the
+   * same 401. A valid event is answered 204.
+   */
+  async #hook(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
+    const parts = pathname.split('/'); // ['', 'api', 'hooks', id]
+    const id = parts.length === 4 ? sessionIdFromPath(parts[3]) : undefined;
+    if (id === undefined || method !== 'POST') throw new HttpError(404, 'not_found', 'no such hook route');
+    if (req.headers.origin !== undefined) throw new HttpError(403, 'bad_origin', 'hooks come from the agent, never a browser');
+    const token = bearerToken(req.headers.authorization, CREDENTIAL_PATTERN);
+    const text = await readBodyText(req);
+    const parsed = parseHookIngress(text);
+    const sessions = this.#options.sessions;
+    if (token === undefined || sessions === undefined) throw new HttpError(401, 'unauthorized', 'a hook token is required');
+    if (!parsed.ok) {
+      if (parsed.reason === 'too_large') throw new HttpError(413, 'too_large', 'hook bodies are at most 64 KiB');
+      throw new HttpError(parsed.reason === 'unsupported_version' ? 422 : 400, parsed.reason, 'the hook body is not a valid hook event');
+    }
+    if (!sessions.hook(id, token, parsed.body)) throw new HttpError(401, 'unauthorized', 'the hook token is not valid for this session');
+    res.writeHead(204, BASE_HEADERS);
+    res.end();
+  }
+
+  /** `POST /api/inbox/:id/resolve` (v0.1: `accepted` for review items, `dismissed` for any). */
+  async #inboxRoutes(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
+    const parts = pathname.split('/'); // ['', 'api', 'inbox', id, 'resolve']
+    if (parts.length !== 5 || parts[4] !== 'resolve' || method !== 'POST' || !isInboxItemId(parts[3])) throw new HttpError(404, 'not_found', 'no such inbox route');
+    this.#requireCredential(req);
+    this.#requireOwnOrigin(req);
+    const request = parseResolveRequest(await readJsonBody(req));
+    if (request === undefined) throw new HttpError(400, 'bad_request', 'expected {outcome: "accepted" | "dismissed"}');
+    try {
+      return sendJson(res, 200, { item: this.#inbox().resolve(parts[3]!, request) });
+    } catch (error) {
+      if (!(error instanceof InboxError)) throw error;
+      throw new HttpError(error.code === 'not_found' ? 404 : 409, error.code, error.message);
     }
   }
 

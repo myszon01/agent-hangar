@@ -23,7 +23,8 @@ import { loadOrCreateSecret } from '../platform/secret.ts';
 import { DISCOVERY_SCHEMA_VERSION, HTTP_API_VERSION, HTTP_CAPABILITIES } from '../protocol/http.ts';
 import { resolveSettings, type Settings, type SettingsLayer } from '../protocol/settings.ts';
 import { STORAGE_LIMITS, loadSettingsFile } from '../protocol/storage.ts';
-import { CredentialStore, LaunchCodes } from './auth.ts';
+import { CredentialStore, HookTokens, LaunchCodes } from './auth.ts';
+import { InboxManager } from './inbox.ts';
 import { removeDiscovery, writeDiscovery } from './discovery.ts';
 import { EventLog } from './events.ts';
 import { removeLauncherPage, sweepLauncherPages } from './launcher.ts';
@@ -41,6 +42,8 @@ import { SessionManager } from './sessions.ts';
 export interface CoordinatorOptions {
   version: string;
   log: (line: string) => void;
+  /** Hook liveness timeout (section 14); tests shorten it. */
+  hookSilenceMs?: number;
   /** How long to wait for the coordinator lock (COORDINATOR_LOCK_WAIT_MS). */
   lockWaitMs?: number;
   /** CLI flags, the last settings layer. */
@@ -130,10 +133,20 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
     connect: options.hostConnector ?? defaultHostConnector(paths, { version: options.version, log, ...(options.distRoot !== undefined && { distRoot: options.distRoot }) }),
     log,
   });
+  const inbox = new InboxManager({ state: paths.state, events, log });
+  inbox.load();
+  const hookTokens = new HookTokens(path.join(paths.state, 'tokens', 'hooks.json'));
+  hookTokens.load();
+  // Known once the server listens; agents launched after that get it in AGENT_HANGAR_URL.
+  const hook: { url?: string } = {};
   const sessions = new SessionManager({
     paths,
     events,
     hosts,
+    inbox,
+    hookTokens,
+    hookUrl: () => hook.url,
+    ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),
     adapters: options.adapters ?? defaultAdapters(),
     maxSessions: settings.maxSessions,
     log,
@@ -144,6 +157,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
   const stopRequested = new Promise<{ logout: boolean }>((resolve) => (requestStop = resolve));
   const server = new CoordinatorServer({
     sessions,
+    inbox,
     onStop: (value) => requestStop(value),
     version: options.version,
     events,
@@ -159,6 +173,8 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
       sessions: sessions.views(),
       groups: sessions.groups,
       sidebar: sessions.sidebar(),
+      inbox: inbox.inbox(),
+      review: inbox.review(),
       unknownSessions: sessions.unknownSessions.length,
       // Files that could not be restored, so the dashboard can say "sessions could not be restored; see <backup>".
       warnings: sessions.warnings.map((w) => ({ ...w })),
@@ -178,6 +194,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
     log(`port ${settings.bind.port} is taken; listening on ${port} instead (the dashboard address changes)`);
   }
 
+  hook.url = `http://${settings.bind.host === '::1' ? '[::1]' : settings.bind.host}:${port}/`;
   const identity = processIdentity(process.pid);
   await writeDiscovery(paths, {
     schemaVersion: DISCOVERY_SCHEMA_VERSION,
@@ -219,6 +236,8 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
       await server.close();
       hosts.close();
       await sessions.flush();
+      await inbox.flush();
+      await hookTokens.flush();
       await credentials.flush();
       removeDiscovery(paths, instanceId);
       await lock.release();

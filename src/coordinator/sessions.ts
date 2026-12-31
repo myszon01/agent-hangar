@@ -26,10 +26,12 @@ import { TERMINAL_SIZE, type LaunchRequest, type SessionErrorCode, type SessionP
 import { bucketKeyFor, checkRevision, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
 import type { HostSessionInfo } from '../protocol/host.ts';
 import { makeId } from '../protocol/ids.ts';
-import { deriveSessionAttention } from '../protocol/inbox.ts';
 import { defaultSessionName, projectSessionView, type ConversationRef, type SessionRecord, type SessionView } from '../protocol/session.ts';
 import { STORAGE_LIMITS, fitSessionRecords, loadGroupsFile, loadSessionsFile, serializeStoredFile, type LoadResult } from '../protocol/storage.ts';
+import type { HookTokens } from './auth.ts';
 import type { EventLog } from './events.ts';
+import type { InboxManager } from './inbox.ts';
+import type { HookIngress } from '../protocol/events.ts';
 import { CURRENT_HOST_MAJOR, HostUnavailableError, recordRef, type ConnectedHost, type HostLink } from './hosts.ts';
 
 export class SessionError extends Error {
@@ -53,6 +55,12 @@ export interface SessionManagerOptions {
   paths: HangarPaths;
   events: EventLog;
   hosts: HostLink;
+  inbox: InboxManager;
+  hookTokens: HookTokens;
+  /** The coordinator's own URL for hooks (`http://127.0.0.1:<port>/`), once it listens. */
+  hookUrl: () => string | undefined;
+  /** A session that sends no hook this long after it starts gets a `hooks_silent` warning (section 14). */
+  hookSilenceMs?: number;
   adapters: AgentAdapters;
   maxSessions: number;
   log: (line: string) => void;
@@ -206,7 +214,7 @@ export class SessionManager {
   // Views
 
   #view(record: SessionRecord): SessionView {
-    return projectSessionView(record, deriveSessionAttention([], 'unknown'), effectiveGroupId(record, this.#groups));
+    return projectSessionView(record, this.#o.inbox.attention(record.id), effectiveGroupId(record, this.#groups));
   }
 
   views(): SessionView[] {
@@ -283,6 +291,7 @@ export class SessionManager {
       await this.#spawn(record, undefined, request.cols, request.rows);
     } catch (error) {
       rmSync(path.join(this.#o.paths.state, 'sessions', record.id), { recursive: true, force: true });
+      this.#o.hookTokens.revoke(record.id);
       throw error;
     }
     this.#records.set(record.id, record);
@@ -315,6 +324,11 @@ export class SessionManager {
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(this.#env())) if (value !== undefined && !key.startsWith('AGENT_HANGAR_')) env[key] = value;
     Object.assign(env, spec.env, { AGENT_HANGAR_SESSION_ID: record.id });
+    // Each spawn gets its own hook token; the previous spawn's stops working.
+    const hookUrl = this.#o.hookUrl();
+    if (hookUrl !== undefined) Object.assign(env, { AGENT_HANGAR_URL: hookUrl, AGENT_HANGAR_HOOK_TOKEN: this.#o.hookTokens.issue(record.id) });
+    // Before the spawn: the new agent's first hook may arrive before the host answers.
+    this.#o.inbox.restarted(record.id);
     let info: HostSessionInfo;
     try {
       info = await host.client.spawn({ argv: spec.argv, cwd: record.cwd, env, cols, rows });
@@ -323,6 +337,7 @@ export class SessionManager {
     }
     record.hostTarget = { backend: 'pty', hostId: info.hostId, hostMajor: CURRENT_HOST_MAJOR };
     record.status = 'running';
+    this.#watchHooks(record.id, info.hostId);
     delete record.exit;
     this.#byHostId.set(info.hostId, record.id);
     this.#track(record.id);
@@ -336,6 +351,44 @@ export class SessionManager {
    */
   #notifyCommand(versionId: string): string[] {
     return [process.execPath, copyNotifyEntry(this.#o.paths, versionId) ?? OWN_NOTIFY];
+  }
+
+  /** Hook liveness: a session with no hook soon after it starts may have broken hooks (it stays `unknown`). */
+  #watchHooks(id: string, hostId: string): void {
+    const timer = setTimeout(() => {
+      const record = this.#records.get(id);
+      if (record?.status !== 'running' || record.hostTarget?.hostId !== hostId || this.#o.inbox.hasLifecycle(id)) return;
+      this.#o.log(`session ${id} sent no hook within ${Math.round(this.#silenceMs / 1000)} s; its hooks may be broken, so its status is unknown`);
+      this.#o.events.publish('warning', { code: 'hooks_silent', sessionId: id });
+    }, this.#silenceMs);
+    timer.unref();
+  }
+
+  get #silenceMs(): number {
+    return this.#o.hookSilenceMs ?? 30_000;
+  }
+
+  /**
+   * A hook event (section 5.5), already validated as an ingress body. Returns false, changing nothing, unless
+   * the token is this session's and the agent matches; the caller answers 401 either way, so an unknown session
+   * and a wrong token look the same.
+   */
+  hook(id: string, token: string, ingress: HookIngress): boolean {
+    if (!this.#o.hookTokens.check(id, token)) return false;
+    const record = this.#records.get(id);
+    if (record === undefined || record.kind !== ingress.agent) return false;
+    const adapter = this.#o.adapters.get(record.kind);
+    const result = adapter?.parseHook?.(ingress.event, ingress.payload);
+    if (result === undefined) return true;
+    if (result.conversation !== undefined) this.setConversationRef(id, result.conversation);
+    this.#o.inbox.apply(id, result.signals);
+    return true;
+  }
+
+  /** Selecting a session (or Done) accepts its Ready-for-review item. */
+  acknowledge(id: string): void {
+    this.#record(id);
+    this.#o.inbox.acknowledge(id);
   }
 
   #track(id: string): Live {
@@ -413,6 +466,8 @@ export class SessionManager {
     this.#records.delete(id);
     this.#live.delete(id);
     if (record.hostTarget !== undefined) this.#byHostId.delete(record.hostTarget.hostId);
+    this.#o.inbox.removeSession(id);
+    this.#o.hookTokens.revoke(id);
     await this.#dropFiles(id);
     this.#persistSessions();
     this.#o.events.publish('session.removed', { id });
@@ -595,6 +650,8 @@ export class SessionManager {
       this.#records.delete(record.id);
       this.#live.delete(record.id);
       this.#o.events.publish('session.removed', { id: record.id });
+      this.#o.inbox.removeSession(record.id);
+      this.#o.hookTokens.revoke(record.id);
       await this.#dropFiles(record.id);
     }
     if (fitted.evicted.length > 0) this.#o.log(`forgot ${fitted.evicted.length} old ended session(s) to keep sessions.json within ${describeLimit(fitted.over)}`);
