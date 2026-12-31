@@ -214,7 +214,9 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
             // the run treats it all as live (its first connection only) and answers as owner until told otherwise.
             // The coordinator says where live starts (5.4); one from before that rule doesn't, and the tab decides.
             liveFrom = message.readOnly === true ? Number.POSITIVE_INFINITY : (message.liveFrom ?? (launched ? 0 : message.offset));
-            owner = message.readOnly !== true && (message.sizeOwner === true || launched);
+            // Who answers comes from the coordinator alone: two tabs that each thought they launched the run would
+            // both answer. (Only a coordinator from before 5.4's `liveFrom` leaves it to the launching tab.)
+            owner = message.readOnly !== true && (message.sizeOwner === true || (launched && message.liveFrom === undefined));
             launched = false;
             setSize({ cols: message.cols, rows: message.rows, mine: owner, readOnly: message.readOnly === true });
             setStatus('live');

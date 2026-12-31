@@ -507,6 +507,9 @@ is from another instance or older than the buffer, the server sends a single `re
   the terminal; only its `resize` frames change the PTY. Opening or watching a session never takes the size from
   another tab (the agent isn't resized because someone looked): a viewer's `resize` takes it only when no tab has
   it (the first tab, or after the owner left). Focus alone doesn't take it in v0.1 (that would need a claim frame).
+  The launching tab (launch token) answers as owner only if no tab has the size when it attaches; one that
+  arrives after another tab typed is a viewer. A tab takes ownership only from the coordinator's `sizeOwner`
+  (in `hello` and `size`), never from having launched the run, so two tabs never both answer a query.
   Other viewers render at the owner's size (scaled or scrolled). A remote viewer (v0.2 phone) never becomes size owner unless the user
   taps "Fit to this screen", which takes ownership until the desktop sends input again.
 - **Read-only**: when the session or global switch is read-only, input frames are dropped and counted, never

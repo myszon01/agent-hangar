@@ -1194,6 +1194,29 @@ describe('sessions: terminal queries (section 5.4)', () => {
     }
   });
 
+  it('a launching tab that arrives after another tab typed is a viewer: one owner, and the server says which', async () => {
+    const h = await harness();
+    try {
+      const launched = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work });
+      const s = sessionOf(launched);
+      const x = await viewer(h, s.id);
+      await eventually(() => x.output().includes('fake agent ready'));
+      x.ws.send(JSON.stringify({ type: 'input', data: 'one\r' }));
+      await eventually(() => x.messages.some((m) => m['type'] === 'size' && m['sizeOwner'] === true));
+      const y = await viewer(h, s.id, { launch: launched.body['launchToken'] as string });
+      await eventually(() => y.messages.some((m) => m['type'] === 'hello'));
+      const hello = y.messages.find((m) => m['type'] === 'hello')!;
+      assert.equal(hello['sizeOwner'], false, 'X owns the terminal');
+      assert.equal(hello['liveFrom'], hello['offset'], 'and Y answers nothing it was sent before');
+      y.ws.send(JSON.stringify({ type: 'resize', cols: 70, rows: 20 }));
+      await new Promise((r) => setTimeout(r, 200));
+      assert.ok(!x.messages.some((m) => m['type'] === 'size' && m['sizeOwner'] === false), 'X still owns it');
+      for (const v of [x, y]) v.ws.close();
+    } finally {
+      await h.close();
+    }
+  });
+
   it('the coordinator stops during the launch grace with no tab: the next one has the host answer the startup DA1', async () => {
     const paths = fresh();
     const first = await harness(paths);

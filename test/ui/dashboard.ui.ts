@@ -7,7 +7,7 @@
  * `npx playwright-core install chromium` installed.
  */
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -303,6 +303,68 @@ describe('dashboard (browser)', () => {
       const id = coordinator.sessions.views().find((v) => v.name === 'crashes')!.id;
       await coordinator.sessions.stop(id);
       assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('one owner when another tab types while the launching tab\'s start is still on its way: one answer per query', async () => {
+    const found = await findCoordinator(paths);
+    const context = await browser.newContext();
+    try {
+      const x = await context.newPage();
+      await x.goto((await openDashboard(paths, found!, { print: true })).codeUrl!);
+      await x.getByRole('button', { name: 'New session' }).click();
+      await x.getByLabel(/^Folder/).fill(work);
+      await x.getByLabel('Name (optional)').fill('two-owners');
+      await x.getByRole('button', { name: 'Start session' }).click();
+      await x.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      await x.locator('[data-testid="terminal"]').click();
+      await x.keyboard.type('quit');
+      await x.keyboard.press('Enter');
+      await x.getByRole('button', { name: 'Restart fresh' }).waitFor();
+      const id = coordinator.sessions.views().find((v) => v.name === 'two-owners')!.id;
+
+      // Y starts the new run, and its answer (with the launch token) is held back 2.5 s; X types into the new run meanwhile.
+      const y = await context.newPage();
+      await y.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
+      await y.locator('.sidebar').getByRole('button').filter({ hasText: 'two-owners' }).first().click();
+      await y.route('**/api/sessions/*/restart', async (route) => {
+        const response = await route.fetch();
+        await new Promise((r) => setTimeout(r, 2500));
+        await route.fulfill({ response });
+      });
+      await y.getByRole('button', { name: 'Restart fresh' }).click();
+      await x.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      await x.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+      await x.locator('[data-testid="terminal"]').click();
+      await x.keyboard.type('hello');
+      await x.keyboard.press('Enter');
+      await x.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got hello'));
+      // Y's terminal connects with its token now, after X took the size.
+      await y.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      await y.getByTestId('terminal-footer').filter({ hasText: /^Typing on in another window/ }).waitFor();
+      await x.getByTestId('terminal-footer').filter({ hasText: /^Typing on here/ }).waitFor();
+
+      await x.keyboard.type('queries');
+      await x.keyboard.press('Enter');
+      await x.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got queries'));
+      // The agent reads its terminal a line at a time: the replies reach it with the next Enter.
+      await new Promise((r) => setTimeout(r, 500));
+      await x.keyboard.type('end');
+      await x.keyboard.press('Enter');
+      await x.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got end'));
+      const footers = [...(await x.getByTestId('terminal-footer').allTextContents()), ...(await y.getByTestId('terminal-footer').allTextContents())];
+      assert.equal(footers.filter((f) => f.startsWith('Typing on here')).length, 1, `one owner: ${JSON.stringify(footers)}`);
+      // The new run's input: after its `queries`, each query answered exactly once.
+      const dir = path.join(paths.state, 'sessions', id);
+      const newest = readdirSync(dir).filter((f) => f.startsWith('input-')).map((f) => path.join(dir, f)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0]!;
+      const received = readFileSync(newest, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as string).join('');
+      const after = received.slice(received.indexOf('queries'), received.indexOf('end'));
+      /* eslint-disable-next-line no-control-regex -- terminal replies */
+      const replies = (after.match(/\x1b\[[0-9;?]*[Rc]|\x1b\]11;[^\x07\x1b]*(\x07|\x1b\\)/g) ?? []).map((r) => (r.endsWith('R') ? 'CPR' : r.endsWith('c') ? 'DA1' : 'OSC11'));
+      assert.deepEqual(replies, ['CPR', 'OSC11', 'DA1'], `each query answered once: ${JSON.stringify(after)}`);
+      await coordinator.sessions.stop(id);
     } finally {
       await context.close();
     }

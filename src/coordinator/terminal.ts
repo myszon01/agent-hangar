@@ -338,14 +338,19 @@ export class TerminalHub {
     viewer.pending = undefined;
     // Live from here: what the host had is replay, except for the launching tab, live from what nobody has dealt with.
     // (A host from before 5.4's DA1 rule never answers: there the launching tab answers all, as it did then.)
+    // The launching tab claims the run only while no tab has the size: one that typed first owns it, answers what
+    // came after, and the late launching tab is a viewer like any other (one owner, so one answer per query).
     const unanswered = this.#da1Unsupported.has(stream.client) ? 0 : stream.da1.handled;
-    viewer.liveFrom = viewer.launched ? Math.min(unanswered, endOffset) : endOffset;
-    if (viewer.launched && stream.sizeOwner === undefined) {
+    const claims = viewer.launched && stream.sizeOwner === undefined;
+    viewer.liveFrom = claims ? Math.min(unanswered, endOffset) : endOffset;
+    if (claims) {
       stream.da1.claimant = viewer;
       if (viewer.liveFrom === 0) this.#o.sessions.startupQueriesHandled(stream.sessionId);
     }
     viewer.launched = false;
-    send(viewer.ws, { type: 'hello', offset: endOffset, cols: stream.cols, rows: stream.rows, readOnly: false, sizeOwner: stream.sizeOwner === viewer, liveFrom: viewer.liveFrom });
+    // `sizeOwner` says who answers: the owner, or the claimant until a tab takes the size. The tab trusts only this.
+    const owns = stream.sizeOwner === viewer || stream.da1.claimant === viewer;
+    send(viewer.ws, { type: 'hello', offset: endOffset, cols: stream.cols, rows: stream.rows, readOnly: false, sizeOwner: owns, liveFrom: viewer.liveFrom });
     // Still ahead (output can't shrink, so only if the list above failed): start again from what the ring holds.
     if (viewer.sent > endOffset) viewer.sent = startOffset;
     if (startOffset > viewer.sent) this.#gap(stream, viewer, startOffset);
