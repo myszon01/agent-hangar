@@ -1179,8 +1179,10 @@ describe('sessions: reported spend', () => {
     try {
       const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
       await eventually(() => startedFiles(h.paths, s.id).length === 1);
-      const token = () => (startedFiles(h.paths, s.id).at(-1) as unknown as { hookToken: string }).hookToken;
-      const report = (spendUsd: unknown) => h.coordinator.sessions.hook(s.id, token(), { v: 1, agent: 'claude', event: 'spend', payload: { spendUsd } });
+      // Each run has its own token; directory order isn't start order, so the current one is the one not used yet.
+      const tokens = () => startedFiles(h.paths, s.id).map((f) => (f as unknown as { hookToken: string }).hookToken);
+      let token = tokens()[0]!;
+      const report = (spendUsd: unknown) => h.coordinator.sessions.hook(s.id, token, { v: 1, agent: 'claude', event: 'spend', payload: { spendUsd } });
       const spend = () => h.coordinator.sessions.record(s.id)?.spend;
       report(0.5);
       assert.deepEqual(spend(), { usd: 0.5, earlierRunsUsd: 0 });
@@ -1196,9 +1198,13 @@ describe('sessions: reported spend', () => {
       h.coordinator.sessions.setConversationRef(s.id, { kind: 'claude', value: '01940000-0000-7000-8000-000000000000' });
       assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, {})).status, 200);
       await eventually(() => startedFiles(h.paths, s.id).length === 2);
+      const first = token;
+      token = tokens().find((t) => t !== first)!;
+      assert.equal(report(0.1), true, 'the new run\'s token is accepted');
       report(0.25);
       assert.deepEqual(spend(), { usd: 1e6 + 0.25, earlierRunsUsd: 1e6 }, 'the new run reports from zero and is added');
       report(0.1);
+      assert.equal(h.coordinator.sessions.hook(s.id, first, { v: 1, agent: 'claude', event: 'spend', payload: { spendUsd: 5 } }), false, 'the old run\'s token no longer works');
       assert.equal(spend()?.usd, 1e6 + 0.25);
     } finally {
       await h.close();
