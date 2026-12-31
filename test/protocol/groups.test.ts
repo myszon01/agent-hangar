@@ -238,6 +238,31 @@ describe('the group name rule (shared by the dashboard and the coordinator)', ()
     assert.deepEqual(checkGroupName(42), { ok: false, error: 'A group needs a name.' });
   });
 
+  it('joiners, variation selectors and tags only inside emoji; lookalikes count as the same name', () => {
+    const focus = [{ name: 'Focus' }];
+    for (const spoof of ['Focus\u200D', '\u200DFocus', 'Fo\u200Dcus', 'Focus\uFE0F', 'Focus\uFE0E', 'Focus\u{E0041}', 'Focus\u{E0041}\u{E007F}', '\u0301Focus', 'Focus \u0301', 'Focus\u200C']) {
+      assert.equal(checkGroupName(spoof, focus).ok, false, JSON.stringify(spoof));
+      assert.equal(checkGroupName(spoof).ok, false, `${JSON.stringify(spoof)} is refused on its own too`);
+    }
+    for (const fine of ['👩\u200D💻', '👩🏽\u200D💻 team', '🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}', '❤\uFE0F ops', '1\uFE0F\u20E3', 'मेरी\u200Cटीम', 'नमस्ते', '\u{1F1F5}\u{1F1F1}']) {
+      assert.deepEqual(checkGroupName(fine), { ok: true, name: fine.normalize('NFC') }, JSON.stringify(fine));
+    }
+    // Selector or not, the same emoji is the same name.
+    assert.deepEqual(checkGroupName('❤\uFE0F ops', [{ name: '❤ ops' }]), { ok: false, error: 'Another group has this name.' });
+    assert.deepEqual(checkGroupName('Team', [{ name: 'Te\u200Cam' }]), { ok: false, error: 'Another group has this name.' });
+  });
+
+  it('spaces of any kind collapse to one, before trimming and comparing, and that is what is stored', () => {
+    assert.deepEqual(checkGroupName('A  B'), { ok: true, name: 'A B' });
+    assert.deepEqual(checkGroupName('\u3000A\u00A0\u2003B\u3000'), { ok: true, name: 'A B' });
+    assert.deepEqual(checkGroupName('A\u00A0B', [{ name: 'a b' }]), { ok: false, error: 'Another group has this name.' });
+    assert.equal(checkGroupName('A\tB').ok, false, 'a tab is a control, not a space');
+    assert.equal(checkGroupName('A\nB').ok, false);
+    const current: GroupModel = { revision: 1, groups: [], collapsedBuckets: [] };
+    assert.match(groupWriteError(current, { groups: [{ id: G1, name: 'A  B' }, { id: G2, name: 'A\u00A0B' }] })!, /Another group has this name/);
+    assert.deepEqual(sanitizeGroupModel({ revision: 1, groups: [{ id: G1, name: 'A  \u3000B' }], collapsedBuckets: [] }).groups.map((g) => g.name), ['A B']);
+  });
+
   it('the coordinator checks new and renamed groups of a PUT, not names already stored', () => {
     const current: GroupModel = { revision: 1, groups: [{ id: G1, name: 'Focus' }], collapsedBuckets: [] };
     assert.equal(groupWriteError(current, { groups: [{ id: G1, name: 'Focus' }, { id: G2, name: 'Later' }] }), undefined);

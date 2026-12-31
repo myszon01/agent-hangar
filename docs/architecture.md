@@ -107,10 +107,15 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   automatic bucket, sessions of a deleted custom group fall back to theirs, and a session can't be moved into
   another repository's bucket (`src/protocol/groups.ts`).
   **Names** follow one rule (`checkGroupName`), which the dashboard applies as you type and the coordinator on
-  every write (a `422 invalid_group` that says which part failed): NFC, then trimmed; 1–60 characters counted as
-  code points (so 31 emoji are 31); no control, bidi, zero-width or filler characters (Hangul fillers, the soft
-  hyphen, invisible operators), so "Focus" followed by U+3164 can't pass for "Focus"; and unique ignoring case
-  (NFC, lower-cased without locale rules). At most 100 groups. Names already stored are loaded leniently (what the
+  every write (a `422 invalid_group` that says which part failed): NFC, runs of spaces of any kind (no-break,
+  ideographic...) collapsed to one, then trimmed; that form is what is stored, from a PUT or a launch. 1–60
+  characters counted as code points (so 31 emoji are 31). No controls, line breaks or tabs, and no format
+  characters (bidi controls, zero-width space, soft hyphen, invisible operators, BOM...) except a joiner between
+  two emoji, a non-joiner between two letters and the tags of a flag; no variation selector except after an
+  emoji; no combining mark at the start, after a space or on an emoji; no fillers (U+3164 and the like). So
+  "Focus" followed by U+3164, U+200D, U+FE0F or a tag can't pass for "Focus", while 👩‍💻 and 🏴󠁧󠁢󠁳󠁣󠁴󠁿 can be
+  used. Unique by a key that ignores case (lower case without locale rules) and the invisible characters
+  allowed (joiners, selectors, tags), checked against the other groups of the same write too. At most 100 groups. Names already stored are loaded leniently (what the
   rule refuses is dropped), and only new or renamed names are checked on a write.
   In the dashboard (8b): **+ New group** (or a session's ⋯ **Move to new group…**, or the launcher's **Group**
   field) makes one. The launcher's new group goes with the launch (`newGroup`) and is made only once the session
@@ -126,6 +131,9 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   it, shows the current groups and leaves them as they are; a name being saved reopens with what was typed.
   Session moves also run one at a time, each from where the last one put the session, so three quick Alt+↓
   presses move it three groups even before the list has caught up.
+  After a refusal, edits are refused until the tab shows the reloaded groups, so nothing pressed meanwhile is
+  saved on groups the person hasn't seen. In the 260px sidebar a name keeps its first 8 or so characters (all
+  of a short one); the summary or status is cut first, its icon leading and its full text in the tooltip.
   Each group is a heading holding a disclosure button (`aria-expanded`), with the group's sessions in a list
   under it, not an ARIA tree: a tree item can't hold its own buttons (each row has a ⋯ menu, each custom group
   one too), and a tree's arrow-key navigation would take Alt+↑/↓ and the menus' keys. Headings give a screen

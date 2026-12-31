@@ -484,6 +484,44 @@ describe('dashboard (browser)', () => {
     }
   });
 
+  it('groups: in the 260px sidebar names keep their room, and the summary or status is cut first', async () => {
+    const dir = realpathSync.native(mkdtempSync(path.join(root, 'narrow-')));
+    const started = await Promise.all(['s-oc', 'a-much-longer-session-name'].map((name) => coordinator.sessions.launch({ kind: 'claude', cwd: dir, name, cols: 80, rows: 24 })));
+    const G = 'g_01JH00000000000000000NRW01';
+    coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [{ id: G, name: 'Café' }, { id: 'g_01JH00000000000000000NRW02', name: 'A group with a long name' }], collapsedBuckets: [] });
+    for (const s of started) coordinator.sessions.patch(s.id, { groupId: G });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    try {
+      const page = await context.newPage();
+      await page.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
+      const side = page.locator('.sidebar');
+      await side.getByRole('region', { name: 'Café', exact: true }).waitFor();
+      assert.equal(Math.round((await side.boundingBox())!.width), 260);
+      // The longest status and summary there are, so the squeeze is the worst case.
+      await page.evaluate(() => {
+        for (const b of document.querySelectorAll('.sidebar .badge')) b.textContent = '✓ Ready for review';
+        for (const g of document.querySelectorAll('.sidebar .group-summary')) g.textContent = '◆ 2 need you · ✓ 3 to review · 1 idle';
+      });
+      const widths = await page.evaluate(() =>
+        [...document.querySelectorAll<HTMLElement>('.sidebar .session-name, .sidebar .group-name')].map((el) => ({
+          text: el.textContent ?? '',
+          shown: el.clientWidth,
+          full: el.scrollWidth,
+          ch: parseFloat(getComputedStyle(el).fontSize) * 0.5,
+        })),
+      );
+      for (const w of widths) {
+        if ([...w.text].length <= 8) assert.ok(w.shown >= w.full, `${w.text}: shown whole (${w.shown} of ${w.full}px)`);
+        else assert.ok(w.shown >= 8 * w.ch, `${w.text}: at least about 8 characters (${w.shown}px)`);
+      }
+      assert.ok(widths.some((w) => w.text === 's-oc') && widths.some((w) => w.text === 'Café'));
+    } finally {
+      await context.close();
+      for (const s of started) await coordinator.sessions.stop(s.id).catch(() => {});
+      coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [], collapsedBuckets: [] });
+    }
+  });
+
   it('groups: three quick Alt+↓ on a row move it three groups down, with focus on it and three announcements', async () => {
     const dir = realpathSync.native(mkdtempSync(path.join(root, 'quick-')));
     const s = await coordinator.sessions.launch({ kind: 'claude', cwd: dir, name: 'quick-one', cols: 80, rows: 24 });
@@ -558,6 +596,10 @@ describe('dashboard (browser)', () => {
       const theirs = side.getByRole('region', { name: 'Theirs', exact: true }).locator('.group-toggle');
       await theirs.focus();
       await page.keyboard.press('Enter');
+      await page.keyboard.press('Enter');
+      await page.keyboard.press('Enter');
+      // Presses after the refusal has arrived, while this tab still shows the old groups, are refused too.
+      await side.getByRole('alert').filter({ hasText: 'The groups were changed in another window' }).waitFor();
       await page.keyboard.press('Enter');
       await page.keyboard.press('Enter');
       await new Promise((r) => setTimeout(r, 800));

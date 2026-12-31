@@ -152,10 +152,26 @@ code {
   white-space: nowrap;
 }
 
+/* In a narrow sidebar the name keeps about 8 characters (all of a shorter one) and the status or summary is
+   cut first: its icon comes first, and the full text stays in the row's accessible name and tooltip. */
+.session .session-name,
+.group-toggle .group-name {
+  flex: 0 1 auto;
+  min-width: min(8ch, 100%);
+}
+
+.session .session-name.short,
+.group-toggle .group-name.short {
+  flex-shrink: 0;
+}
+
 .badge {
   font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Amber only for "blocked on you"; the text says it too. */
@@ -590,6 +606,9 @@ button.primary {
   font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .group.colour-slate .group-head { border-left-color: #64748b; }
@@ -713,6 +732,7 @@ button.danger,
   font-size: 11px;
   color: var(--muted);
   margin-left: auto;
+  flex-shrink: 0;
 }
 
 /* As in the mock, a row shows its ⋯ only while pointed at or focused (it stays in the tab order). */

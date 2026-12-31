@@ -201,13 +201,22 @@ export function Sidebar(props: {
   // A refusal because another window changed the groups drops every edit still waiting behind it (they were
   // meant for the groups as this tab showed them): `epoch` counts refusals, and a step from before one is skipped.
   const epoch = useRef(0);
+  // After such a refusal, new edits wait for nothing: they are refused until this tab shows the reloaded groups
+  // (`blocked` is the revision it must show), since anything pressed before then was meant for the old ones.
+  const blocked = useRef<number | undefined>(undefined);
+  if (blocked.current !== undefined && model.revision >= blocked.current) blocked.current = undefined;
 
   /** Saves a group edit; a refusal because another window changed them first reloads them and says so, then
    * calls `stale` (a name field reopens with what was typed). */
   const edit = (change: (current: GroupModel) => GroupModel, done?: string, stale?: () => void): Promise<boolean> => {
+    if (blocked.current !== undefined) {
+      setNote(STALE_GROUPS);
+      stale?.();
+      return Promise.resolve(false);
+    }
     const mine = epoch.current;
     const step = queue.current.then(async () => {
-      if (mine !== epoch.current) return false;
+      if (mine !== epoch.current || blocked.current !== undefined) return false;
       setNote(undefined);
       let saved = false;
       let refused = false;
@@ -220,7 +229,12 @@ export function Sidebar(props: {
           epoch.current++;
           refused = true;
           setNote(STALE_GROUPS);
-          latest.current = (await api<{ groups: GroupModel }>('GET', '/api/groups').catch(() => ({ groups: latest.current }))).groups;
+          blocked.current = latest.current.revision + 1;
+          const reloaded = await api<{ groups: GroupModel }>('GET', '/api/groups').catch(() => undefined);
+          if (reloaded !== undefined) {
+            latest.current = reloaded.groups;
+            blocked.current = reloaded.groups.revision;
+          }
         } else setNote(e instanceof Error ? e.message : String(e));
         return false;
       } finally {
@@ -484,7 +498,7 @@ export function Sidebar(props: {
                   <span className="monogram" aria-hidden="true">
                     {monogram(group.name)}
                   </span>
-                  <span className="group-name">{group.name}</span>
+                  <span className={`group-name${[...group.name].length <= 8 ? ' short' : ''}`}>{group.name}</span>
                   <span className="group-summary">
                     <span className="visually-hidden">, </span>
                     {groupSummary(members)}
@@ -586,9 +600,9 @@ export function Sidebar(props: {
                           });
                         }}
                       >
-                        <span className="session-name">{s.name}</span>
+                        <span className={`session-name${[...s.name].length <= 8 ? ' short' : ''}`}>{s.name}</span>
                         <span className="agent-tag">{AGENT_TAG[s.kind]}</span>
-                        <span className={`badge attention-${s.status === 'running' ? s.attention : s.status}`}>{props.statusText(s)}</span>
+                        <span className={`badge attention-${s.status === 'running' ? s.attention : s.status}`} title={props.statusText(s)}>{props.statusText(s)}</span>
                       </button>
                       <div className="menu-anchor">
                         <button

@@ -372,6 +372,9 @@ describe('sessions: launch, stop, resume, remove', () => {
         ['Focus\u3164', /Use visible characters only/],
         ['x'.repeat(61), /At most 60 characters/],
         ['  ', /A group needs a name/],
+        ['Focus\u200D', /Use visible characters only/],
+        ['Focus\uFE0F', /Use visible characters only/],
+        ['Focus\u{E0041}', /Use visible characters only/],
       ];
       for (const [name, reason] of cases) {
         const res = await put([{ id: G, name: 'Focus' }, { id: 'g_01JH0000000000000000000001', name }]);
@@ -394,12 +397,24 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal((refused.body['error'] as { code: string }).code, 'invalid_group');
       assert.equal(h.coordinator.sessions.views().length, 0, 'nothing started');
       assert.equal((await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, newGroup: 'X', groupId: G })).status, 400, 'one or the other');
+      // Spaces of any kind collapse to one, on a PUT and on a launch; duplicates within one PUT are refused.
+      const three = await put([...h.coordinator.sessions.groups.groups, { id: 'g_01JH0000000000000000000004', name: 'A  B' }, { id: 'g_01JH0000000000000000000005', name: 'A B' }, { id: 'g_01JH0000000000000000000006', name: 'A\u00A0B' }]);
+      assert.equal(three.status, 422, 'three spellings of one name');
+      assert.equal((await put([...h.coordinator.sessions.groups.groups, { id: 'g_01JH0000000000000000000004', name: 'A \u3000 B' }])).status, 200);
+      assert.equal(h.coordinator.sessions.groups.groups.at(-1)!.name, 'A B', 'stored collapsed');
+      const spaced = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, newGroup: 'C\u00A0\u00A0D' });
+      assert.equal(spaced.status, 201, JSON.stringify(spaced.body));
+      assert.equal(h.coordinator.sessions.groups.groups.at(-1)!.name, 'C D');
+      const before2 = h.coordinator.sessions.groups.revision;
+      const reused = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, newGroup: 'c d' });
+      assert.equal(reused.status, 422, 'a launch into a taken name is refused before it starts');
+      assert.equal(h.coordinator.sessions.groups.revision, before2);
       const started = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, newGroup: ' Launched ' });
       assert.equal(started.status, 201, JSON.stringify(started.body));
       const made = h.coordinator.sessions.groups.groups.find((g) => g.name === 'Launched');
       assert.ok(made !== undefined);
       assert.equal(sessionOf(started).groupId, made.id);
-      assert.equal(h.coordinator.sessions.groups.revision, before.revision + 1);
+      assert.equal(h.coordinator.sessions.groups.revision, before2 + 1);
     } finally {
       await h.close();
     }

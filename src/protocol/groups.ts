@@ -6,7 +6,7 @@
  * `git rev-parse --path-format=absolute --git-common-dir`).
  */
 
-import { isInvisibleFormat, isRecord } from './json.ts';
+import { isRecord } from './json.ts';
 import { isGroupId } from './ids.ts';
 import { isSessionColour, type SessionColour } from './session.ts';
 
@@ -161,8 +161,9 @@ export function checkRevision(current: GroupModel, ifMatch: string | undefined):
  */
 function storedGroupName(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
-  const kept = [...raw.normalize('NFC')].filter((char) => checkGroupName(char === ' ' ? 'a' : char).ok || /\s/u.test(char));
-  const name = kept.join('').replace(/\s+/gu, ' ').trim();
+  let chars = [...normalGroupName(raw.replace(/[\p{Cc}\u2028\u2029]+/gu, ' '))];
+  for (let pass = 0; pass < 3; pass++) chars = chars.filter((_, i, all) => !refusedAt(all, i));
+  const name = normalGroupName(chars.join(''));
   const clipped = [...name].slice(0, GROUP_LIMITS.maxNameChars).join('').trim();
   return clipped === '' ? undefined : clipped;
 }
@@ -207,44 +208,101 @@ export function replaceGroupModel(current: GroupModel, next: GroupModel): GroupM
 /** What the dashboard says when there are as many custom groups as Hangar keeps. */
 export const GROUP_LIMIT_TEXT = `You have ${GROUP_LIMITS.maxGroups} groups, the most Hangar keeps. Delete one to add another.`;
 
-/**
- * Characters that show nothing, or look like a space, and are not needed to write any name: Hangul fillers, the
- * soft hyphen, invisible maths operators and the like. With the bidi and zero-width set (isInvisibleFormat), a
- * name can't hold them at all, so "Focus\u3164" can't pass for "Focus". ZWJ and ZWNJ stay: emoji and some
- * scripts need them.
- */
-const NAME_FILLERS = new Set([0x00ad, 0x034f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x180e, 0x2061, 0x2062, 0x2063, 0x2064, 0x3164, 0xffa0]);
+// Letters that render as nothing (Hangul fillers, the combining grapheme joiner, Khmer inherent vowels). The
+// general rule below refuses format characters (Cf) and controls; these are letters or marks it would let by.
+const NAME_FILLERS = new Set([0x034f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x3164, 0xffa0]);
+const ZWJ = 0x200d;
+const PICTOGRAPHIC = /^\p{Extended_Pictographic}$/u;
+const EMOJI = /^\p{Emoji}$/u;
+const MODIFIER = /^\p{Emoji_Modifier}$/u;
+const MARK = /^\p{M}$/u;
+const FORMAT = /^\p{Cf}$/u;
+const VARIATION = /^\p{Variation_Selector}$/u;
+const isTag = (code: number) => code >= 0xe0020 && code <= 0xe007f;
+const BLACK_FLAG = 0x1f3f4;
+// Runs of spaces of any kind (no-break, ideographic, en, em...) become one plain space.
+const SPACES = /\p{Zs}+/gu;
+const REFUSED = 'Use visible characters only: no control, invisible or direction-changing ones.';
 
-/** A name as stored and compared: NFC, trimmed. */
-export function normalGroupName(name: string): string {
-  return name.normalize('NFC').trim();
+/** The emoji a joiner or selector follows: the base before any skin-tone modifier or selector. */
+function baseBefore(chars: readonly string[], i: number): string | undefined {
+  let j = i - 1;
+  while (j >= 0 && (MODIFIER.test(chars[j]!) || VARIATION.test(chars[j]!))) j--;
+  return j >= 0 ? chars[j] : undefined;
 }
 
-/** The form names are compared in: NFC, lower case without a locale's special rules. */
-function foldGroupName(name: string): string {
-  return normalGroupName(name).toLocaleLowerCase('und');
+/**
+ * Whether the character at `i` of a name (already NFC with spaces collapsed) is one the name rule refuses.
+ * Refused: controls and line or paragraph separators; format characters (bidi controls and marks, zero-width
+ * space, word joiner, soft hyphen, invisible operators, BOM, tags...) except a joiner between two emoji, a
+ * non-joiner between two letters and the tags of a flag (U+1F3F4, tags, U+E007F); a variation selector not after an emoji; a combining mark at the
+ * start, after a space or after an emoji; and the fillers above.
+ */
+function refusedAt(chars: readonly string[], i: number): boolean {
+  const char = chars[i]!;
+  const code = char.codePointAt(0)!;
+  if (code < 0x20 || (code >= 0x7f && code < 0xa0) || code === 0x2028 || code === 0x2029 || NAME_FILLERS.has(code)) return true;
+  if (code >= 0xd800 && code <= 0xdfff) return true;
+  if (code === ZWJ) {
+    const before = baseBefore(chars, i);
+    const after = chars[i + 1];
+    return !(before !== undefined && PICTOGRAPHIC.test(before) && after !== undefined && PICTOGRAPHIC.test(after));
+  }
+  if (isTag(code)) {
+    let j = i;
+    while (j > 0 && isTag(chars[j - 1]!.codePointAt(0)!)) j--;
+    let k = i;
+    while (k + 1 < chars.length && isTag(chars[k + 1]!.codePointAt(0)!)) k++;
+    const run = chars.slice(j, k + 1).map((c) => c.codePointAt(0)!);
+    const flag = j > 0 && chars[j - 1]!.codePointAt(0) === BLACK_FLAG && run.length >= 2 && run.at(-1) === 0xe007f && run.slice(0, -1).every((c) => c !== 0xe007f);
+    return !flag;
+  }
+  // ZWNJ between two letters is part of writing Persian and several Indic scripts; groupNameKey ignores it.
+  if (code === 0x200c) return !(i > 0 && /^[\p{L}\p{M}]$/u.test(chars[i - 1]!) && i + 1 < chars.length && /^\p{L}$/u.test(chars[i + 1]!));
+  if (FORMAT.test(char)) return true;
+  if (VARIATION.test(char)) {
+    const before = baseBefore(chars, i);
+    return before === undefined || !EMOJI.test(before) || chars[i - 1] !== before;
+  }
+  if (MARK.test(char)) {
+    const before = chars[i - 1];
+    return before === undefined || before === ' ' || PICTOGRAPHIC.test(before);
+  }
+  return false;
+}
+
+/** A name as stored and compared: NFC, runs of spaces collapsed to one, trimmed. */
+export function normalGroupName(name: string): string {
+  return name.normalize('NFC').replace(SPACES, ' ').trim();
+}
+
+/**
+ * The form names are compared in, so lookalikes count as the same name: the stored form, lower case without a
+ * locale's special rules, with format characters, variation selectors and tags taken out.
+ */
+export function groupNameKey(name: string): string {
+  return [...normalGroupName(name).toLocaleLowerCase('und')].filter((c) => !FORMAT.test(c) && !VARIATION.test(c) && !isTag(c.codePointAt(0)!)).join('');
 }
 
 export type GroupNameCheck = { ok: true; name: string } | { ok: false; error: string };
 
 /**
  * The one rule for a group name, applied by the dashboard as you type and by the coordinator on every write:
- * NFC then trimmed; 1-60 characters counted as code points (what the counter shows); no control, bidi,
- * zero-width or filler characters; and unique among `others`, ignoring case.
+ * NFC, spaces collapsed, trimmed; 1-60 characters counted as code points (what the counter shows); none of the
+ * characters `refusedAt` refuses; and unique among `others` by groupNameKey (case and invisible differences ignored).
  */
 export function checkGroupName(raw: unknown, others: readonly { name: string }[] = []): GroupNameCheck {
   if (typeof raw !== 'string') return { ok: false, error: 'A group needs a name.' };
+  // Line breaks and tabs are refused before spaces are collapsed, so they never quietly become a space.
+  if (/[\p{Cc}\u2028\u2029]/u.test(raw)) return { ok: false, error: REFUSED };
   const name = normalGroupName(raw);
   if (name === '') return { ok: false, error: 'A group needs a name.' };
-  for (const char of name) {
-    const code = char.codePointAt(0)!;
-    if (code < 0x20 || (code >= 0x7f && code < 0xa0) || isInvisibleFormat(code) || NAME_FILLERS.has(code) || code === 0x2028 || code === 0x2029) {
-      return { ok: false, error: 'Use visible characters only: no control, invisible or direction-changing ones.' };
-    }
-  }
-  if ([...name].length > GROUP_LIMITS.maxNameChars) return { ok: false, error: `At most ${GROUP_LIMITS.maxNameChars} characters.` };
-  const folded = foldGroupName(name);
-  if (others.some((g) => foldGroupName(g.name) === folded)) return { ok: false, error: 'Another group has this name.' };
+  const chars = [...name];
+  if (chars.some((_, i) => refusedAt(chars, i))) return { ok: false, error: REFUSED };
+  if (groupNameKey(name) === '') return { ok: false, error: REFUSED };
+  if (chars.length > GROUP_LIMITS.maxNameChars) return { ok: false, error: `At most ${GROUP_LIMITS.maxNameChars} characters.` };
+  const key = groupNameKey(name);
+  if (others.some((g) => groupNameKey(g.name) === key)) return { ok: false, error: 'Another group has this name.' };
   return { ok: true, name };
 }
 

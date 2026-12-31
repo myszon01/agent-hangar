@@ -23,7 +23,7 @@ import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
 import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
 import { TERMINAL_SIZE, type AgentInfo, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
-import { GROUP_LIMIT_TEXT, GROUP_LIMITS, bucketKeyFor, checkGroupName, checkRevision, groupWriteError, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
+import { GROUP_LIMIT_TEXT, GROUP_LIMITS, bucketKeyFor, checkGroupName, checkRevision, groupNameKey, groupWriteError, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
 import { HOST_LIMITS, parseTailResult, type HostSessionInfo } from '../protocol/host.ts';
 import { makeId } from '../protocol/ids.ts';
 import { defaultSessionName, projectSessionView, type ConversationRef, type SessionRecord, type SessionView } from '../protocol/session.ts';
@@ -666,8 +666,8 @@ export class SessionManager {
   #groupForLaunch(name: string): string | undefined {
     const check = checkGroupName(name, this.#groups.groups);
     if (!check.ok) {
-      const folded = name.normalize('NFC').trim().toLocaleLowerCase('und');
-      return this.#groups.groups.find((g) => g.name.toLocaleLowerCase('und') === folded)?.id;
+      const key = groupNameKey(name);
+      return this.#groups.groups.find((g) => groupNameKey(g.name) === key)?.id;
     }
     if (this.#groups.groups.length >= GROUP_LIMITS.maxGroups) return undefined;
     const id = makeId('group', this.#now(), randomBytes(10));
