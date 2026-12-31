@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,7 +8,7 @@ import { after, afterEach, beforeEach, describe, it } from 'node:test';
 import { CredentialStore, LaunchCodes, controlProof } from '../../src/coordinator/auth.ts';
 import { EventLog } from '../../src/coordinator/events.ts';
 import { CoordinatorServer } from '../../src/coordinator/server.ts';
-import { HTTP_LIMITS } from '../../src/protocol/http.ts';
+import { HTTP_LIMITS, spaProofInput } from '../../src/protocol/http.ts';
 import { raw, sse } from './helpers.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'ah-coord-'));
@@ -199,6 +199,31 @@ describe('coordinator HTTP: launch codes and credentials', () => {
     assert.equal((await raw(port, { method: 'POST', path: '/api/auth/exchange', headers: { ...base, ...json }, body: '{"__proto__":{}}' })).status, 400);
     const big = JSON.stringify({ code: 'x'.repeat(HTTP_LIMITS.maxBodyBytes) });
     assert.equal((await raw(port, { method: 'POST', path: '/api/auth/exchange', headers: { ...base, ...json }, body: big })).status, 413);
+  });
+
+  it('proves itself to the dashboard with the credential hash, says nothing about unknown ones, and rate limits', async () => {
+    const cred = await credential();
+    const inner = createHash('sha256').update(cred).digest();
+    const id = createHash('sha256').update(inner.toString('hex')).digest('hex');
+    const ask = (body: unknown, headers: Record<string, string> = { Origin: origin() }) =>
+      raw(port, { method: 'POST', path: '/api/auth/verify', headers: { ...json, ...headers }, body: JSON.stringify(body) });
+    const nonce = randomBytes(24).toString('base64url');
+    const res = await ask({ id, nonce });
+    assert.equal(res.status, 200, res.body);
+    const expected = createHmac('sha256', inner).update(spaProofInput(id, nonce, port)).digest('hex');
+    assert.equal((res.json() as { proof: string }).proof, expected, 'keyed by the stored hash, bound to its own port');
+    assert.ok(!res.body.includes(cred) && !res.body.includes(inner.toString('hex')));
+    // An unknown credential: a proof as stable as a real one (no oracle), but not the real one's.
+    const unknown = createHash('sha256').update('nope').digest('hex');
+    const a = (await ask({ id: unknown, nonce })).json() as { proof: string };
+    const b = (await ask({ id: unknown, nonce })).json() as { proof: string };
+    assert.equal(a.proof, b.proof);
+    assert.notEqual(a.proof, expected);
+    assert.equal((await ask({ id, nonce }, {})).status, 403, 'only from the dashboard origin');
+    assert.equal((await ask({ id: 'x', nonce })).status, 400);
+    let limited = false;
+    for (let i = 0; i < 150 && !limited; i++) limited = (await ask({ id, nonce })).status === 429;
+    assert.ok(limited, 'rate limited');
   });
 
   it('a credential opens the dashboard routes', async () => {

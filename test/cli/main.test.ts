@@ -50,6 +50,9 @@ describe('agent-hangar CLI', () => {
       assert.equal(await runAsync(argv, { out: (t) => (out += t), err: () => {} }), 0, argv.join(' '));
       assert.equal(out, HELP);
     }
+    let err = '';
+    assert.equal(await runAsync(['status', '--help'], { out: () => {}, err: (t) => (err += t) }), 2, 'an unknown command errors, --help or not');
+    assert.match(err, /not in this build yet/);
     for (const command of ['status', 'doctor']) {
       const result = capture([command]);
       assert.equal(result.code, 2);

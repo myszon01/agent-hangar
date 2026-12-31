@@ -141,10 +141,12 @@ async function stop(paths: HangarPaths, io: Io, logout: boolean): Promise<number
   return 0;
 }
 
+const KNOWN_COMMANDS = new Set(['start', 'open', 'stop', 'paths', 'host', 'help']);
+
 /** Commands that run until stopped. Everything else is synchronous (`run`). */
 export async function runAsync(argv: readonly string[], io: Io): Promise<number> {
   // `<command> --help` (or -h) prints the help, whatever the command.
-  if (argv.length > 1 && (argv.includes('--help') || argv.includes('-h'))) {
+  if (argv.length > 1 && KNOWN_COMMANDS.has(argv[0]!) && (argv.includes('--help') || argv.includes('-h'))) {
     io.out(HELP);
     return 0;
   }

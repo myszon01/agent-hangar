@@ -14,10 +14,35 @@
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
-import { CONTROL_LIMITS, HTTP_LIMITS, controlProofInput, type ControlRole } from '../protocol/http.ts';
+import { CONTROL_LIMITS, HTTP_LIMITS, controlProofInput, spaProofInput, type ControlRole } from '../protocol/http.ts';
 import { isIsoTime, isRecord, parseJsonStrict } from '../protocol/json.ts';
 import { isSessionId } from '../protocol/ids.ts';
 import { hookProofInput } from '../protocol/events.ts';
+
+/** Keys the answers to challenges about credentials or sessions that don't exist; new on every start. */
+const DUMMY_PROOF_KEY = randomBytes(32);
+
+/**
+ * At most this many challenge answers (dashboard and hook) per second: each costs an HMAC per stored credential,
+ * and nothing legitimate asks more than a few times a second.
+ */
+export class ChallengeRate {
+  readonly #perSecond: number;
+  readonly #now: () => number;
+  #window = 0;
+  #count = 0;
+
+  constructor(perSecond = 100, now: () => number = Date.now) {
+    this.#perSecond = perSecond;
+    this.#now = now;
+  }
+
+  take(): boolean {
+    const window = Math.floor(this.#now() / 1000);
+    if (window !== this.#window) [this.#window, this.#count] = [window, 0];
+    return ++this.#count <= this.#perSecond;
+  }
+}
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const base64url = (bytes: Buffer) => bytes.toString('base64url');
@@ -163,6 +188,20 @@ export class CredentialStore {
   isValid(credential: string): boolean {
     const stored = this.#credentials.get(sha256(credential));
     return stored !== undefined && !this.#expired(stored);
+  }
+
+  /**
+   * The answer to the dashboard's server check (section 5.6). `id` names a credential by the hash of its stored
+   * hash. For an unknown or expired one the answer is keyed by this process's secret instead: as stable as a real
+   * one for the same input, so it doesn't reveal which credentials exist.
+   */
+  proof(id: string, nonce: string, port: number): string {
+    const input = spaProofInput(id, nonce, port);
+    for (const stored of this.#credentials.values()) {
+      if (this.#expired(stored) || sha256(stored.hash) !== id) continue;
+      return createHmac('sha256', Buffer.from(stored.hash, 'hex')).update(input).digest('hex');
+    }
+    return createHmac('sha256', DUMMY_PROOF_KEY).update(input).digest('hex');
   }
 
   /** Runs `listener` after credentials are revoked (open streams then close). */
@@ -325,13 +364,15 @@ export class HookTokens {
   }
 
   /**
-   * The answer to a hook's challenge (section 5.5), keyed by the token's hash. For a session with no token the
-   * answer is random, so the route reveals nothing and a hook that hears it sends nothing.
+   * The answer to a hook's challenge (section 5.5), keyed by the token's hash. For a session with no token it is
+   * keyed by this process's secret, so the route reveals nothing and a hook that hears it sends nothing.
    */
   proof(sessionId: string, nonce: string, port: number): string {
     const stored = this.#hashes.get(sessionId);
-    const key = stored === undefined ? randomBytes(32) : Buffer.from(stored, 'hex');
-    return createHmac('sha256', key).update(hookProofInput(sessionId, nonce, port)).digest('hex');
+    const input = hookProofInput(sessionId, nonce, port);
+    // No token: an answer as stable as a real one, so asking twice doesn't tell which sessions have one.
+    if (stored === undefined) return createHmac('sha256', DUMMY_PROOF_KEY).update(`hook\0${input}`).digest('hex');
+    return createHmac('sha256', Buffer.from(stored, 'hex')).update(input).digest('hex');
   }
 
   #persist(): void {

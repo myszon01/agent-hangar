@@ -8,6 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -81,6 +82,23 @@ async function watch(page: Page): Promise<{ violations: () => Promise<string[]>;
     document.addEventListener('securitypolicyviolation', (e: SecurityPolicyViolationEvent) => w.__violations.push(`${e.violatedDirective}: ${e.blockedURI || e.sample}`));
   });
   return { violations: () => page.evaluate(() => (window as unknown as { __violations: string[] }).__violations), errors };
+}
+
+/** A coordinator of its own (state under `dir`), for tests that stop and restart one. */
+async function ownCoordinator(dir: { state: string; runtime: string; config: string }): Promise<RunningCoordinator> {
+  const fake = fakeAdapters();
+  const connect = defaultHostConnector(dir, { version: '0.0.0', log: () => {}, distRoot: SRC });
+  return startCoordinator(dir, {
+    version: '0.0.0',
+    log: () => {},
+    flags: { bind: { port: 0 } },
+    adapters: fake.adapters,
+    hostConnector: async (o) => {
+      const host = await connect(o);
+      hostPids.add(host.info.pid);
+      return host;
+    },
+  });
 }
 
 const terminalText = (page: Page) => page.locator('[data-testid="terminal"] .xterm-rows').innerText();
@@ -171,6 +189,57 @@ describe('dashboard (browser)', () => {
     assert.deepEqual(await violations(), [], 'no CSP violations');
     assert.deepEqual(errors, [], 'no page errors');
     await context.close();
+  });
+
+  it('an open tab never sends its credential to a squatter on the old port after Hangar restarts elsewhere', async () => {
+    const dir = { state: path.join(root, 's2'), runtime: path.join(root, 'r2'), config: path.join(root, 'c2') };
+    const first = await ownCoordinator(dir);
+    const link = await openDashboard(dir, (await findCoordinator(dir))!, { print: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto(link.codeUrl!);
+    await page.getByRole('button', { name: 'New session' }).waitFor();
+    const credential = await page.evaluate(() => sessionStorage.getItem('agent-hangar.credential'));
+    assert.ok(credential !== null && credential.length === 43);
+    const oldPort = first.port;
+    await first.close();
+
+    // Something else takes the port; it answers everything, like a dev server would.
+    const seen: { url: string; authorization?: string; body: string }[] = [];
+    const squatter = createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', () => {
+        seen.push({ url: req.url ?? '', ...(req.headers.authorization !== undefined && { authorization: req.headers.authorization }), body });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ proof: 'ab'.repeat(32), sessions: [] }));
+      });
+    });
+    squatter.on('upgrade', (req, socket) => {
+      seen.push({ url: `upgrade ${req.url ?? ''}`, body: '' });
+      socket.destroy();
+    });
+    await new Promise<void>((r) => squatter.listen(oldPort, '127.0.0.1', r));
+    const second = await ownCoordinator(dir);
+    try {
+      assert.notEqual(second.port, oldPort);
+      await page.getByRole('alert').filter({ hasText: 'Something other than Hangar is answering' }).waitFor({ timeout: 15_000 });
+      // A user action while the impostor answers sends nothing either.
+      await page.getByRole('button', { name: 'New session' }).click();
+      await page.getByLabel(/^Folder/).fill(work);
+      await page.getByRole('button', { name: 'Start session' }).click();
+      await new Promise((r) => setTimeout(r, 1500));
+      assert.ok(seen.length > 0, 'the tab did talk to the squatter');
+      for (const r of seen) {
+        assert.equal(r.authorization, undefined, `no credential in ${r.url}`);
+        assert.ok(!r.body.includes(credential), `no credential in the body of ${r.url}`);
+        assert.ok(r.url === '/api/auth/verify' || r.url.startsWith('/api/auth/verify'), `only the check reached it: ${r.url}`);
+      }
+    } finally {
+      await context.close();
+      squatter.close();
+      await second.close();
+    }
   });
 
   it('is usable at 390x844: panes stack, nothing scrolls sideways, and the PTY keeps a usable size', async () => {

@@ -44,18 +44,20 @@ type Phase = 'signing-in' | 'signed-out' | 'ready';
 export function App() {
   const [phase, setPhase] = useState<Phase>('signing-in');
   const [state, setState] = useState<DashboardState | undefined>();
-  const [selected, setSelectedState] = useState<string | undefined>(() => sessionStorage.getItem(SELECTED_KEY) ?? undefined);
+  // The selection is kept per origin (localStorage), so a new tab opens where you were. It is only a session ID,
+  // used as a lookup key and never rendered or trusted: an unknown one selects nothing.
+  const [selected, setSelectedState] = useState<string | undefined>(() => localStorage.getItem(SELECTED_KEY) ?? undefined);
   const setSelected = useCallback((id: string | undefined) => {
     setSelectedState(id);
-    if (id === undefined) sessionStorage.removeItem(SELECTED_KEY);
-    else sessionStorage.setItem(SELECTED_KEY, id);
+    if (id === undefined) localStorage.removeItem(SELECTED_KEY);
+    else localStorage.setItem(SELECTED_KEY, id);
   }, []);
   // The session whose terminal is open: it stays on screen (last output) after the session ends.
   const [shown, setShown] = useState<string | undefined>();
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [error, setError] = useState<string | undefined>();
   const [launching, setLaunching] = useState(false);
-  const [connected, setConnected] = useState(true);
+  const [connection, setConnection] = useState<'ok' | 'lost' | 'impostor'>('ok');
 
   const refresh = useCallback(async () => {
     try {
@@ -80,8 +82,9 @@ export function App() {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stop = followEvents(
       (type) => {
-        if (type === 'disconnected') return setConnected(false);
-        if (type === 'connected') setConnected(true);
+        if (type === 'disconnected') return setConnection('lost');
+        if (type === 'impostor') return setConnection('impostor');
+        if (type === 'connected') setConnection('ok');
         clearTimeout(timer);
         timer = setTimeout(() => void refresh(), 50);
       },
@@ -172,9 +175,16 @@ export function App() {
       </aside>
 
       <main className="main">
-        {!connected && (
+        {connection === 'lost' && (
           <div className="error" role="alert">
-            Lost connection to Hangar. What you see may be out of date. Is it still running? (`agent-hangar start` starts it again; this tab reconnects by itself.)
+            Lost connection to Hangar; what you see may be out of date. This tab reconnects if Hangar comes back at this address ({location.host}). If it
+            restarted on another one, run <code>agent-hangar open</code>.
+          </div>
+        )}
+        {connection === 'impostor' && (
+          <div className="error" role="alert">
+            Something other than Hangar is answering at {location.host}, so this tab is sending it nothing. Hangar has probably moved to another address:
+            run <code>agent-hangar open</code>.
           </div>
         )}
         {error !== undefined && (
@@ -207,9 +217,16 @@ export function App() {
                 </button>
               )}
               {!running && confirmRemove && (
-                <span className="confirm" role="group" aria-label="Confirm removal">
+                <span
+                  className="confirm"
+                  role="group"
+                  aria-label="Confirm removal"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setConfirmRemove(false);
+                  }}
+                >
                   Remove this session and its inbox items?
-                  <button type="button" className="danger" onClick={() => void run(async () => {
+                  <button type="button" className="danger" autoFocus onClick={() => void run(async () => {
                     await api('DELETE', `/api/sessions/${current.id}`);
                     setConfirmRemove(false);
                     setSelected(undefined);

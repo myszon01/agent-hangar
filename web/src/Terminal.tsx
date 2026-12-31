@@ -16,7 +16,7 @@ import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
 import { TERMINAL_CLOSE, TERMINAL_LIMITS, chunkInput, decodeOutputFrame, type TerminalServerMessage } from '../../src/protocol/terminal.ts';
 import { TERMINAL_SUBPROTOCOL } from '../../src/protocol/version.ts';
-import { currentCredential } from './api.ts';
+import { currentCredential, ensureServer, resetServerCheck } from './api.ts';
 
 type Status = 'connecting' | 'live' | 'exited' | 'closed' | 'reconnecting';
 
@@ -89,7 +89,18 @@ export function Terminal({ sessionId }: { sessionId: string }) {
       send({ type: 'resize', cols, rows });
     };
 
-    const connect = () => {
+    const connect = async () => {
+      // The credential goes in the first frame: only to a server that has just proven it is Hangar.
+      try {
+        await ensureServer();
+      } catch {
+        if (!disposed) {
+          setStatus((s) => (s === 'exited' ? s : 'reconnecting'));
+          retry = setTimeout(() => void connect(), 2000);
+        }
+        return;
+      }
+      if (disposed) return;
       const url = new URL(`/api/sessions/${encodeURIComponent(sessionId)}/terminal`, location.href);
       url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
       if (offset !== null) url.searchParams.set('offset', String(offset));
@@ -137,7 +148,10 @@ export function Terminal({ sessionId }: { sessionId: string }) {
         if (disposed || ws !== socket) return;
         const again = event.code === TERMINAL_CLOSE.restart || event.code === TERMINAL_CLOSE.tryAgain || event.code === 1006;
         setStatus((s) => (s === 'exited' ? s : again ? 'reconnecting' : 'closed'));
-        if (again) retry = setTimeout(connect, 1000);
+        if (again) {
+          resetServerCheck();
+          retry = setTimeout(() => void connect(), 1000);
+        }
       };
     };
 
@@ -146,7 +160,7 @@ export function Terminal({ sessionId }: { sessionId: string }) {
     });
     const observer = new ResizeObserver(() => sendSize());
     observer.observe(element);
-    connect();
+    void connect();
     term.focus();
 
     return () => {

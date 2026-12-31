@@ -28,6 +28,7 @@ import {
   parseChallengeRequest,
   parseExchangeRequest,
   parseLaunchCodeRequest,
+  parseSpaChallenge,
   parseStopRequest,
   type HealthResponse,
 } from '../protocol/http.ts';
@@ -36,7 +37,7 @@ import { TERMINAL_SUBPROTOCOL } from '../protocol/version.ts';
 import { CREDENTIAL_PATTERN, TERMINAL_CLOSE, parseResumeOffset, parseTerminalAuthFrame } from '../protocol/terminal.ts';
 import { TerminalHub } from './terminal.ts';
 import { defaultWebRoot, serveStatic } from './static.ts';
-import { ControlChallenges, type CredentialStore, type HookTokens, type LaunchCodes } from './auth.ts';
+import { ChallengeRate, ControlChallenges, type CredentialStore, type HookTokens, type LaunchCodes } from './auth.ts';
 import type { EventLog } from './events.ts';
 import { InboxError, type InboxManager } from './inbox.ts';
 import { parseResolveRequest } from '../protocol/inbox.ts';
@@ -177,6 +178,7 @@ export class CoordinatorServer {
   /** Authenticated terminal sockets and the credential each used, so a revoke closes them. */
   readonly #sockets = new Map<WebSocket, string>();
   #unauthenticated = 0;
+  readonly #challengeRate = new ChallengeRate();
   readonly #credentialCheck: ReturnType<typeof setInterval>;
 
   constructor(options: CoordinatorServerOptions) {
@@ -273,6 +275,14 @@ export class CoordinatorServer {
       }
       case 'POST /api/auth/challenge':
         return this.#challenge(req, res);
+      case 'POST /api/auth/verify': {
+        // The SPA asks before it sends its credential anywhere (section 5.6); unauthenticated by design.
+        this.#requireOwnOrigin(req);
+        const challenge = parseSpaChallenge(await readJsonBody(req));
+        if (challenge === undefined) throw new HttpError(400, 'bad_request', 'expected {id, nonce}');
+        if (!this.#challengeRate.take()) throw new HttpError(429, 'too_many_requests', 'too many challenges; try again shortly');
+        return sendJson(res, 200, { proof: this.#options.credentials.proof(challenge.id, challenge.nonce, this.#port) });
+      }
       case 'POST /api/auth/launch-code':
         return this.#launchCode(req, res);
       case 'POST /api/auth/exchange':
@@ -427,6 +437,7 @@ export class CoordinatorServer {
       // notify asks first and sends its token only if the answer proves this is its coordinator.
       const challenge = parseHookChallenge(await readJsonBody(req));
       if (challenge === undefined || this.#options.hookTokens === undefined) throw new HttpError(400, 'bad_request', 'expected {nonce}');
+      if (!this.#challengeRate.take()) throw new HttpError(429, 'too_many_requests', 'too many challenges; try again shortly');
       return sendJson(res, 200, { proof: this.#options.hookTokens.proof(id, challenge.nonce, this.#port) });
     }
     const token = bearerToken(req.headers.authorization, CREDENTIAL_PATTERN);

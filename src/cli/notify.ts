@@ -84,12 +84,25 @@ async function verify(origin: string, target: NotifyTarget, signal: AbortSignal)
     redirect: 'error',
     signal,
   });
-  if (res.status !== 200) {
+  if (res.status !== 200 || res.body === null) {
     await res.body?.cancel();
     return false;
   }
-  const text = await res.text();
-  if (text.length > 1024) return false;
+  // Read at most 1 KiB: a listener that streams forever or sends a huge body gets nothing more from us.
+  const reader = res.body.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > 1024) {
+      await reader.cancel();
+      return false;
+    }
+    parts.push(value);
+  }
+  const text = Buffer.concat(parts).toString('utf8');
   let proof: unknown;
   try {
     proof = (JSON.parse(text) as { proof?: unknown }).proof;
@@ -172,8 +185,10 @@ export async function runNotify(argv: readonly string[], io: NotifyIo): Promise<
     const text = argv.length > 1 ? argv[argv.length - 1]! : await readStdin(io.stdin, NOTIFY_LIMITS.stdinMs);
     const body = encodeHookIngress(event.agent, event.event, parsePayload(text));
     const signal = AbortSignal.timeout(Math.max(50, NOTIFY_LIMITS.totalMs - (Date.now() - started)));
-    for (const origin of target.origins) {
-      const proven = await verify(origin, target, signal).catch(() => false);
+    for (const [index, origin] of target.origins.entries()) {
+      // Each candidate gets its share of what is left for its challenge, so one that stalls can't use it all.
+      const share = Math.max(50, Math.floor((NOTIFY_LIMITS.totalMs - (Date.now() - started)) / (target.origins.length - index + 1)));
+      const proven = await verify(origin, target, AbortSignal.any([signal, AbortSignal.timeout(share)])).catch(() => false);
       if (!proven) {
         io.debug(`notify: ${origin} is not this session's coordinator; nothing sent`);
         continue;

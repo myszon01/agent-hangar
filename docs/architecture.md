@@ -515,6 +515,18 @@ exist.
 
 ### 5.6 Dashboard authentication
 
+**The dashboard proves the server before it sends its credential.** An open tab keeps its origin
+(`http://127.0.0.1:4317`) while Hangar may have moved to another port and something else bound this one. So before
+any authorized request, the SSE stream and each terminal socket, and again after any dropped connection, the SPA
+sends `POST /api/auth/verify {id, nonce}` without its credential, where
+`id = hex(SHA-256(hex(SHA-256(credential))))`, and checks `proof = HMAC(SHA-256(credential),
+"agent-hangar/spa/v1" ‖ id ‖ nonce ‖ port)` with WebCrypto (`spaProofInput` in `src/protocol/http.ts`). The
+coordinator keeps exactly that inner hash, so it can answer; a squatter has only a hash of it. For an unknown id
+the answer is keyed by a per-process secret, as stable as a real one, so the route doesn't tell which credentials
+exist. The hook challenge ([5.5](#55-hook-ingress)) is the same idea; both are rate limited (100 answers a
+second, then 429). A tab that meets an impostor sends it nothing and says Hangar has probably moved
+(`agent-hangar open`).
+
 There is **no ambient credential**. Browsers don't isolate cookies by port, and `SameSite` ignores ports, so a
 cookie set by `127.0.0.1:4317` would also be sent to every other server on `127.0.0.1:*`: another user's server,
 or an agent's own dev server. Any of them could replay it with a forged `Origin`. So:
@@ -1320,6 +1332,8 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | "1 new ↑" in the inbox when items arrive above the fold | 8 |
 | Install from a git URL (`npm install -g git+https://…#<sha>`) fails in npm's git-dependency prepare step (ENOTDIR), leaving a dangling global link (client acceptance B). Unsupported until then; try-it says so. Look at `prepack` and `files` first | 10 (packaging) |
 | A "Lost connection to Hangar" banner | Done in 5 (a minimal one when the event stream drops; reconnecting with resync is 6) |
+| **Restart fresh** for a crashed session (a new conversation in the same folder, [4.3](#43-close-stop-resume)) | 8 (Resume is in 5) |
+| **Hide from sidebar** for ended sessions | 8 |
 
 ### Follow-ups from the design review (2026-12-30)
 

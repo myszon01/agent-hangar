@@ -125,7 +125,9 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    section 7.) Click **Resume** to continue the same Claude Code conversation, or **Close & remove** and then
    **Remove** to remove it with its inbox items.
 8. **Stop Hangar**: press Ctrl+C in the first terminal (or close it), or run `agent-hangar stop`. An open
-   dashboard tab then says **Lost connection to Hangar**, and reconnects by itself when Hangar starts again. Sessions you didn't stop keep
+   dashboard tab then says **Lost connection to Hangar**. It reconnects by itself if Hangar comes back at the same
+   address; if Hangar restarted on another port, run `agent-hangar open`. A tab never sends its sign-in to a
+   program that can't prove it is Hangar, and says so if one answers in Hangar's place. Sessions you didn't stop keep
    running in the background, and `agent-hangar start` picks them up again.
 
 ## 5. What Hangar writes, and how to remove everything
