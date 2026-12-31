@@ -79,7 +79,7 @@ describe('the coordinator', () => {
     const coordinator = await startCoordinator(fresh(), { version: '0', log: (l) => lines.push(l), flags: { bind: { port: taken } } });
     try {
       assert.notEqual(coordinator.port, taken);
-      assert.match(lines.join('\n'), /is taken/);
+      assert.match(lines.join('\n'), /is in use by another program/);
     } finally {
       await coordinator.close();
       blocker.close();

@@ -17,6 +17,7 @@ import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import { CONTROL_LIMITS, HTTP_LIMITS, controlProofInput, type ControlRole } from '../protocol/http.ts';
 import { isIsoTime, isRecord, parseJsonStrict } from '../protocol/json.ts';
 import { isSessionId } from '../protocol/ids.ts';
+import { hookProofInput } from '../protocol/events.ts';
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const base64url = (bytes: Buffer) => bytes.toString('base64url');
@@ -321,6 +322,16 @@ export class HookTokens {
 
   revoke(sessionId: string): void {
     if (this.#hashes.delete(sessionId)) this.#persist();
+  }
+
+  /**
+   * The answer to a hook's challenge (section 5.5), keyed by the token's hash. For a session with no token the
+   * answer is random, so the route reveals nothing and a hook that hears it sends nothing.
+   */
+  proof(sessionId: string, nonce: string, port: number): string {
+    const stored = this.#hashes.get(sessionId);
+    const key = stored === undefined ? randomBytes(32) : Buffer.from(stored, 'hex');
+    return createHmac('sha256', key).update(hookProofInput(sessionId, nonce, port)).digest('hex');
   }
 
   #persist(): void {

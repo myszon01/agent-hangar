@@ -8,6 +8,9 @@ export const TERMINAL_LIMITS = {
   maxCols: 500,
   minRows: 1,
   maxRows: 200,
+  /** The PTY is never sized below this: a viewer narrower than it (a phone) scrolls instead of squeezing it. */
+  usableCols: 40,
+  usableRows: 10,
   maxInputBytes: 8192,
   /** Upper bound on the raw text frame, checked before JSON.parse. */
   maxFrameChars: 8192 * 6 + 64,

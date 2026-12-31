@@ -20,7 +20,8 @@ describe('projectSessionView', () => {
     const view = projectSessionView(record, 'idle', 'auto:git:/home/u/app/.git');
     assert.deepEqual(Object.keys(view).sort(), [...SESSION_VIEW_FIELDS].sort());
     const json = JSON.stringify(view);
-    for (const secret of ['h_01JH', 'p1', '0b1c2d3e', 'SIGTERM', 'bucketKey', 'hostTarget', 'conversationRef']) {
+    assert.equal(view.exitSignal, 'SIGTERM', 'the signal is shown (section 4.3)');
+    for (const secret of ['h_01JH', 'p1', '0b1c2d3e', 'bucketKey', 'hostTarget', 'conversationRef']) {
       assert.ok(!json.includes(secret), `view leaks ${secret}`);
     }
   });

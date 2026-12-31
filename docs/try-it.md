@@ -84,31 +84,40 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    dashboard. Leave this terminal open: Hangar logs here.
    *If no browser opens* (common with Snap or Flatpak browsers on Linux): in a second terminal run
    `agent-hangar open --print` and open the printed link within 60 seconds.
-   *If port 4317 is taken*: `agent-hangar start --port 4400`.
-2. **Launch Claude Code**: click **New session**, paste the throwaway folder's full path into **Folder**, type a
-   name like `trial`, and click **Start**. You should see Claude Code start in the terminal pane, and the session
+   *If port 4317 is taken* by another program, Hangar says so (`WARNING: port 4317 is in use by another
+   program…`) and listens on a different port; the address it prints is the one to use. Sessions follow it.
+   To pick the port yourself: `agent-hangar start --port 4400`.
+2. **Launch Claude Code**: click **New session**, type the throwaway folder's path into **Folder** (the full path,
+   or `~/hangar-trial`), type a name like `trial`, and click **Start session** (Esc cancels). You should see Claude Code start in the terminal pane, and the session
    in the left sidebar. It shows **Idle** once Claude Code is ready (that is its first hook arriving).
-   *If it says the folder is refused*: use the full path, not `~`. On Windows, use a drive path such as
-   `C:\...`, not a network share.
-   *If the status stays Unknown*: the hooks aren't reaching Hangar. Keep going, and mention it in your report.
+   *If it says the folder is refused*: check the path exists. On Windows, use a drive path such as `C:\...`, not a
+   network share.
+   *If it says* **Not hearing from this agent** (and the status is **? Status unknown**): the hooks aren't
+   reaching Hangar. The terminal still works; keep going, and mention it in your report.
 3. **Ask for something that needs permission**: click the terminal and type
    `Create a file called hello.txt containing hi`, then Enter. When Claude Code asks for permission, you should
    see within a second or two:
-   - the session shows **Needs you** (amber) in the sidebar;
+   - the session shows **◆ Needs you** (amber) in the sidebar;
    - an item in the **Inbox** on the right: "Claude needs your permission…".
 4. **Approve it in the terminal**: answer Claude Code's own prompt in the terminal pane, choosing yes. Claude
    Code carries on and creates the file. When its turn ends, the item leaves the Inbox and **Ready for review**
-   shows "Claude Code finished its turn". Click **Done**, or click the session in the sidebar.
+   shows "Claude Code finished its turn". Click **Review**, or click the running session in the sidebar.
    *Not yet*: approving or denying from the Inbox itself. In this build you answer in the terminal; the Inbox
-   only tells you that something is waiting. **Dismiss** removes an item without answering it.
+   only tells you that something is waiting. **Dismiss** removes an item without answering it (the session then
+   shows **○ Idle**: Claude Code is still waiting in the terminal).
+   *Keyboard*: while the terminal has focus, every key goes to Claude Code, Tab and Esc included. Press **F6** to
+   leave the terminal (focus moves to **Stop**); **Shift+F6** goes to the sidebar.
 5. **Deny one**: ask `Delete hello.txt`. When the permission prompt appears, choose no in the terminal. You should
    see the Inbox item appear, then clear when the turn ends.
 6. **Close and reopen the tab**: close the dashboard tab, then run `agent-hangar open` in a second terminal. You
-   should see the same session, still running. Click it, and its terminal history is replayed. (Closing every dashboard tab
-   signs you out on purpose: `agent-hangar open` signs you back in.)
-7. **Stop it**: select the session and click **Stop**. It shows **Exited**. Click **Resume** to continue the same
-   Claude Code conversation, or **Close & remove** to remove it.
-8. **Stop Hangar**: press Ctrl+C in the first terminal, or run `agent-hangar stop`. Sessions you didn't stop keep
+   should see the same session, still running and still selected, with its terminal history replayed. (Closing
+   every dashboard tab signs you out on purpose: `agent-hangar open` signs you back in. With
+   `agent-hangar open --print`, paste the link into any tab, including one that says it is not signed in.)
+7. **Stop it**: select the session and click **Stop**. It shows **■ Exited**, and its last output stays on screen
+   until you select another session. (After a reload or for a crashed session there is no saved output yet: see
+   section 7.) Click **Resume** to continue the same Claude Code conversation, or **Close & remove** and then
+   **Remove** to remove it with its inbox items.
+8. **Stop Hangar**: press Ctrl+C in the first terminal (or close it), or run `agent-hangar stop`. Sessions you didn't stop keep
    running in the background, and `agent-hangar start` picks them up again.
 
 ## 5. What Hangar writes, and how to remove everything
@@ -119,7 +128,7 @@ Hangar writes only into its own folders:
 |---|---|---|---|
 | State, logs, tokens | `~/Library/Application Support/agent-hangar` | `~/.local/state/agent-hangar` | `%LOCALAPPDATA%\agent-hangar` |
 | Settings (not used yet) | same folder | `~/.config/agent-hangar` | `%APPDATA%\agent-hangar` |
-| Runtime (sockets, launch pages) | inside the state folder | `$XDG_RUNTIME_DIR/agent-hangar` | inside the state folder |
+| Runtime (sockets, launch pages) | inside the state folder | `$XDG_RUNTIME_DIR/agent-hangar`, or `run` in the state folder when `XDG_RUNTIME_DIR` is unset | inside the state folder |
 
 Each Claude Code session gets its own settings file inside the state folder, passed with `--settings`. Hangar
 does **not** change your `~/.claude` settings or your project. The only files in the trial folder are the ones
@@ -152,8 +161,9 @@ collect this for you, comes in step 10.)
 - Only Claude Code. Others arrive in step 7.
 - You answer permission prompts in the terminal, not in the Inbox (deciding from Hangar is planned for v0.2).
 - Not yet: renaming sessions or moving them between groups in the UI, the command palette, settings and themes.
-- If you restart Hangar and it comes up on a different port (for example with `--port`), sessions that kept
-  running stop reporting to the inbox until you stop and resume them.
+- No saved history after a session ends: you see its last output only if its terminal was open when it ended
+  (a full log and **Open full log** come in step 8).
+- Every command has `--help`. `agent-hangar status` and `doctor` aren't in this build (step 10).
 - On Windows, Claude Code's hooks have been tested only with recorded payloads, not with a live login. If the
   session stays **Unknown** on Windows, that is the likely cause; please report it. Paths containing `$` or a
   backtick are refused for now.

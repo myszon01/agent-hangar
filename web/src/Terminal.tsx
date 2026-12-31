@@ -4,6 +4,9 @@
  *   reconnect resumes exactly where it left off (`?offset=`).
  * - Input is split into frames of at most 8 KiB (never inside a bracketed-paste marker).
  * - Links open only for http(s), after showing the target, with noopener (L6).
+ * - Every key goes to the agent (Tab and Esc included), except F6, which leaves the terminal (Shift+F6 goes back
+ *   to the sidebar): the keyboard is never trapped.
+ * - It never asks for less than TERMINAL_LIMITS.usable*: a narrow window scrolls the terminal instead.
  */
 import { FitAddon } from '@xterm/addon-fit';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
@@ -11,7 +14,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links';
 import { Terminal as XTerm } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
-import { TERMINAL_CLOSE, chunkInput, decodeOutputFrame, type TerminalServerMessage } from '../../src/protocol/terminal.ts';
+import { TERMINAL_CLOSE, TERMINAL_LIMITS, chunkInput, decodeOutputFrame, type TerminalServerMessage } from '../../src/protocol/terminal.ts';
 import { TERMINAL_SUBPROTOCOL } from '../../src/protocol/version.ts';
 import { currentCredential } from './api.ts';
 
@@ -59,6 +62,15 @@ export function Terminal({ sessionId }: { sessionId: string }) {
     term.unicode.activeVersion = '11';
     term.loadAddon(new WebLinksAddon(openLink));
     withStyleNonce(() => term.open(element));
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.key !== 'F6') return true;
+      if (event.type === 'keydown') {
+        event.preventDefault();
+        const target = event.shiftKey ? document.querySelector<HTMLElement>('.sidebar button') : document.querySelector<HTMLElement>('.session-head button');
+        target?.focus();
+      }
+      return false;
+    });
 
     let ws: WebSocket | undefined;
     let offset: number | null = null;
@@ -69,8 +81,12 @@ export function Terminal({ sessionId }: { sessionId: string }) {
       if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
     };
     const sendSize = () => {
-      fit.fit();
-      send({ type: 'resize', cols: term.cols, rows: term.rows });
+      const proposed = fit.proposeDimensions();
+      if (proposed === undefined || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows)) return;
+      const cols = Math.max(proposed.cols, TERMINAL_LIMITS.usableCols);
+      const rows = Math.max(proposed.rows, TERMINAL_LIMITS.usableRows);
+      if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows);
+      send({ type: 'resize', cols, rows });
     };
 
     const connect = () => {
@@ -146,6 +162,7 @@ export function Terminal({ sessionId }: { sessionId: string }) {
   return (
     <div className="terminal-pane">
       <div className="terminal-status" role="status">
+        <span className="terminal-hint">F6 leaves the terminal</span>
         {status === 'live' && 'Connected'}
         {status === 'connecting' && 'Connecting…'}
         {status === 'reconnecting' && 'Reconnecting…'}

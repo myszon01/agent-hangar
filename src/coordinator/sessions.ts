@@ -14,7 +14,7 @@
  */
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { constants as osConstants } from 'node:os';
+import { constants as osConstants, homedir } from 'node:os';
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -107,7 +107,15 @@ export function isRefusedWindowsCwd(cwd: string, platform: NodeJS.Platform = pro
   return platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(cwd);
 }
 
-function canonicalDirectory(cwd: string): string {
+/** `~` and `~/x` (or `~\\x`) are the user's home; `~other` is not expanded (it stays relative, and is refused). */
+export function expandHome(cwd: string, home: string = homedir()): string {
+  if (cwd === '~') return home;
+  if (cwd.startsWith('~/') || cwd.startsWith('~\\')) return path.join(home, cwd.slice(2));
+  return cwd;
+}
+
+function canonicalDirectory(requested: string): string {
+  const cwd = expandHome(requested);
   if (isRefusedWindowsCwd(cwd)) throw new SessionError('cwd_not_found', 'on Windows the working directory must be on a drive, like C:\\work; network and device paths are not supported');
   if (!path.isAbsolute(cwd)) throw new SessionError('cwd_not_found', 'the working directory must be an absolute path');
   let real: string;
@@ -178,6 +186,8 @@ export class SessionManager {
    * its exit in the same socket read; the exit is then handled before the spawn's await resumes. Kept briefly
    * and replayed once the spawn has claimed the ID.
    */
+  /** Running sessions that sent no hook within the silence limit (until one arrives). */
+  readonly #silent = new Set<string>();
   readonly #earlyExits = new Map<string, { exitCode: number; signal: number | undefined; at: number }>();
   /** Launches between their checks and their record: they count toward the session cap. */
   #launching = 0;
@@ -224,7 +234,7 @@ export class SessionManager {
   // Views
 
   #view(record: SessionRecord): SessionView {
-    return projectSessionView(record, this.#o.inbox.attention(record.id), effectiveGroupId(record, this.#groups));
+    return projectSessionView(record, this.#o.inbox.attention(record.id), effectiveGroupId(record, this.#groups), this.#silent.has(record.id));
   }
 
   views(): SessionView[] {
@@ -350,7 +360,14 @@ export class SessionManager {
     Object.assign(env, spec.env, { AGENT_HANGAR_SESSION_ID: record.id });
     // Each spawn gets its own hook token; the previous spawn's stops working.
     const hookUrl = this.#o.hookUrl();
-    if (hookUrl !== undefined) Object.assign(env, { AGENT_HANGAR_URL: hookUrl, AGENT_HANGAR_HOOK_TOKEN: this.#o.hookTokens.issue(record.id) });
+    // AGENT_HANGAR_DISCOVERY lets the hook follow a coordinator that came back on another port (section 6.2).
+    if (hookUrl !== undefined) {
+      Object.assign(env, {
+        AGENT_HANGAR_URL: hookUrl,
+        AGENT_HANGAR_DISCOVERY: path.join(this.#o.paths.state, 'coordinator.json'),
+        AGENT_HANGAR_HOOK_TOKEN: this.#o.hookTokens.issue(record.id),
+      });
+    }
     // Before the spawn: the new agent's first hook may arrive before the host answers.
     this.#o.inbox.restarted(record.id);
     let info: HostSessionInfo;
@@ -389,7 +406,9 @@ export class SessionManager {
       const record = this.#records.get(id);
       if (record?.status !== 'running' || record.hostTarget?.hostId !== hostId || this.#o.inbox.hasLifecycle(id)) return;
       this.#o.log(`session ${id} sent no hook within ${Math.round(this.#silenceMs / 1000)} s; its hooks may be broken, so its status is unknown`);
+      this.#silent.add(id);
       this.#o.events.publish('warning', { code: 'hooks_silent', sessionId: id });
+      this.#o.events.publish('session.updated', { session: this.#view(record) });
     }, this.#silenceMs);
     timer.unref();
   }
@@ -409,6 +428,7 @@ export class SessionManager {
     if (record === undefined || record.kind !== ingress.agent) return false;
     // Only a live agent reports. After an exit the token is revoked too; this covers a hook still in flight.
     if (record.status !== 'running' && record.status !== 'starting') return false;
+    if (this.#silent.delete(id)) this.#o.events.publish('session.updated', { session: this.#view(record) });
     const adapter = this.#o.adapters.get(record.kind);
     const result = adapter?.parseHook?.(ingress.event, ingress.payload);
     if (result === undefined) return true;
@@ -574,6 +594,7 @@ export class SessionManager {
     record.status = stopRequested || (exitCode === 0 && signalName === undefined) ? 'exited' : 'crashed';
     record.exit = { code: exitCode, ...(signalName !== undefined && { signal: signalName }) };
     this.#o.hookTokens.revoke(record.id);
+    this.#silent.delete(record.id);
     const live = this.#live.get(record.id);
     this.#live.delete(record.id);
     live?.onExit?.();

@@ -78,20 +78,24 @@ export interface SessionView {
   colour: SessionColour | null;
   resumable: boolean;
   exitCode: number | null;
+  /** The signal that ended it (e.g. `SIGKILL`), when one did. */
+  exitSignal: string | null;
+  /** No hook has arrived since it started, past the silence limit: its status can't be trusted (section 6.1). */
+  hooksSilent: boolean;
   createdAt: string;
   recreatedFromId: string | null;
 }
 
 export const SESSION_VIEW_FIELDS = [
-  'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'colour', 'resumable', 'exitCode', 'createdAt',
-  'recreatedFromId',
+  'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'colour', 'resumable', 'exitCode', 'exitSignal',
+  'hooksSilent', 'createdAt', 'recreatedFromId',
 ] as const satisfies readonly (keyof SessionView)[];
 
 /**
  * Allowlist projection: every field is copied by name, so a field added to SessionRecord stays server-side
  * until someone adds it here on purpose (a test checks the key set).
  */
-export function projectSessionView(record: SessionRecord, attention: SessionAttention, groupId: string): SessionView {
+export function projectSessionView(record: SessionRecord, attention: SessionAttention, groupId: string, hooksSilent = false): SessionView {
   return {
     id: record.id,
     name: record.name,
@@ -103,6 +107,8 @@ export function projectSessionView(record: SessionRecord, attention: SessionAtte
     colour: record.colour ?? null,
     resumable: record.conversationRef !== undefined && record.status !== 'running' && record.status !== 'starting',
     exitCode: typeof record.exit?.code === 'number' ? record.exit.code : null,
+    exitSignal: typeof record.exit?.signal === 'string' ? record.exit.signal : null,
+    hooksSilent: hooksSilent && (record.status === 'running' || record.status === 'starting'),
     createdAt: record.createdAt,
     recreatedFromId: record.recreatedFromId ?? null,
   };

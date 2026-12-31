@@ -14,6 +14,7 @@ import type { HostClient } from '../host/client.ts';
 import type { OutputChunk } from '../protocol/host.ts';
 import {
   TERMINAL_CLOSE,
+  TERMINAL_LIMITS,
   encodeOutputFrame,
   parseTerminalClientFrame,
   type TerminalServerMessage,
@@ -31,6 +32,8 @@ interface Viewer {
   replayEnd: number | undefined;
   /** While its attach is in flight, chunks wait here. */
   pending: OutputChunk[] | undefined;
+  /** The size it last asked for (raised to the usable minimum). */
+  size?: { cols: number; rows: number };
 }
 
 interface Stream {
@@ -218,19 +221,26 @@ export class TerminalHub {
       stream.client.write(stream.hostId, frame.data).catch(() => {});
       return;
     }
-    // Only the size owner resizes the PTY; the first viewer to resize becomes it if nobody is.
+    // Only the size owner resizes the PTY; the first viewer to resize becomes it if nobody is. A viewer smaller
+    // than usable asks for the usable minimum (it scrolls), so a phone can't squeeze the agent to 2 columns.
+    viewer.size = { cols: Math.max(frame.cols, TERMINAL_LIMITS.usableCols), rows: Math.max(frame.rows, TERMINAL_LIMITS.usableRows) };
     if (stream.sizeOwner === undefined) this.#takeSize(stream, viewer);
-    if (stream.sizeOwner !== viewer || (frame.cols === stream.cols && frame.rows === stream.rows)) return;
-    stream.cols = frame.cols;
-    stream.rows = frame.rows;
-    stream.client.resize(stream.hostId, frame.cols, frame.rows).catch(() => {});
+    else if (stream.sizeOwner === viewer) this.#applySize(stream, viewer);
+  }
+
+  /** Resizes the PTY to the owner's size, if it has one and it differs. */
+  #applySize(stream: Stream, owner: Viewer): void {
+    if (owner.size === undefined || (owner.size.cols === stream.cols && owner.size.rows === stream.rows)) return this.#broadcastSize(stream);
+    stream.cols = owner.size.cols;
+    stream.rows = owner.size.rows;
+    stream.client.resize(stream.hostId, stream.cols, stream.rows).catch(() => {});
     this.#broadcastSize(stream);
   }
 
   #takeSize(stream: Stream, viewer: Viewer): void {
     if (stream.sizeOwner === viewer) return;
     stream.sizeOwner = viewer;
-    this.#broadcastSize(stream);
+    this.#applySize(stream, viewer);
   }
 
   #broadcastSize(stream: Stream): void {
@@ -239,7 +249,12 @@ export class TerminalHub {
 
   #leave(stream: Stream, viewer: Viewer): void {
     if (!stream.viewers.delete(viewer)) return;
-    if (stream.sizeOwner === viewer) stream.sizeOwner = undefined;
+    if (stream.sizeOwner === viewer) {
+      // The size goes to the viewer that joined last (the one most likely in front of someone), and the PTY follows.
+      stream.sizeOwner = undefined;
+      const next = [...stream.viewers].reverse().find((v) => v.size !== undefined && v.pending === undefined);
+      if (next !== undefined) this.#takeSize(stream, next);
+    }
     if (stream.viewers.size > 0) return;
     // The stream stays (until the session exits) so the next viewer's attach queues behind this detach.
     stream.chain = stream.chain.then(async () => {

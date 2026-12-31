@@ -10,7 +10,7 @@
  *    nothing answers), adopts what the host still runs, then tidies unused copies. A coordinator that can't reach
  *    the host still serves; launches answer `host_unavailable` and the link keeps retrying.
  *
- * Stopping the coordinator (`agent-hangar stop`, SIGINT, SIGTERM) never stops sessions: they keep running in
+ * Stopping the coordinator (`agent-hangar stop`, SIGINT, SIGTERM, SIGHUP) never stops sessions: they keep running in
  * the host and the next coordinator adopts them.
  */
 import { randomBytes } from 'node:crypto';
@@ -158,6 +158,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
   const server = new CoordinatorServer({
     sessions,
     inbox,
+    hookTokens,
     onStop: (value) => requestStop(value),
     version: options.version,
     events,
@@ -191,7 +192,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE' || settings.bind.port === 0) throw error;
     port = await server.listen(settings.bind.host, 0);
-    log(`port ${settings.bind.port} is taken; listening on ${port} instead (the dashboard address changes)`);
+    log(`WARNING: port ${settings.bind.port} is in use by another program, so this coordinator listens on ${port} instead. The dashboard address changes; running sessions' hooks find the new port through coordinator.json.`);
   }
 
   hook.url = `http://${settings.bind.host === '::1' ? '[::1]' : settings.bind.host}:${port}/`;
@@ -259,6 +260,8 @@ export async function runCoordinator(paths: HangarPaths, options: CoordinatorOpt
   };
   process.once('SIGINT', handler);
   process.once('SIGTERM', handler);
+  // A closed terminal sends SIGHUP: stop cleanly too (remove coordinator.json), not die in place.
+  if (process.platform !== 'win32') process.once('SIGHUP', handler);
   try {
     const coordinator = await startCoordinator(paths, options);
     const stopped = new Promise<void>((resolve) => {
@@ -276,5 +279,6 @@ export async function runCoordinator(paths: HangarPaths, options: CoordinatorOpt
   } finally {
     process.removeListener('SIGINT', handler);
     process.removeListener('SIGTERM', handler);
+    process.removeListener('SIGHUP', handler);
   }
 }

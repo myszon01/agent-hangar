@@ -302,6 +302,8 @@ export function applySignal(
     }
     case 'permission':
     case 'question':
+      // The agent is waiting, not working: dismissing the item leaves it Idle, never "Running".
+      lifecycle = 'idle';
       addItem(signal.type, signal, 'hook');
       break;
     case 'turn-finished':

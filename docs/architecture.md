@@ -500,6 +500,19 @@ coordinator refuses versions it doesn't know. The coordinator compares the token
 constant time against the session's token, hands the payload to the adapter's `parseHook`, and answers `204`.
 The payload is untrusted text: it is bounded, stripped of control characters and only ever rendered as text.
 
+Hooks are accepted only while the session is starting or running; the token is revoked when its exit is recorded,
+and on remove.
+
+**The token goes only to our coordinator.** Whatever answers on the port may not be ours: the coordinator may have
+restarted on another port and something else bound the old one. So `notify` first asks
+`POST /api/hooks/:sessionId/challenge {nonce}` and the coordinator answers `{proof}`, where proof is
+`HMAC(SHA-256(token), "agent-hangar/hook/v1" ‖ sessionId ‖ nonce ‖ port)` (`hookProofInput` in
+`src/protocol/events.ts`) and port is the one the coordinator itself listens on. The coordinator keeps only the
+token's hash ([5.6](#56-dashboard-authentication) for the file), so it can answer without holding the token, and a
+listener without the hash can't. `notify` checks the proof in constant time and only then sends the token and
+the payload. For a session with no token the answer is random, so the route says nothing about which sessions
+exist.
+
 ### 5.6 Dashboard authentication
 
 There is **no ambient credential**. Browsers don't isolate cookies by port, and `SameSite` ignores ports, so a
@@ -660,12 +673,16 @@ so v0.1 items are resolved only via `terminal` or by acknowledgement. Deciding f
 agent-hangar notify <agent>:<event> [json-arg]
 ```
 
-- Reads `AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL` (e.g. `http://127.0.0.1:4317`) and
+- Reads `AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL` (e.g. `http://127.0.0.1:4317`), `AGENT_HANGAR_DISCOVERY` and
   `AGENT_HANGAR_HOOK_TOKEN` from the environment set at launch. If any is missing, exits 0 immediately: this is
   how hooks stay harmless in sessions Hangar didn't start.
 - Reads the payload from stdin (Claude Code, OpenCode plugin) or the last argv (Codex), up to 64 KiB; extra input
   is discarded.
-- Posts once with a 750 ms total timeout. On any error (refused, timeout, non-2xx) exits 0 silently.
+- Finds the coordinator: first the one `coordinator.json` names now (its path is `AGENT_HANGAR_DISCOVERY`, read
+  bounded and validated with `parseDiscoveryFile`), so a coordinator that came back on another port is followed;
+  then `AGENT_HANGAR_URL`. Each candidate must answer the hook challenge ([5.5](#55-hook-ingress)) before it gets
+  the token.
+- 750 ms in all. On any error (refused, timeout, a failed proof, non-2xx) exits 0 silently.
 - Never writes to stdout (Claude Code treats stdout of some hooks as context or decisions) and never to stderr
   unless `AGENT_HANGAR_DEBUG=1`.
 - Never blocks the agent's decision: it doesn't return hook decisions or exit 2.
@@ -1253,12 +1270,38 @@ Small PRs, each green on all three OSes, each merged by the Founder:
   Built: `src/agents/claude.ts`, `src/cli/notify.ts`, `src/coordinator/{inbox,terminal,static}.ts`, the hook and
   inbox routes, per-spawn hook tokens (`tokens/hooks.json`, hashes only), and `web/` (served from `dist/web`).
   The coordinator holds one host subscription per session and fans it out to viewers by offset. A new viewer
-  that needs older output makes it attach again from the earliest offset needed.
+  that needs older output makes it attach again from the earliest offset needed. The PTY is never sized below
+  40×10 (a phone scrolls instead), and the size passes to the remaining viewer when its owner leaves. `notify`
+  sends its token only after the hook challenge ([5.5](#55-hook-ingress)), and follows `coordinator.json`.
 - **6. Reconnect and resync**: offsets, replay per the spike's choice, gap handling, SSE resume/reset.
 - **7. Other adapters**: Codex, OpenCode, pi; fallback detector.
 - **8. Dashboard**: launcher, groups, inbox and Ready for review, command palette, accessibility pass.
 - **9. Packs**: crew-core loader and per-session apply (depends on hangar-crew PR #1).
 - **10. `doctor`**, packaging smoke test from a packed tarball.
+
+### Mock elements and their step (client acceptance of the step 5 PR, 2026-12-31)
+
+Every element of the 2026-12-30 mocks that step 5 doesn't build is listed here with the step that builds it, or
+"not in v0.1" with the reason, so nothing is dropped silently. Step 5 already uses the mocks' words and shapes of
+[6.1](#61-model) (◆ Needs you, ✓ Ready for review, ✕ Failed, ◌ Running, ○ Idle, ? Status unknown), **Review** in
+Ready for review, and a confirmation for Close & remove.
+
+| Mock element | Step |
+|---|---|
+| Top-bar "N need you" pill | 8 |
+| Command preview and context line on permission items. Needs the `PreToolUse` hook (the `Notification` hook has only a message), which also gives `agentRequestId` for matching ([6.1](#61-model)). | 8 (with the hook added to the Claude adapter then; it stays read-only, no decision) |
+| The "Why:" rationale on items | 8, from the risk classifier's reason ([6.10](#610-risk-classifier)); text from the agent itself is not shown as a reason |
+| Inbox keymap (`]` next, `⏎` open, `d` dismiss, `Esc`) | 8 (accessibility pass) |
+| Undo toast after Dismiss / Review | 8 (the resolve route needs an undo window) |
+| `cols×rows` readout in the terminal header | 8 (the `size` message already carries it) |
+| Model choice in the launcher | 7 (per adapter: each agent's own flag, in `src/agents/<kind>.ts`) |
+| Spend cap in the launcher | **Proposed: not in v0.1.** Money-adjacent: agents enforce no cap Hangar can set reliably, and a cap that looks enforced but isn't would mislead. Founder decision pending |
+| Cost "as reported by agents" | **Proposed: not in v0.1**, same reason; v0.2 at the earliest, shown only when the agent reports it, always labelled as the agent's own figure. Founder decision pending |
+| The "git clean" check in the launcher | 8 (read-only `git status --porcelain` in the cwd, with a time limit) |
+| Snooze on inbox items | 8 |
+| "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint in 8 |
+| Last output and **Open full log** for a crashed session | Last output: 6 (kept by the coordinator at exit, so it survives a reload; step 5 shows it only while the terminal is open). Full log: 8 |
+| The crash tip | 8 |
 
 ### Follow-ups from the design review (2026-12-30)
 
@@ -1271,7 +1314,7 @@ Tracked here until each lands in the step named:
 | Drop Codex chain-notify from v0.1; document that our `-c notify` overrides the user's own for Hangar sessions. | 7 |
 | Defer undoable project-level pack installs; v0.1 applies packs per session only and refuses agents that can't. | 9 |
 | Host handshake: the challenge-response of [5.1](#51-host-protocol-v1-coordinator--session-host) is used on every platform (resolved; required on Windows because Node can't set a pipe DACL). | 3 |
-| Hook liveness: no `SessionStart` (or the agent's first event) within N seconds of launch → `unknown` with "hooks may be broken". | Done in 5: a running session with no hook within 30 s stays `unknown`, is logged and gets a `hooks_silent` warning event |
+| Hook liveness: no `SessionStart` (or the agent's first event) within N seconds of launch → `unknown` with "hooks may be broken". | Done in 5: a running session with no hook within 30 s stays `unknown`, is logged, gets a `hooks_silent` warning event, and its view's `hooksSilent` shows "Not hearing from this agent" in the dashboard |
 | API capability negotiation for a cached, offline PWA: `/api` reports `HTTP_API_VERSION` and capabilities; the client checks before use. | Done in 4a (`/api/health` reports `protocol`; `/api/state`, behind the credential, `capabilities`); the SPA's check lands with the full dashboard in 8 |
 | The CLI notices when the browser never exchanges the launch code (a confined Snap or Flatpak browser, [5.6](#56-dashboard-authentication)) and suggests `open --print`. 4a always prints that hint instead. | 8 (the SPA exists now; the CLI still always prints the `open --print` hint) |
 | `agent-hangar stop` and `stop --logout` (revokes every credential; `CredentialStore.revokeAll` exists). | Done in 4b |
@@ -1285,7 +1328,6 @@ Tracked here until each lands in the step named:
 | Host-side defence in depth on Windows (security review of the step 3a PR): the host refuses a `.cmd`/`.bat` argv containing cmd metacharacters, even though [10](#10-platform-notes) makes the adapter responsible for this. | Done in 5 (`src/host/server.ts`, test on a simulated win32 host) |
 | Check Claude's hooks in the interactive TUI, not only `claude -p` (the spike saw only print mode). | Needs a logged-in agent: the Founder's try-it run, or the recordings (5 / 7) |
 | Test the Windows Claude hook encoder (Git Bash single quotes, inferred in 1.5) with real hooks and paths containing spaces (`C:\Program Files\nodejs`), `'`, `$`, `%` and non-ASCII, before dropping the `$`/backtick refusal. Also Windows without Git, the replay boundary (7), Codex `notify`, OpenCode and pi, still open from 1.5. | 5 / 7 |
-| A running agent's hooks post to the coordinator URL it was started with. If the coordinator comes back on another port (4317 was taken), those hooks fail silently until the session is restarted. Either keep the port stable, or have `notify` read the current port from discovery (`coordinator.json`), which needs it to stay within notify's startup budget (security review of the step 5 PR). | 6 |
 | On each upstream `node-pty` release, check whether it ships working Linux prebuilds (installs with no build tools) and a macOS `spawn-helper` with mode 755. When it does, switch back to it: a one-line dependency change behind the host's backend interface (Founder condition, 2026-12-30). Rerun `spike-pty` with the new version to check. | ongoing, from 3 |
 | Ship `npm-shrinkwrap.json` and pin `node-addon-api` exactly (a lockfile doesn't reach `npx` users); a clear load-failure error and `doctor` check for platforms without a prebuild. See the [PTY spike](spikes/pty.md#supply-chain). Done in 3a, except the `doctor` check (step 10), which reuses `ptyLoadFailureMessage`. | 3 / 10 |
 | Code and tests for the conversation-ID validators and the per-target hook command encoders ([6.11](#611-conversation-references-are-untrusted), [10](#10-platform-notes)). | 5 / 7 |

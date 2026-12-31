@@ -16,7 +16,7 @@ const option = (name) => {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
 };
-const ALLOWED = ['AGENT_HANGAR_SESSION_ID', 'AGENT_HANGAR_URL', 'AGENT_HANGAR_HOOK_TOKEN'];
+const ALLOWED = ['AGENT_HANGAR_SESSION_ID', 'AGENT_HANGAR_URL', 'AGENT_HANGAR_DISCOVERY', 'AGENT_HANGAR_HOOK_TOKEN'];
 const dir = option('--dir');
 if (dir !== undefined) {
   writeFileSync(
@@ -48,6 +48,7 @@ process.stdin.on('data', (data) => {
     if (word === 'permission') notify('permission', { message: 'Fake agent needs your permission to use Bash' });
     else if (word === 'idle') notify('idle', { message: 'Fake agent is waiting for your input' });
     else if (word === 'prompt' || word === 'stop') notify(word, {});
+    else if (word === 'size') process.stdout.write(`size ${process.stdout.columns}x${process.stdout.rows}\r\n`);
     process.stdout.write(`got ${word}\r\n`);
   }
 });

@@ -9,33 +9,50 @@ import type { SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
 
+/** Shape and word for each state (section 6.1): never colour alone. */
 const ATTENTION_LABEL: Record<SessionView['attention'], string> = {
-  'needs-you': 'Needs you',
-  review: 'Ready for review',
-  error: 'Error',
-  running: 'Working',
-  idle: 'Idle',
-  unknown: 'Unknown',
+  'needs-you': '◆ Needs you',
+  review: '✓ Ready for review',
+  error: '✕ Failed',
+  running: '◌ Running',
+  idle: '○ Idle',
+  unknown: '? Status unknown',
 };
 
 const STATUS_LABEL: Record<SessionView['status'], string> = {
-  starting: 'Starting',
-  running: 'Running',
-  exited: 'Exited',
-  crashed: 'Crashed',
-  lost: 'Lost',
+  starting: '◌ Starting',
+  running: '◌ Running',
+  exited: '■ Exited',
+  crashed: '✕ Crashed',
+  lost: '? Lost',
 };
 
 function statusText(session: SessionView): string {
-  return session.status === 'running' ? ATTENTION_LABEL[session.attention] : STATUS_LABEL[session.status];
+  if (session.status !== 'running') return STATUS_LABEL[session.status];
+  return session.hooksSilent ? '? Status unknown' : ATTENTION_LABEL[session.attention];
 }
+
+function exitText(session: SessionView): string {
+  if (session.exitSignal !== null) return ` (ended by ${session.exitSignal})`;
+  return session.exitCode !== null ? ` (exit code ${session.exitCode})` : '';
+}
+
+const SELECTED_KEY = 'agent-hangar.selected';
 
 type Phase = 'signing-in' | 'signed-out' | 'ready';
 
 export function App() {
   const [phase, setPhase] = useState<Phase>('signing-in');
   const [state, setState] = useState<DashboardState | undefined>();
-  const [selected, setSelected] = useState<string | undefined>();
+  const [selected, setSelectedState] = useState<string | undefined>(() => sessionStorage.getItem(SELECTED_KEY) ?? undefined);
+  const setSelected = useCallback((id: string | undefined) => {
+    setSelectedState(id);
+    if (id === undefined) sessionStorage.removeItem(SELECTED_KEY);
+    else sessionStorage.setItem(SELECTED_KEY, id);
+  }, []);
+  // The session whose terminal is open: it stays on screen (last output) after the session ends.
+  const [shown, setShown] = useState<string | undefined>();
+  const [confirmRemove, setConfirmRemove] = useState(false);
   const [error, setError] = useState<string | undefined>();
   const [launching, setLaunching] = useState(false);
 
@@ -49,6 +66,12 @@ export function App() {
 
   useEffect(() => {
     void signIn().then((ok) => setPhase(ok ? 'ready' : 'signed-out'));
+    // Pasting the link from `agent-hangar open --print` into this tab changes only the hash: sign in with it.
+    const onHash = () => {
+      if (location.hash.length > 1) void signIn().then((ok) => ok && setPhase('ready'));
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
   useEffect(() => {
@@ -86,9 +109,15 @@ export function App() {
 
   const select = (id: string) => {
     setSelected(id);
-    // Looking at a session accepts its finished turn (6.1).
-    if (sessions.get(id)?.attention === 'review') void run(() => api('POST', `/api/sessions/${id}/attention/ack`, {}));
+    setConfirmRemove(false);
+    // Looking at a running session accepts its finished turn (6.1). An ended one keeps it, to review later.
+    const s = sessions.get(id);
+    if (s?.attention === 'review' && s.status === 'running') void run(() => api('POST', `/api/sessions/${id}/attention/ack`, {}));
   };
+  const running = current !== undefined && (current.status === 'running' || current.status === 'starting');
+  useEffect(() => {
+    if (running) setShown(current.id);
+  }, [running, current?.id]);
 
   if (phase === 'signing-in') return <main className="center">Signing in…</main>;
   if (phase === 'signed-out') {
@@ -164,14 +193,30 @@ export function App() {
               <span className="badge">{statusText(current)}</span>
               {current.status === 'running' && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/stop`, {}))}>Stop</button>}
               {current.resumable && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/resume`, {}))}>Resume</button>}
-              {current.status !== 'running' && current.status !== 'starting' && (
-                <button type="button" onClick={() => void run(async () => {
-                  await api('DELETE', `/api/sessions/${current.id}`);
-                  setSelected(undefined);
-                })}>Close &amp; remove</button>
+              {!running && !confirmRemove && (
+                <button type="button" onClick={() => setConfirmRemove(true)}>
+                  Close &amp; remove
+                </button>
+              )}
+              {!running && confirmRemove && (
+                <span className="confirm" role="group" aria-label="Confirm removal">
+                  Remove this session and its inbox items?
+                  <button type="button" className="danger" onClick={() => void run(async () => {
+                    await api('DELETE', `/api/sessions/${current.id}`);
+                    setConfirmRemove(false);
+                    setSelected(undefined);
+                  })}>Remove</button>
+                  <button type="button" onClick={() => setConfirmRemove(false)}>Keep</button>
+                </span>
               )}
             </header>
-            {current.status === 'running' || current.status === 'starting' ? <Terminal key={current.id} sessionId={current.id} /> : <div className="center">This session is not running{current.exitCode !== null && ` (exit code ${current.exitCode})`}.</div>}
+            {current.hooksSilent && running && (
+              <p className="note warn" role="status">
+                Not hearing from this agent: its hooks may not be installed or may be failing, so its status is unknown. The terminal still works.
+              </p>
+            )}
+            {!running && <p className="note">This session has ended{exitText(current)}.{shown === current.id ? ' Its last output is below.' : ''}</p>}
+            {running || shown === current.id ? <Terminal key={current.id} sessionId={current.id} /> : null}
           </>
         )}
       </main>
@@ -180,7 +225,10 @@ export function App() {
         <h2>Inbox</h2>
         <ItemList items={state?.inbox ?? []} sessions={sessions} empty="Nothing needs you." onOpen={select} onResolve={(item) => run(() => api('POST', `/api/inbox/${item.id}/resolve`, { outcome: 'dismissed' }))} action="Dismiss" />
         <h2>Ready for review</h2>
-        <ItemList items={state?.review ?? []} sessions={sessions} empty="No finished turns." onOpen={select} onResolve={(item) => run(() => api('POST', `/api/inbox/${item.id}/resolve`, { outcome: 'accepted' }))} action="Done" />
+        <ItemList items={state?.review ?? []} sessions={sessions} empty="No finished turns." onOpen={select} onResolve={(item) => {
+          setSelected(item.sessionId);
+          void run(() => api('POST', `/api/inbox/${item.id}/resolve`, { outcome: 'accepted' }));
+        }} action="Review" />
       </aside>
     </div>
   );
@@ -212,12 +260,16 @@ function Launcher(props: { onCancel: () => void; onLaunch: (body: { kind: 'claud
     <form
       className="launcher"
       aria-label="New session"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') props.onCancel();
+      }}
       onSubmit={(e) => {
         e.preventDefault();
         props.onLaunch({ kind: 'claude', cwd: cwd.trim(), ...(name.trim() !== '' && { name: name.trim() }) });
       }}
     >
       <h2>New session</h2>
+      <p className="note">Esc cancels.</p>
       <label>
         Agent
         <select value="claude" disabled>
@@ -225,15 +277,15 @@ function Launcher(props: { onCancel: () => void; onLaunch: (body: { kind: 'claud
         </select>
       </label>
       <label>
-        Folder (absolute path)
-        <input value={cwd} onChange={(e) => setCwd(e.target.value)} required autoFocus spellCheck={false} placeholder="/home/you/project" />
+        Folder (absolute path, or starting with ~)
+        <input value={cwd} onChange={(e) => setCwd(e.target.value)} required autoFocus spellCheck={false} placeholder="~/project" />
       </label>
       <label>
         Name (optional)
         <input value={name} onChange={(e) => setName(e.target.value)} />
       </label>
       <div className="row">
-        <button type="submit">Start</button>
+        <button type="submit">Start session</button>
         <button type="button" onClick={props.onCancel}>
           Cancel
         </button>

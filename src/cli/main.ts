@@ -23,7 +23,7 @@ Commands:
   paths       Print the state, runtime and config directories
   host        Run the session host in the foreground (normally started by the coordinator)
   --version   Print the version
-  --help      Print this help
+  --help      Print this help (also \`<command> --help\`)
 
 This build supports Claude Code; Codex, OpenCode and pi come in later steps.
 To try it, see docs/try-it.md.
@@ -143,6 +143,11 @@ async function stop(paths: HangarPaths, io: Io, logout: boolean): Promise<number
 
 /** Commands that run until stopped. Everything else is synchronous (`run`). */
 export async function runAsync(argv: readonly string[], io: Io): Promise<number> {
+  // `<command> --help` (or -h) prints the help, whatever the command.
+  if (argv.length > 1 && (argv.includes('--help') || argv.includes('-h'))) {
+    io.out(HELP);
+    return 0;
+  }
   if (argv[0] === 'start' || argv[0] === 'open') {
     const flags = parseDashboardFlags(argv.slice(1), argv[0] === 'start');
     if (typeof flags === 'string') {
@@ -211,6 +216,10 @@ export function run(argv: readonly string[], io: Io): number {
       io.out(`${JSON.stringify(resolved, null, 2)}\n`);
       return 0;
     }
+    case 'status':
+    case 'doctor':
+      io.err(`agent-hangar ${command}: not in this build yet (planned for step 10). For now, \`agent-hangar open\` shows the dashboard and \`agent-hangar paths\` where Hangar keeps its files.\n`);
+      return 2;
     default:
       io.err(`agent-hangar: unknown command "${command}"\n\n${HELP}`);
       return 2;

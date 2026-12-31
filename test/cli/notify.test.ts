@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { createHash, createHmac } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { NOTIFY_LIMITS, notifyTarget, parseEventArg, parsePayload } from '../../src/cli/notify.ts';
-import { parseHookIngress } from '../../src/protocol/events.ts';
+import { hookProofInput, parseHookIngress } from '../../src/protocol/events.ts';
 
 const NOTIFY = fileURLToPath(new URL('../../src/cli/notify.ts', import.meta.url));
 const SESSION = 's_01JH0000000000000000000000';
@@ -16,26 +20,57 @@ interface Received {
   headers: IncomingMessage['headers'];
   body: string;
 }
+/** Hook posts the coordinator stand-in received (challenges are counted apart). */
 const received: Received[] = [];
+/** Everything the squatter (a listener that isn't the coordinator) received. */
+const squatted: Received[] = [];
+let challenges = 0;
 let server: Server;
+let squatter: Server;
 let port = 0;
+let squatterPort = 0;
 let delayMs = 0;
+
+/** Answers the challenge as the coordinator does: HMAC keyed by the token's hash, bound to its own port. */
+function coordinatorStandIn(req: IncomingMessage, body: string, res: ServerResponse): void {
+  if (req.url?.endsWith('/challenge') === true) {
+    challenges++;
+    const { nonce } = JSON.parse(body) as { nonce: string };
+    const key = createHash('sha256').update(TOKEN).digest();
+    const proof = createHmac('sha256', key).update(hookProofInput(SESSION, nonce, port)).digest('hex');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return void res.end(JSON.stringify({ proof }));
+  }
+  received.push({ url: req.url ?? '', headers: req.headers, body });
+  setTimeout(() => {
+    res.writeHead(204);
+    res.end();
+  }, delayMs);
+}
+
 before(async () => {
-  server = createServer((req, res) => {
-    let body = '';
-    req.on('data', (d) => (body += d));
-    req.on('end', () => {
-      received.push({ url: req.url ?? '', headers: req.headers, body });
-      setTimeout(() => {
-        res.writeHead(204);
-        res.end();
-      }, delayMs);
+  const listen = (handler: (req: IncomingMessage, body: string, res: ServerResponse) => void) => {
+    const s = createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', () => handler(req, body, res));
     });
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return new Promise<Server>((resolve) => s.listen(0, '127.0.0.1', () => resolve(s)));
+  };
+  server = await listen(coordinatorStandIn);
   port = (server.address() as AddressInfo).port;
+  // Something else on the coordinator's old port: it answers everything, with a guess at a proof.
+  squatter = await listen((req, body, res) => {
+    squatted.push({ url: req.url ?? '', headers: req.headers, body });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ proof: 'ab'.repeat(32) }));
+  });
+  squatterPort = (squatter.address() as AddressInfo).port;
 });
-after(() => server.close());
+after(() => {
+  server.close();
+  squatter.close();
+});
 
 function run(args: string[], env: Record<string, string>, stdin = ''): Promise<{ code: number | null; out: string; err: string; ms: number }> {
   return new Promise((resolve) => {
@@ -58,6 +93,7 @@ describe('notify', () => {
     const result = await run(['claude:stop'], env(), JSON.stringify({ session_id: 'x', hook_event_name: 'Stop' }));
     assert.deepEqual([result.code, result.out, result.err], [0, '', '']);
     assert.equal(received.length, 1);
+    assert.equal(challenges > 0, true, 'it asked first');
     const [r] = received;
     assert.equal(r!.url, `/api/hooks/${SESSION}`);
     assert.equal(r!.headers['authorization'], `Bearer ${TOKEN}`);
@@ -104,8 +140,35 @@ describe('notify', () => {
     assert.match(debug.err, /^notify: /);
   });
 
+  it('sends the token only after the listener proves it is the coordinator: a squatter on the old port gets none', async () => {
+    received.length = 0;
+    squatted.length = 0;
+    const result = await run(['claude:permission'], { ...env(), AGENT_HANGAR_URL: `http://127.0.0.1:${squatterPort}/` }, '{"message":"secret prompt"}');
+    assert.deepEqual([result.code, result.out, result.err], [0, '', '']);
+    assert.equal(squatted.length, 1, 'only the challenge');
+    assert.match(squatted[0]!.url, /\/challenge$/);
+    assert.equal(squatted[0]!.headers['authorization'], undefined);
+    assert.ok(!squatted[0]!.body.includes('secret prompt') && !squatted[0]!.body.includes(TOKEN));
+    assert.equal(received.length, 0);
+  });
+
+  it('follows coordinator.json to a coordinator that came back on another port', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'ah-notify-'));
+    try {
+      const file = path.join(dir, 'coordinator.json');
+      writeFileSync(file, JSON.stringify({ schemaVersion: 1, instanceId: 'i1', pid: process.pid, host: '127.0.0.1', port, protocol: 1, version: '0.0.0', startedAt: new Date().toISOString() }));
+      received.length = 0;
+      squatted.length = 0;
+      await run(['claude:stop'], { ...env(), AGENT_HANGAR_URL: `http://127.0.0.1:${squatterPort}/`, AGENT_HANGAR_DISCOVERY: file }, '{}');
+      assert.equal(received.length, 1, 'delivered to the coordinator discovery names');
+      assert.equal(squatted.length, 0, 'and the old port was never asked');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('only reports to a loopback http coordinator, with a well-formed session ID and token', () => {
-    assert.equal(notifyTarget(env())?.url, `http://127.0.0.1:${port}/api/hooks/${SESSION}`);
+    assert.deepEqual(notifyTarget(env())?.origins, [`http://127.0.0.1:${port}`]);
     assert.ok(notifyTarget({ ...env(), AGENT_HANGAR_URL: 'http://[::1]:4317/' }));
     for (const url of ['http://example.com:4317/', 'https://127.0.0.1:4317/', 'http://127.0.0.1/', 'http://localhost:4317/', 'http://127.0.0.1:4317/x', 'http://u:p@127.0.0.1:4317/', 'nonsense']) {
       assert.equal(notifyTarget({ ...env(), AGENT_HANGAR_URL: url }), undefined, url);

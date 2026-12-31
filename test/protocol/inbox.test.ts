@@ -61,6 +61,15 @@ describe('applySignal', () => {
     assert.equal(deriveSessionAttention(h.state.items, h.state.lifecycle), 'needs-you');
   });
 
+  it('a dismissed permission leaves the session idle, not running (it was waiting)', () => {
+    const h = harness();
+    h.apply({ type: 'prompt-submitted' });
+    const { created } = h.apply({ type: 'permission', title: 'p' });
+    const dismissed = resolveItem(h.state, created[0]!.id, { outcome: 'dismissed' }, 'local-owner', Date.parse('2026-12-30T10:00:01.000Z'));
+    assert.ok(dismissed.ok);
+    if (dismissed.ok) assert.equal(deriveSessionAttention(dismissed.result.state.items, dismissed.result.state.lifecycle), 'idle');
+  });
+
   it('labels display-only events unknown', () => {
     const h = harness();
     const { created } = h.apply({ type: 'permission', title: 'Claude needs your permission to use Bash' });

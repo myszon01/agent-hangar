@@ -304,3 +304,54 @@ code {
   text-transform: none;
   letter-spacing: 0;
 }
+
+.note.warn {
+  background: var(--amber-bg);
+  color: var(--amber-text);
+  margin: 0;
+  padding: 6px 12px;
+}
+
+.confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.terminal-status {
+  display: flex;
+  flex-direction: row-reverse;
+  justify-content: space-between;
+}
+
+/* Narrow windows (phones): the panes stack and nothing scrolls sideways; a terminal narrower than its minimum
+   scrolls inside its own pane. */
+@media (max-width: 760px) {
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: auto;
+    min-height: 100vh;
+  }
+  .sidebar,
+  .inbox {
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    max-height: none;
+  }
+  .main {
+    min-height: 70vh;
+  }
+  .session-head {
+    flex-wrap: wrap;
+  }
+  .terminal {
+    overflow-x: auto;
+  }
+}
+
+html,
+body {
+  overflow-x: hidden;
+}

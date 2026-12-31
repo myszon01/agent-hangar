@@ -17,7 +17,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { encodeSseEvent, parseHookIngress, parseLastEventId } from '../protocol/events.ts';
+import { encodeSseEvent, parseHookChallenge, parseHookIngress, parseLastEventId } from '../protocol/events.ts';
 import {
   HTTP_API_VERSION,
   HTTP_LIMITS,
@@ -36,7 +36,7 @@ import { TERMINAL_SUBPROTOCOL } from '../protocol/version.ts';
 import { CREDENTIAL_PATTERN, TERMINAL_CLOSE, parseResumeOffset, parseTerminalAuthFrame } from '../protocol/terminal.ts';
 import { TerminalHub } from './terminal.ts';
 import { defaultWebRoot, serveStatic } from './static.ts';
-import { ControlChallenges, type CredentialStore, type LaunchCodes } from './auth.ts';
+import { ControlChallenges, type CredentialStore, type HookTokens, type LaunchCodes } from './auth.ts';
 import type { EventLog } from './events.ts';
 import { InboxError, type InboxManager } from './inbox.ts';
 import { parseResolveRequest } from '../protocol/inbox.ts';
@@ -84,6 +84,8 @@ export interface CoordinatorServerOptions {
   now?: () => number;
   /** The built dashboard; default dist/web; null serves none. */
   webRoot?: string | null;
+  /** Per-session hook tokens, for the hook challenge. */
+  hookTokens?: HookTokens;
   /** The attention inbox; without it the inbox routes answer 503. */
   inbox?: InboxManager;
   /** The session registry; without it the session and group routes answer 503. */
@@ -417,10 +419,16 @@ export class CoordinatorServer {
    * same 401. A valid event is answered 204.
    */
   async #hook(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
-    const parts = pathname.split('/'); // ['', 'api', 'hooks', id]
-    const id = parts.length === 4 ? sessionIdFromPath(parts[3]) : undefined;
+    const parts = pathname.split('/'); // ['', 'api', 'hooks', id, 'challenge'?]
+    const id = parts.length === 4 || (parts.length === 5 && parts[4] === 'challenge') ? sessionIdFromPath(parts[3]) : undefined;
     if (id === undefined || method !== 'POST') throw new HttpError(404, 'not_found', 'no such hook route');
     if (req.headers.origin !== undefined) throw new HttpError(403, 'bad_origin', 'hooks come from the agent, never a browser');
+    if (parts.length === 5) {
+      // notify asks first and sends its token only if the answer proves this is its coordinator.
+      const challenge = parseHookChallenge(await readJsonBody(req));
+      if (challenge === undefined || this.#options.hookTokens === undefined) throw new HttpError(400, 'bad_request', 'expected {nonce}');
+      return sendJson(res, 200, { proof: this.#options.hookTokens.proof(id, challenge.nonce, this.#port) });
+    }
     const token = bearerToken(req.headers.authorization, CREDENTIAL_PATTERN);
     const text = await readBodyText(req);
     const parsed = parseHookIngress(text);
@@ -503,7 +511,7 @@ export class CoordinatorServer {
 
   /** Closes event streams whose credential has expired or been revoked. */
   #recheckStreams(): void {
-    for (const [ws, credential] of this.#sockets) if (!this.#options.credentials.isValid(credential)) ws.close(TERMINAL_CLOSE.policy, 'the credential was revoked');
+    for (const [ws, credential] of this.#sockets) if (!this.#options.credentials.isValid(credential)) ws.close(TERMINAL_CLOSE.policy, 'signed out: the credential expired or was revoked');
     for (const [res, credential] of this.#streams) if (!this.#options.credentials.isValid(credential)) res.destroy();
   }
 

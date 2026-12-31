@@ -104,9 +104,13 @@ describe('dashboard (browser)', () => {
     assert.equal(new URL(page.url()).hash, '');
 
     await page.getByRole('button', { name: 'New session' }).click();
-    await page.getByLabel('Folder (absolute path)').fill(work);
+    // Esc closes the launcher.
+    await page.keyboard.press('Escape');
+    await page.getByRole('form', { name: 'New session' }).waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: 'New session' }).click();
+    await page.getByLabel(/^Folder/).fill(work);
     await page.getByLabel('Name (optional)').fill('ui-test');
-    await page.getByRole('button', { name: 'Start' }).click();
+    await page.getByRole('button', { name: 'Start session' }).click();
     await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
     await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
 
@@ -123,9 +127,9 @@ describe('dashboard (browser)', () => {
     await page.getByRole('navigation').or(page.getByRole('complementary', { name: 'Sessions' })).getByText('Needs you').waitFor();
     await page.keyboard.type('stop');
     await page.keyboard.press('Enter');
-    await inbox.getByRole('button', { name: 'Done' }).waitFor();
+    await inbox.getByRole('button', { name: 'Review' }).waitFor();
     assert.equal(await inbox.getByText('Fake agent needs your permission to use Bash').count(), 0, 'the turn ended, so the permission is superseded');
-    await inbox.getByRole('button', { name: 'Done' }).click();
+    await inbox.getByRole('button', { name: 'Review' }).click();
     await inbox.getByText('No finished turns.').waitFor();
     assert.match(await terminalText(page), /got permission[\s\S]*got stop/);
     if (process.env['AGENT_HANGAR_SCREENSHOT'] !== undefined) await page.screenshot({ path: process.env['AGENT_HANGAR_SCREENSHOT'] });
@@ -141,13 +145,58 @@ describe('dashboard (browser)', () => {
     await second.getByRole('button', { name: /ui-test/ }).waitFor();
     await second.close();
 
-    // A different browser profile has no credential.
+    // The keyboard is never trapped: F6 leaves the terminal for the session's buttons.
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.press('F6');
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Stop');
+
+    // A different browser profile has no credential; pasting a fresh `open --print` link (a hash-only change)
+    // signs it in without a reload.
     const stranger = await (await browser.newContext()).newPage();
     await stranger.goto(new URL('/', link.codeUrl!).href);
     await stranger.getByText('This tab is not signed in').waitFor();
+    const fresh = await openDashboard(paths, (await findCoordinator(paths))!, { print: true });
+    await stranger.goto(fresh.codeUrl!);
+    await stranger.getByRole('button', { name: /ui-test/ }).waitFor();
+    await stranger.close();
+
+    // Stop, then Close & remove asks first; the last output stays on screen meanwhile.
+    await page.getByRole('button', { name: 'Stop' }).click();
+    await page.getByText(/This session has ended/).waitFor();
+    assert.match(await terminalText(page), /got stop/, 'the last output is still shown');
+    await page.getByRole('button', { name: 'Close & remove' }).click();
+    await page.getByRole('group', { name: 'Confirm removal' }).getByRole('button', { name: 'Keep' }).click();
+    await page.getByRole('button', { name: /ui-test/ }).waitFor();
 
     assert.deepEqual(await violations(), [], 'no CSP violations');
     assert.deepEqual(errors, [], 'no page errors');
+    await context.close();
+  });
+
+  it('is usable at 390x844: panes stack, nothing scrolls sideways, and the PTY keeps a usable size', async () => {
+    const found = await findCoordinator(paths);
+    const link = await openDashboard(paths, found!, { print: true });
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const page = await context.newPage();
+    const { errors } = await watch(page);
+    await page.goto(link.codeUrl!);
+    await page.getByRole('button', { name: 'New session' }).click();
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByLabel('Name (optional)').fill('phone');
+    await page.getByRole('button', { name: 'Start session' }).click();
+    await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'no horizontal page scroll');
+    const box = await page.locator('[data-testid="terminal"]').boundingBox();
+    assert.ok(box !== null && box.width > 300, `the terminal is usable: ${JSON.stringify(box)}`);
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.type('size');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => /size \d+x\d+/.test(document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent ?? ''));
+    const [, cols, rows] = /size (\d+)x(\d+)/.exec(await terminalText(page))!;
+    assert.ok(Number(cols) >= 40 && Number(rows) >= 10, `PTY ${cols}x${rows}`);
+    if (process.env['AGENT_HANGAR_SCREENSHOT'] !== undefined) await page.screenshot({ path: process.env['AGENT_HANGAR_SCREENSHOT'].replace(/\.png$/, '-390.png'), fullPage: true });
+    assert.deepEqual(errors, []);
     await context.close();
   });
 });

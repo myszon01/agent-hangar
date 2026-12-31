@@ -8,6 +8,7 @@ import { InboxError, InboxManager } from '../../src/coordinator/inbox.ts';
 import type { SseEvent } from '../../src/protocol/events.ts';
 
 const S1 = 's_01JH0000000000000000000001';
+const S2 = 's_01JH0000000000000000000002';
 
 function manager(state: string, lines: string[] = []): { inbox: InboxManager; events: SseEvent[] } {
   const log = new EventLog('test');
@@ -28,13 +29,15 @@ describe('InboxManager', () => {
     inbox.apply(S1, [{ type: 'permission', title: 'Needs your permission' }]);
     assert.equal(inbox.attention(S1), 'needs-you');
     assert.deepEqual(events.map((e) => e.type), ['attention.changed', 'attention.changed', 'inbox.created', 'attention.changed']);
+    inbox.apply(S2, [{ type: 'session-started' }, { type: 'prompt-submitted' }]);
     await inbox.flush();
 
     const again = manager(state).inbox;
     assert.equal(again.inbox().length, 1, 'the open item is still there');
     assert.equal(again.inbox()[0]!.title, 'Needs your permission');
     again.resolve(again.inbox()[0]!.id, { outcome: 'dismissed' });
-    assert.equal(again.attention(S1), 'unknown', 'running is not trusted across a restart');
+    assert.equal(again.attention(S1), 'idle', 'it was waiting on the permission, not working');
+    assert.equal(again.attention(S2), 'unknown', 'running is not trusted across a restart');
     assert.throws(() => again.resolve('i_01JH0000000000000000000000', { outcome: 'dismissed' }), (e: unknown) => e instanceof InboxError && e.code === 'not_found');
   });
 

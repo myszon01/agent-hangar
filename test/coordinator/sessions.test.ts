@@ -3,6 +3,7 @@
  * adapter, a real session host started from an installed copy of this checkout, and the HTTP routes.
  */
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -16,7 +17,7 @@ import { loadOrCreateHostSecret } from '../../src/platform/secret.ts';
 import { installVersion, packageCopyFiles, readRefs } from '../../src/platform/versions.ts';
 import { defaultHostConnector } from '../../src/coordinator/hosts.ts';
 import { CoordinatorRunningError, startCoordinator, type CoordinatorOptions, type RunningCoordinator } from '../../src/coordinator/main.ts';
-import { isRefusedWindowsCwd } from '../../src/coordinator/sessions.ts';
+import { expandHome, isRefusedWindowsCwd } from '../../src/coordinator/sessions.ts';
 import type { HostConnector } from '../../src/coordinator/hosts.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { bucketId, bucketKeyFor } from '../../src/protocol/groups.ts';
@@ -126,7 +127,7 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal(view.name, 'first');
       assert.equal(view.cwd, work);
       assert.equal(view.resumable, false);
-      assert.deepEqual(Object.keys(view).sort(), ['attention', 'colour', 'createdAt', 'cwd', 'exitCode', 'groupId', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status'].sort());
+      assert.deepEqual(Object.keys(view).sort(), ['attention', 'colour', 'createdAt', 'cwd', 'exitCode', 'exitSignal', 'groupId', 'hooksSilent', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status'].sort());
       // The automatic bucket of a cwd outside any repository (case-folded on Windows, whose paths compare that way).
       assert.equal(view.groupId, bucketId(bucketKeyFor({ cwd: work, platform: process.platform })));
 
@@ -385,6 +386,12 @@ describe('sessions: launch, stop, resume, remove', () => {
     for (const p of refused) assert.equal(isRefusedWindowsCwd(p, 'win32'), true, p);
     for (const p of ['C:\\Users\\me', 'C:/Users/me', 'd:\\']) assert.equal(isRefusedWindowsCwd(p, 'win32'), false, p);
     assert.equal(isRefusedWindowsCwd('//srv/x', 'linux'), false, 'not applied on POSIX');
+  });
+
+  it('expands ~ and ~/x to the home directory, and nothing else', () => {
+    assert.equal(expandHome('~', '/home/u'), '/home/u');
+    assert.equal(expandHome('~/src/app', '/home/u'), path.join('/home/u', 'src/app'));
+    for (const p of ['~other/x', '/abs/~/x', 'rel/~']) assert.equal(expandHome(p, '/home/u'), p);
   });
 });
 
@@ -703,6 +710,39 @@ describe('sessions: hooks and the inbox', () => {
     }
   });
 
+  it('after a restart on another port, hooks reach the new coordinator; a squatter on the old port gets no token', async () => {
+    const paths = fresh();
+    const first = await harness(paths);
+    first.control.hooks = true;
+    const s = sessionOf(await first.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+    await eventually(async () => sessionOf(await first.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
+    const oldPort = first.coordinator.port;
+    await first.close();
+
+    const seen: { url: string; authorization?: string; body: string }[] = [];
+    const squatter = createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', () => {
+        seen.push({ url: req.url ?? '', ...(req.headers.authorization !== undefined && { authorization: req.headers.authorization }), body });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ proof: '0'.repeat(64) }));
+      });
+    });
+    await new Promise<void>((r) => squatter.listen(oldPort, '127.0.0.1', r));
+    const second = await harness(paths);
+    try {
+      assert.notEqual(second.coordinator.port, oldPort);
+      await eventually(async () => (await statusOf(second, s.id)) === 'running');
+      await second.coordinator.hosts.current!.client.write(hostIdOf(paths, s.id), 'permission\r');
+      await eventually(async () => ((await second.api('GET', '/api/inbox')).body['inbox'] as unknown[]).length === 1);
+      assert.ok(seen.every((r) => r.authorization === undefined && r.url.endsWith('/challenge')), JSON.stringify(seen));
+    } finally {
+      await second.close();
+      squatter.close();
+    }
+  });
+
   it('a hook token stops working when its session exits', async () => {
     const h = await harness();
     try {
@@ -739,6 +779,10 @@ describe('sessions: hooks and the inbox', () => {
       const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
       await eventually(() => lines.some((l) => l.includes(`session ${s.id} sent no hook`)));
       assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'unknown');
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).hooksSilent, true, 'the view says so, for the dashboard');
+      await h.api('POST', `/api/sessions/${s.id}/stop`, {});
+      await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).hooksSilent, false, 'only while it runs');
     } finally {
       await h.close();
     }
@@ -831,6 +875,30 @@ describe('sessions: terminal WebSocket', () => {
       assert.equal((await c.closed).code, 1008);
       b.ws.close();
       await b.closed;
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a too-small viewer never squeezes the PTY below usable, and the size returns to the remaining viewer', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      const desk = await viewer(h, s.id);
+      await eventually(() => desk.output().includes('fake agent ready'));
+      desk.ws.send(JSON.stringify({ type: 'resize', cols: 120, rows: 40 }));
+      desk.ws.send(JSON.stringify({ type: 'input', data: 'size\r' }));
+      await eventually(() => desk.output().includes('size 120x40'));
+      const phone = await viewer(h, s.id);
+      phone.ws.send(JSON.stringify({ type: 'resize', cols: 2, rows: 3 }));
+      phone.ws.send(JSON.stringify({ type: 'input', data: 'size\r' }));
+      await eventually(() => desk.output().includes('size 40x10'));
+      phone.ws.close();
+      await phone.closed;
+      await eventually(() => desk.messages.some((m) => m['type'] === 'size' && m['cols'] === 120 && m['sizeOwner'] === true));
+      desk.ws.send(JSON.stringify({ type: 'input', data: 'size\r' }));
+      await eventually(() => desk.output().split('size 120x40').length === 3); // The PTY is back at the desk size.
+      desk.ws.close();
     } finally {
       await h.close();
     }

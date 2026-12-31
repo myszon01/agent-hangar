@@ -4,14 +4,21 @@
  * - without AGENT_HANGAR_SESSION_ID, AGENT_HANGAR_URL and AGENT_HANGAR_HOOK_TOKEN it exits 0 at once (a session
  *   Hangar didn't start);
  * - the payload is stdin (Claude Code) or the last argument (Codex), at most 64 KiB, the rest discarded;
- * - one POST, 750 ms in all; any failure is silent and exits 0;
+ * - the token goes only to a listener that first proves it is this session's coordinator: it answers a challenge
+ *   with an HMAC keyed by the token's hash (section 5.5). Something else on the old port gets a nonce, never the
+ *   token. The coordinator is the one coordinator.json names now (AGENT_HANGAR_DISCOVERY), so a coordinator that
+ *   came back on another port is followed; then the URL the session was started with;
+ * - 750 ms in all; any failure is silent and exits 0;
  * - nothing on stdout ever (Claude reads some hooks' stdout), nothing on stderr unless AGENT_HANGAR_DEBUG=1;
  * - it never returns a hook decision or exits 2.
  * It imports only `node:` built-ins and src/protocol, so it starts fast (ESLint enforces this).
  */
-import { realpathSync } from 'node:fs';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { closeSync, openSync, readSync, realpathSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HOOK_LIMITS, encodeHookIngress } from '../protocol/events.ts';
+import { HOOK_LIMITS, HOOK_PROOF_PATTERN, encodeHookIngress, hookProofInput } from '../protocol/events.ts';
+import { HTTP_LIMITS, parseDiscoveryFile } from '../protocol/http.ts';
 import { isSessionId } from '../protocol/ids.ts';
 import { isAgentKind, type AgentKind } from '../protocol/session.ts';
 
@@ -20,7 +27,8 @@ export const NOTIFY_LIMITS = { totalMs: 750, stdinMs: 400, maxPayloadBytes: HOOK
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 export interface NotifyTarget {
-  url: string;
+  /** Where to report, in order: the coordinator discovery names now, then the one the session started with. */
+  origins: string[];
   token: string;
   sessionId: string;
 }
@@ -42,7 +50,57 @@ export function notifyTarget(env: NodeJS.ProcessEnv): NotifyTarget | undefined {
   if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname) || url.port === '' || url.pathname !== '/' || url.search !== '' || url.hash !== '' || url.username !== '' || url.password !== '') {
     return undefined;
   }
-  return { url: `${url.origin}/api/hooks/${sessionId}`, token, sessionId };
+  const origins = [url.origin];
+  const discovered = discoveredOrigin(env['AGENT_HANGAR_DISCOVERY']);
+  if (discovered !== undefined && discovered !== url.origin) origins.unshift(discovered);
+  return { origins, token, sessionId };
+}
+
+/** The origin coordinator.json names, read bounded and validated; undefined if there is none. */
+function discoveredOrigin(file: string | undefined): string | undefined {
+  if (file === undefined || !path.isAbsolute(file) || path.basename(file) !== 'coordinator.json') return undefined;
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, 'r');
+    const buffer = Buffer.alloc(HTTP_LIMITS.maxDiscoveryBytes + 1);
+    const read = readSync(fd, buffer, 0, buffer.length, 0);
+    const discovery = parseDiscoveryFile(buffer.subarray(0, read).toString('utf8'));
+    if (discovery === undefined) return undefined;
+    return `http://${discovery.host === '::1' ? '[::1]' : discovery.host}:${discovery.port}`;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** True if the listener at `origin` proves it holds this session's token hash (section 5.5). */
+async function verify(origin: string, target: NotifyTarget, signal: AbortSignal): Promise<boolean> {
+  const nonce = randomBytes(24).toString('base64url');
+  const res = await fetch(`${origin}/api/hooks/${target.sessionId}/challenge`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ nonce }),
+    redirect: 'error',
+    signal,
+  });
+  if (res.status !== 200) {
+    await res.body?.cancel();
+    return false;
+  }
+  const text = await res.text();
+  if (text.length > 1024) return false;
+  let proof: unknown;
+  try {
+    proof = (JSON.parse(text) as { proof?: unknown }).proof;
+  } catch {
+    return false;
+  }
+  if (typeof proof !== 'string' || !HOOK_PROOF_PATTERN.test(proof)) return false;
+  const key = createHash('sha256').update(target.token).digest();
+  const port = Number(new URL(origin).port);
+  const expected = createHmac('sha256', key).update(hookProofInput(target.sessionId, nonce, port)).digest();
+  return timingSafeEqual(expected, Buffer.from(proof, 'hex'));
 }
 
 /** `claude:stop` → {agent, event}; undefined for anything else. */
@@ -113,16 +171,24 @@ export async function runNotify(argv: readonly string[], io: NotifyIo): Promise<
     }
     const text = argv.length > 1 ? argv[argv.length - 1]! : await readStdin(io.stdin, NOTIFY_LIMITS.stdinMs);
     const body = encodeHookIngress(event.agent, event.event, parsePayload(text));
-    const remaining = Math.max(50, NOTIFY_LIMITS.totalMs - (Date.now() - started));
-    const res = await fetch(target.url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${target.token}` },
-      body,
-      redirect: 'error',
-      signal: AbortSignal.timeout(remaining),
-    });
-    if (!res.ok) io.debug(`notify: the coordinator answered ${res.status}`);
-    await res.body?.cancel();
+    const signal = AbortSignal.timeout(Math.max(50, NOTIFY_LIMITS.totalMs - (Date.now() - started)));
+    for (const origin of target.origins) {
+      const proven = await verify(origin, target, signal).catch(() => false);
+      if (!proven) {
+        io.debug(`notify: ${origin} is not this session's coordinator; nothing sent`);
+        continue;
+      }
+      const res = await fetch(`${origin}/api/hooks/${target.sessionId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${target.token}` },
+        body,
+        redirect: 'error',
+        signal,
+      });
+      if (!res.ok) io.debug(`notify: the coordinator answered ${res.status}`);
+      await res.body?.cancel();
+      return 0;
+    }
   } catch (error) {
     io.debug(`notify: ${error instanceof Error ? error.message : String(error)}`);
   }
