@@ -15,6 +15,7 @@ describe('cleanText', () => {
   it('removes control, bidi and lone surrogate characters', () => {
     assert.equal(cleanText('a\u0000b\u001b[31mc\u009bd', 100), 'ab[31mcd');
     assert.equal(cleanText('x\u202ey\u2066z', 100), 'xyz');
+    assert.equal(cleanText('a\u200bb\u200cc\u200dd\u2060e\ufefff\u200eg\u200fh\u061ci', 100), 'abcdefghi', 'zero-width characters and bidi marks');
     assert.equal(cleanText('a\ud800b\udc00c', 100), 'abc');
     assert.equal(cleanText('line1\nline2\tx', 100), 'line1line2x');
     assert.equal(cleanText('line1\nline2\tx', 100, { multiline: true }), 'line1\nline2\tx');

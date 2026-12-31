@@ -54,7 +54,9 @@ export function payloadText(payload: unknown, key: string, maxChars = 300): stri
   if (typeof payload !== 'object' || payload === null) return undefined;
   const value = (payload as Record<string, unknown>)[key];
   if (typeof value !== 'string') return undefined;
-  const text = cleanText(value, maxChars).trim();
+  // Cut visibly: a message longer than the limit ends in "…", so it is never shown as the whole message.
+  const full = cleanText(value, maxChars + 1).trim();
+  const text = full.length > maxChars ? `${cleanText(full, maxChars - 1).trimEnd()}…` : full;
   return text === '' ? undefined : text;
 }
 

@@ -43,6 +43,11 @@ describe('Codex adapter (@openai/codex 0.180.0, section 6.4)', () => {
     assert.deepEqual(parseCodexHook('other', fixture.payload).signals, []);
     const long = parseCodexHook('turn-complete', { ...fixture.payload, 'last-assistant-message': 'x'.repeat(10_000) }).signals[0] as { text: string };
     assert.ok(long.text.length <= 300);
+    // Client A's repro: a message cut at the limit says so, with "…" as its last character.
+    const words = parseCodexHook('turn-complete', { ...fixture.payload, 'last-assistant-message': 'word '.repeat(400) }).signals[0] as { text: string };
+    assert.ok(words.text.length <= 300 && words.text.endsWith('word…'), words.text.slice(-20));
+    const exact = parseCodexHook('turn-complete', { ...fixture.payload, 'last-assistant-message': 'y'.repeat(300) }).signals[0] as { text: string };
+    assert.equal(exact.text, 'y'.repeat(300), 'a message that fits is not marked as cut');
   });
 
   it('says approval requests arrive with 7b, and warns when the user\'s config.toml has its own notify', () => {
