@@ -56,6 +56,8 @@ export interface ConversationRef {
 export interface SessionExit {
   code?: number;
   signal?: string;
+  /** Hangar's own Stop ended it (the signal, if any, is the one Hangar sent). */
+  stoppedByHangar?: true;
 }
 
 /**
@@ -110,6 +112,8 @@ export interface SessionView {
   exitCode: number | null;
   /** The signal that ended it (e.g. `SIGKILL`), when one did. */
   exitSignal: string | null;
+  /** Hangar's Stop ended its last run (so its signal is Hangar's, not a crash). */
+  stoppedByHangar: boolean;
   /** No hook has arrived since it started, past the silence limit: its status can't be trusted (section 6.1). */
   hooksSilent: boolean;
   createdAt: string;
@@ -127,7 +131,7 @@ export function statusUnknown(view: Pick<SessionView, 'hooksSilent' | 'attention
 
 export const SESSION_VIEW_FIELDS = [
   'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'colour', 'resumable', 'exitCode', 'exitSignal',
-  'hooksSilent', 'createdAt', 'recreatedFromId',
+  'stoppedByHangar', 'hooksSilent', 'createdAt', 'recreatedFromId',
 ] as const satisfies readonly (keyof SessionView)[];
 
 /**
@@ -147,6 +151,7 @@ export function projectSessionView(record: SessionRecord, attention: SessionAtte
     resumable: record.conversationRef !== undefined && record.status !== 'running' && record.status !== 'starting',
     exitCode: typeof record.exit?.code === 'number' ? record.exit.code : null,
     exitSignal: typeof record.exit?.signal === 'string' ? record.exit.signal : null,
+    stoppedByHangar: record.exit?.stoppedByHangar === true,
     hooksSilent: record.hooksSilent === true && (record.status === 'running' || record.status === 'starting'),
     createdAt: record.createdAt,
     recreatedFromId: record.recreatedFromId ?? null,

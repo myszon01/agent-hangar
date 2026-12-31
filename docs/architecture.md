@@ -301,7 +301,8 @@ Wording follows the UX review:
   ID, and `recreatedFromId` kept for lineage. Never silently starts a fresh conversation: no reference means no
   Resume button.
 
-Exit states are distinct: **exited** (exit code 0 after Stop or a normal quit), **crashed** (non-zero exit or a
+Exit states are distinct: **exited** (exit code 0 after Stop or a normal quit; a Stop from Hangar is recorded as
+`stoppedByHangar` and shown as "stopped from Hangar", not as the signal Hangar sent), **crashed** (non-zero exit or a
 signal Hangar didn't send; shows the exit code or signal and offers Resume / Restart fresh), and **lost** (the host
 went away; [7](#7-reconnect-and-resync)).
 
@@ -312,7 +313,9 @@ crashed one gets a tip from Hangar only where its exit code or signal says somet
 is often the system running out of memory; 127, a command not found; SIGINT, SIGTERM, SIGSEGV). Open full log
 (`GET /api/sessions/:id/log`) is the last 256 KiB of the run's output (the host's largest tail), kept by the
 coordinator at exit next to the last output and served as plain text: `terminalText` in `src/protocol` drops escape
-sequences, OSC strings and controls, and a carriage return writes its line over. It is shown in the dashboard, not
+sequences, OSC strings and controls, and a carriage return writes its line over. Bidi controls and invisible
+zero-width characters (the set `cleanText` removes) are written out as `<U+202E>` and shown muted, so the log stays
+faithful but can't display one name as another. It is shown in the dashboard, not
 a new tab, since a new tab has no credential; it says when output before those 256 KiB is gone. A dashboard with no
 sessions yet shows a first-run card in place of "Select a session".
 
@@ -500,9 +503,11 @@ is from another instance or older than the buffer, the server sends a single `re
   marker (`ESC[200~` … `ESC[201~` are sent whole), and sends them in order on the same socket. The server
   forwards them in order; a paste interrupted by a disconnect is not resent ([7](#7-reconnect-and-resync)).
   Pastes over 1 MiB ask for confirmation in the UI.
-- **Terminal size ownership**: the PTY has one size. The **size owner** is the most recently *focused writable*
-  viewer (keyboard focus or input in the terminal); only its `resize` frames change the PTY. Other viewers render
-  at the owner's size (scaled or scrolled). A remote viewer (v0.2 phone) never becomes size owner unless the user
+- **Terminal size ownership**: the PTY has one size. The **size owner** is the writable viewer that last typed in
+  the terminal; only its `resize` frames change the PTY. Opening or watching a session never takes the size from
+  another tab (the agent isn't resized because someone looked): a viewer's `resize` takes it only when no tab has
+  it (the first tab, or after the owner left). Focus alone doesn't take it in v0.1 (that would need a claim frame).
+  Other viewers render at the owner's size (scaled or scrolled). A remote viewer (v0.2 phone) never becomes size owner unless the user
   taps "Fit to this screen", which takes ownership until the desktop sends input again.
 - **Read-only**: when the session or global switch is read-only, input frames are dropped and counted, never
   forwarded; the change is announced with a `mode` frame.
@@ -1615,7 +1620,7 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Terminal footer: "Typing on" (who has the size) and `cols×rows` | Done in 8a |
 | The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | 8, with the group editing it needs |
 | The launcher's Group field | 8 (groups are automatic by git repository until then) |
-| The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | Done in 8a as state cards: crashed, exited and lost sessions, and first run. "Plan coordinator stopped" comes with the plan board (v0.3); "Hangar isn't running" is the existing banner |
+| The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | Done in 8a as state cards: crashed, exited and lost sessions, and first run. The first-run card's "an agent is detected, and Hangar offers to install its hooks" is not in 8a: detection comes with `doctor` (10), and Hangar never installs hooks into the user's settings ([6.3](#63-claude-code)); sessions it starts get them. "Plan coordinator stopped" comes with the plan board (v0.3); "Hangar isn't running" is the existing banner |
 | Command palette Tab actions and the `>` command prefix | 8, with the palette |
 | Ctrl+N for New session | 8 (accessibility pass: every shortcut is listed and avoids keys the terminal needs) |
 | "1 new ↑" in the inbox when items arrive above the fold | 8 |

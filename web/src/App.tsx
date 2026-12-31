@@ -34,6 +34,7 @@ function statusText(session: SessionView): string {
 }
 
 function exitText(session: SessionView): string {
+  if (session.stoppedByHangar) return ' (stopped from Hangar)';
   if (session.exitSignal !== null) return ` (ended by ${session.exitSignal})`;
   return session.exitCode !== null ? ` (exit code ${session.exitCode})` : '';
 }
@@ -101,7 +102,12 @@ function StateCard({ session, noResumeReason, onRun }: { session: SessionView; n
             </span>
             <button type="button" autoFocus onClick={() => setLog(undefined)}>Close</button>
           </div>
-          {log !== 'loading' && log !== null && <pre tabIndex={0}>{log.text}</pre>}
+          {log !== 'loading' && log !== null && (
+            <pre tabIndex={0}>
+              {/* Invisible format characters come written out (<U+202E>): shown muted, so they read as marks. */}
+              {log.text.split(/(<U\+[0-9A-F]{4}>)/).map((part, i) => (i % 2 === 1 ? <span key={i} className="invisible-mark">{part}</span> : part))}
+            </pre>
+          )}
         </div>
       )}
     </section>

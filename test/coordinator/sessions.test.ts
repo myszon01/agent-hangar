@@ -167,7 +167,7 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal(view.name, 'first');
       assert.equal(view.cwd, work);
       assert.equal(view.resumable, false);
-      assert.deepEqual(Object.keys(view).sort(), ['attention', 'colour', 'createdAt', 'cwd', 'exitCode', 'exitSignal', 'groupId', 'hooksSilent', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status'].sort());
+      assert.deepEqual(Object.keys(view).sort(), ['attention', 'colour', 'createdAt', 'cwd', 'exitCode', 'exitSignal', 'groupId', 'hooksSilent', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status', 'stoppedByHangar'].sort());
       // The automatic bucket of a cwd outside any repository (case-folded on Windows, whose paths compare that way).
       assert.equal(view.groupId, bucketId(bucketKeyFor({ cwd: work, platform: process.platform })));
 
@@ -189,6 +189,7 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal((await h.api('POST', `/api/sessions/${view.id}/resume`, {})).status, 409, 'running: nothing to resume');
       assert.equal((await h.api('POST', `/api/sessions/${view.id}/stop`, {})).status, 200);
       await eventually(async () => (await statusOf(h, view.id)) === 'exited');
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${view.id}`)).stoppedByHangar, true, 'Hangar stopped it');
       assert.equal((await h.api('POST', `/api/sessions/${view.id}/stop`, {})).status, 409, 'already stopped');
 
       const notResumable = await h.api('POST', `/api/sessions/${view.id}/resume`, {});
@@ -228,6 +229,7 @@ describe('sessions: launch, stop, resume, remove', () => {
       await eventually(async () => (await statusOf(h, clean.id)) === 'exited');
       await eventually(async () => (await statusOf(h, crash.id)) === 'crashed');
       assert.equal(sessionOf(await h.api('GET', `/api/sessions/${crash.id}`)).exitCode, 3);
+      assert.deepEqual([clean.id, crash.id].map((id) => h.coordinator.sessions.view(id).stoppedByHangar), [false, false], 'they exited on their own');
       // Recorded, so the host can drop its own record of the exit.
       const host = h.coordinator.hosts.current!;
       await eventually(async () => (await host.client.list()).length === 0);
@@ -1311,10 +1313,11 @@ describe('sessions: terminal WebSocket', () => {
       assert.ok(!c.output().includes('got two'), 'nothing before its offset');
       assert.equal(c.messages.find((m) => m['type'] === 'replay-start')!['from'], at);
 
-      // Resize: a viewer's first resize takes the size (it was just opened); then only the owner resizes, and
-      // typing takes the size back.
+      // Resize: opening a session never takes the size from the tab that has it (b, which typed last): only the
+      // owner resizes, and typing takes the size.
       c.ws.send(JSON.stringify({ type: 'resize', cols: 90, rows: 20 }));
-      await eventually(() => b.messages.some((m) => m['type'] === 'size' && m['cols'] === 90 && m['sizeOwner'] === false));
+      await new Promise((r) => setTimeout(r, 200));
+      assert.ok(!b.messages.some((m) => m['type'] === 'size' && m['cols'] === 90), 'a tab that only opened the session does not resize it');
       b.ws.send(JSON.stringify({ type: 'resize', cols: 120, rows: 40 }));
       await eventually(() => c.messages.some((m) => m['type'] === 'size' && m['cols'] === 120 && m['sizeOwner'] === false));
       c.ws.send(JSON.stringify({ type: 'resize', cols: 91, rows: 21 }));

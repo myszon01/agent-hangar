@@ -116,6 +116,7 @@ export function sanitizeSessionRecord(raw: unknown): SessionRecord | undefined {
     const exit: NonNullable<SessionRecord['exit']> = {};
     if (typeof raw.exit.code === 'number' && Number.isInteger(raw.exit.code)) exit.code = raw.exit.code;
     if (typeof raw.exit.signal === 'string' && /^SIG[A-Z0-9]{1,10}$/.test(raw.exit.signal)) exit.signal = raw.exit.signal;
+    if (raw.exit.stoppedByHangar === true) exit.stoppedByHangar = true;
     if (Object.keys(exit).length > 0) record.exit = exit;
   }
   return record;

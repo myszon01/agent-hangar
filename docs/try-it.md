@@ -136,8 +136,8 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    **Resume** continues the same Claude Code conversation; **Restart fresh** starts Claude Code again in the same
    folder with a new conversation; **Open full log** shows the last 256 KiB of output as plain text (Esc or
    **Close** hides it). **Close & remove** and then **Remove** removes the session with its inbox items.
-   *Crashed*: start another session, then in another terminal find its Claude Code process (`pgrep -fl claude`)
-   and `kill -9` it (Windows: end it in Task Manager; the card then shows its exit code). The card says **✕ The agent stopped unexpectedly (ended by SIGKILL)**, with a tip
+   *Crashed*: start another session, then in another terminal find its Claude Code process (`pgrep -af claude` on
+   Linux, `ps -ef | grep claude` on macOS) and `kill -9` it (Windows: end it in Task Manager; the card then shows its exit code). The card says **✕ The agent stopped unexpectedly (ended by SIGKILL)**, with a tip
    from Hangar that something outside the agent killed it.
    *While it runs*, the terminal's header shows its size (`120×32`), and the line below the terminal says
    **Typing on here** in the window that sets the size, or **Typing on in another window** in a second tab until

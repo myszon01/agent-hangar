@@ -1,7 +1,10 @@
+import { isInvisibleFormat } from './json.ts';
+
 /**
  * Plain text from terminal output, for reading as a log (Open full log, section 7): escape sequences, OSC strings
  * and other controls are removed, CRLF becomes LF, and a carriage return within a line keeps only what was written
- * after it (progress bars). Pure; no Node APIs.
+ * after it (progress bars). Bidi controls and invisible zero-width characters (isInvisibleFormat) are written out
+ * as `<U+202E>`, so "\u202egnp.exe" can't display as "exe.png". Pure; no Node APIs.
  */
 export function terminalText(bytes: Uint8Array): string {
   const input = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
@@ -68,7 +71,7 @@ export function terminalText(bytes: Uint8Array): string {
     else if (c === 0x09 || (c >= 0x20 && c !== 0x7f && !(c >= 0x80 && c <= 0x9f))) {
       if (overwrite) line = '';
       overwrite = false;
-      line += input[i - 1];
+      line += isInvisibleFormat(c) ? `<U+${c.toString(16).toUpperCase().padStart(4, '0')}>` : input[i - 1];
     }
   }
   lines.push(line);

@@ -678,7 +678,7 @@ export class SessionManager {
   #recordExit(record: SessionRecord, exitCode: number, signal: number | undefined, stopRequested: boolean): void {
     const signalName = signal !== undefined && signal !== 0 ? SIGNAL_NAMES.get(signal) : undefined;
     record.status = stopRequested || (exitCode === 0 && signalName === undefined) ? 'exited' : 'crashed';
-    record.exit = { code: exitCode, ...(signalName !== undefined && { signal: signalName }) };
+    record.exit = { code: exitCode, ...(signalName !== undefined && { signal: signalName }), ...(stopRequested && { stoppedByHangar: true as const }) };
     this.#o.hookTokens.revoke(record.id);
     delete record.hooksSilent;
     const live = this.#live.get(record.id);

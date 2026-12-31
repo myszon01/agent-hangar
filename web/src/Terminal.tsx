@@ -320,7 +320,6 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
         {status === 'closed' && 'Disconnected'}
         {status === 'signed-out' && 'Signed out'}
         {status === 'exited' && `Exited (${exit ?? ''})`}
-        {size !== undefined && size.cols > 0 && <span className="terminal-size" aria-label={`${size.cols} columns by ${size.rows} rows`}>{size.cols}×{size.rows}</span>}
       </div>
       {trimmed && (
         <div className="terminal-trimmed" role="note">
@@ -344,9 +343,9 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
           </div>
         )}
       </div>
-      {size !== undefined && !size.readOnly && status === 'live' && (
+      {size !== undefined && size.cols > 0 && (
         <div className="terminal-footer" data-testid="terminal-footer">
-          {size.mine ? (
+          {!size.readOnly && status === 'live' && (size.mine ? (
             <span>
               <strong>Typing on</strong> here · the agent's terminal follows this window's size
             </span>
@@ -354,7 +353,8 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
             <span>
               <strong>Typing on</strong> in another window · shown at its size; type here to take over
             </span>
-          )}
+          ))}
+          <span className="terminal-size" aria-label={`${size.cols} columns by ${size.rows} rows`}>{size.cols}×{size.rows}</span>
         </div>
       )}
     </div>

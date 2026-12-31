@@ -20,6 +20,14 @@ describe('terminalText: terminal output as a plain-text log', () => {
     assert.equal(text('one\r\r\ntwo\r\r'), 'one\ntwo', 'a PTY can turn CR LF into CR CR LF');
   });
 
+  it('writes bidi controls and invisible zero-width characters out, so the log cannot spoof; keeps ZWJ and ZWNJ', () => {
+    assert.equal(text('\u202egnp.exe\u202c'), '<U+202E>gnp.exe<U+202C>');
+    const invisible = [0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069, 0x200e, 0x200f, 0x061c, 0x200b, 0x2060, 0xfeff];
+    for (const code of invisible) assert.equal(text(`a${String.fromCharCode(code)}b`), `a<U+${code.toString(16).toUpperCase().padStart(4, '0')}>b`);
+    assert.equal(text('\u{1F468}\u200d\u{1F469}'), '\u{1F468}\u200d\u{1F469}', 'ZWJ stays');
+    assert.equal(text('\u0645\u200c\u06cc'), '\u0645\u200c\u06cc', 'ZWNJ stays');
+  });
+
   it('keeps any text, and survives cut sequences and bad UTF-8', () => {
     assert.equal(text('é ✓ 😀'), 'é ✓ 😀');
     assert.equal(text('ok\x1b[31'), 'ok');

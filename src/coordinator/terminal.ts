@@ -472,12 +472,12 @@ export class TerminalHub {
       stream.client.write(stream.hostId, frame.data).catch(() => {});
       return;
     }
-    // Only the size owner resizes the PTY. A viewer's first resize takes the size (the viewer just opened is the
-    // one in front of someone), as does typing; later resizes count only from the owner. A viewer smaller than
-    // usable asks for the usable minimum (it scrolls), so a phone can't squeeze the agent to 2 columns.
-    const first = viewer.size === undefined;
+    // Only the size owner resizes the PTY. Opening or watching a session never takes the size from another tab
+    // (the agent's terminal isn't resized just because someone looked); typing does. A resize takes it only
+    // when no tab has it. A viewer smaller than usable asks for the usable minimum (it scrolls), so a phone can't
+    // squeeze the agent to 2 columns.
     viewer.size = { cols: Math.max(frame.cols, TERMINAL_LIMITS.usableCols), rows: Math.max(frame.rows, TERMINAL_LIMITS.usableRows) };
-    if (first || stream.sizeOwner === undefined) this.#takeSize(stream, viewer);
+    if (stream.sizeOwner === undefined) this.#takeSize(stream, viewer);
     else if (stream.sizeOwner === viewer) this.#applySize(stream, viewer);
   }
 
