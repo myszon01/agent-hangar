@@ -2,6 +2,7 @@
 import { fileURLToPath } from 'node:url';
 import type { AgentAdapter, AgentAdapters } from '../../src/agents/adapter.ts';
 import { parseClaudeHook } from '../../src/agents/claude.ts';
+import { payloadSpend } from '../../src/agents/script.ts';
 
 export const FAKE_AGENT = fileURLToPath(new URL('./fixtures/fake-agent.mjs', import.meta.url));
 
@@ -19,8 +20,13 @@ export function fakeAdapters(): { adapters: AgentAdapters; control: FakeAgentCon
   const control: FakeAgentControl = { extra: [], installed: true, hooks: false };
   const adapter: AgentAdapter = {
     kind: 'claude',
+    label: 'Claude Code',
+    model: { placeholder: 'sonnet', note: 'fake', supported: true },
+    spend: { reported: false, source: 'fake' },
+    startHook: true,
+    noResumeReason: 'Nothing to resume: the fake agent hadn\'t started a conversation yet.',
     detect: async () => (control.installed ? { executable: process.execPath, version: 'fake' } : undefined),
-    buildLaunch: ({ install, sessionDir, resume, notifyCommand }) => ({
+    buildLaunch: ({ install, sessionDir, resume, notifyCommand, model }) => ({
       argv: [
         install.executable,
         FAKE_AGENT,
@@ -28,11 +34,17 @@ export function fakeAdapters(): { adapters: AgentAdapters; control: FakeAgentCon
         sessionDir,
         ...(control.hooks ? ['--notify', JSON.stringify(notifyCommand)] : []),
         ...(resume !== undefined ? ['--resume', resume.value] : []),
+        ...(model !== undefined ? ['--model', model] : []),
         ...control.extra,
       ],
       env: { FAKE_AGENT: '1' },
     }),
-    parseHook: parseClaudeHook,
+    // Claude's parser, plus a `spend` event (as OpenCode and pi report it) for the spend tests.
+    parseHook: (event, payload) => {
+      if (event !== 'spend') return parseClaudeHook(event, payload);
+      const usd = payloadSpend(payload);
+      return { signals: [], ...(usd !== undefined && { spendUsd: usd }) };
+    },
   };
   return { adapters: new Map([['claude', adapter]]), control };
 }

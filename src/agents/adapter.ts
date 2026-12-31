@@ -27,6 +27,10 @@ export interface LaunchInput {
   notifyCommand: string[];
   /** Set for Resume: the agent continues this conversation. Never a fresh start in disguise (section 4.3). */
   resume?: ConversationRef;
+  /** The model asked for (shape-checked in src/protocol); passed with the agent's own flag. */
+  model?: string;
+  /** The environment the agent inherits (read-only), e.g. to find the agent's own config or session folders. */
+  env?: NodeJS.ProcessEnv;
 }
 
 /** An argument array and environment additions: never a shell string. */
@@ -39,6 +43,11 @@ export interface LaunchSpec {
 export interface HookResult {
   signals: AttentionSignal[];
   conversation?: ConversationRef;
+  /**
+   * Spend as the agent reports it, in US dollars, for this run of the agent (since this launch or resume),
+   * cumulative. Never an estimate by Hangar (Founder decision 2026-12-31); absent when the event carries none.
+   */
+  spendUsd?: number;
 }
 
 /** A launch the adapter refuses (an unsafe path, an invalid conversation reference); the message is for the user. */
@@ -46,13 +55,51 @@ export class LaunchRefusedError extends Error {
   override name = 'LaunchRefusedError';
 }
 
+/** What the launcher shows for an agent's model field. */
+export interface ModelHint {
+  /** Example values, as the agent's own flag takes them. */
+  placeholder: string;
+  /** One line on what the field takes, or why it is disabled. */
+  note: string;
+  /** False when the agent has no model flag Hangar can pass. */
+  supported: boolean;
+}
+
+/**
+ * Where the agent reports spend, for the spend cap (Founder decision 2026-12-31): always shown as "as reported by
+ * <agent>", never estimated. `reported` false disables the cap's field, with `source` as the reason.
+ */
+export interface SpendSource {
+  reported: boolean;
+  /** One sentence: where the figure comes from, or why there is none. */
+  source: string;
+}
+
 export interface AgentAdapter {
   kind: AgentKind;
+  /** The agent's name as people know it. */
+  label: string;
+  model: ModelHint;
+  spend: SpendSource;
+  /**
+   * Whether the agent reports its start through a hook. When it doesn't (Codex: its only hook is a finished turn),
+   * the session is Idle from launch and a quiet start is not taken for broken hooks.
+   */
+  startHook: boolean;
+  /** Why a session of this agent has nothing to resume yet, for the UI. */
+  noResumeReason: string;
   detect(env: NodeJS.ProcessEnv): Promise<AgentInstall | undefined>;
   /** Writes any hook config into `sessionDir`. Throws LaunchRefusedError if the launch can't be made safely. */
   buildLaunch(input: LaunchInput): LaunchSpec;
   /** Interprets one hook event (`event` as the hook config named it); the payload is untrusted. */
   parseHook?(event: string, payload: unknown): HookResult;
+  /** Things the launcher should say about launching this agent here (e.g. a user setting Hangar overrides). */
+  notes?(env: NodeJS.ProcessEnv): string[];
+  /**
+   * Whether a recorded conversation can be resumed now (pi: its session file exists; pi writes it after the
+   * first answer). Absent means it can. Cheap and synchronous: it runs for each session view.
+   */
+  canResume?(ref: ConversationRef, env: NodeJS.ProcessEnv): boolean;
 }
 
 export type AgentAdapters = ReadonlyMap<AgentKind, AgentAdapter>;

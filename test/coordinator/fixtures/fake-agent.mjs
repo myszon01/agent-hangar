@@ -3,15 +3,29 @@
 // `--exit <n>` exits with that code after a moment, like an agent that quits or crashes on its own.
 // `--notify <json argv>` makes it report like Claude Code: `session-start` at once (with a UUID session_id),
 // then one hook per line typed into its terminal: `prompt`, `permission`, `idle` or `stop`.
+//
+// As a stand-in for a real agent (scripts/stand-ins.mjs puts `claude`, `codex`, `opencode` and `pi` on PATH),
+// it reads the flags Hangar's adapter passes that agent and reports through the same path the agent would:
+// Claude Code's --settings hook commands (through sh, Git Bash's bash on Windows), Codex's -c notify argv,
+// OpenCode's plugin from OPENCODE_CONFIG / OPENCODE_CONFIG_CONTENT, pi's --extension. Words typed in its
+// terminal: `prompt`, `permission`, `allow` (OpenCode: the permission was answered), `idle`, `question`,
+// `answer` (pi: the question was answered), `stop` (the turn ends; OpenCode and pi add $0.0125 of reported
+// spend each turn), `error`, `size`, `fullscreen`, `flood N`, `quit`.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { setInterval, setTimeout } from 'node:timers';
 import path from 'node:path';
 
 const args = process.argv.slice(2);
 // `node --test` picks up every .mjs under test/; run that way (no arguments) there is nothing to do.
-if (args.length === 0) process.exit(0);
+if (args.length === 0 && globalThis.FAKE_AGENT_KIND === undefined) process.exit(0);
+// A stand-in answers --version and exits, as the real agents do (try-it's PATH check runs it).
+if (globalThis.FAKE_AGENT_KIND !== undefined && (args[0] === '--version' || args[0] === '-v')) {
+  process.stdout.write(`0.0.0-stand-in (fake ${globalThis.FAKE_AGENT_KIND})\n`);
+  process.exit(0);
+}
 const option = (name) => {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
@@ -24,16 +38,19 @@ if (dir !== undefined) {
     JSON.stringify({ args, cwd: process.cwd(), sessionId: process.env.AGENT_HANGAR_SESSION_ID ?? null, secretSeen: Object.keys(process.env).filter((k) => k.startsWith('AGENT_HANGAR_') && !ALLOWED.includes(k)), hooks: process.env.AGENT_HANGAR_HOOK_TOKEN !== undefined, hookToken: process.env.AGENT_HANGAR_HOOK_TOKEN ?? null }),
   );
 }
-const conversation = option('--resume') ?? randomUUID();
+const KIND = globalThis.FAKE_AGENT_KIND;
 const notifyArgv = option('--notify') === undefined ? undefined : JSON.parse(option('--notify'));
+const conversation = option('--resume') ?? randomUUID();
 const notify = (event, payload) => {
+  if (KIND !== undefined) return standIn.word(event, payload);
   if (notifyArgv === undefined) return;
   const child = spawn(notifyArgv[0], [...notifyArgv.slice(1), `claude:${event}`], { stdio: ['pipe', 'ignore', 'ignore'] });
   child.stdin.end(JSON.stringify({ session_id: conversation, hook_event_name: event, ...payload }));
 };
 // Like an Ink program at startup: asks the terminal where the cursor is and what it is. Only the tab that owns
 // the terminal, live, should answer (not a replay, not a second tab): tests read input-<pid>.log for that.
-process.stdout.write('fake agent ready\r\n\x1b[6n\x1b[c');
+const standIn = KIND === undefined ? undefined : await makeStandIn(KIND);
+process.stdout.write(`${standIn?.banner ?? 'fake agent'} ready\r\n\x1b[6n\x1b[c`);
 notify('session-start', { source: 'startup' });
 const exit = option('--exit');
 if (exit !== undefined) setTimeout(() => process.exit(Number(exit)), 200);
@@ -50,7 +67,8 @@ process.stdin.on('data', (data) => {
     // eslint-disable-next-line no-control-regex -- removing terminal replies
     const word = line.replace(/\x1b\[[0-9;?]*[Rc]/g, '').trim();
     line = '';
-    if (word === 'permission') notify('permission', { message: 'Fake agent needs your permission to use Bash' });
+    if (standIn !== undefined && ['prompt', 'permission', 'allow', 'idle', 'question', 'answer', 'stop', 'error'].includes(word)) standIn.word(word);
+    else if (word === 'permission') notify('permission', { message: 'Fake agent needs your permission to use Bash' });
     else if (word === 'idle') notify('idle', { message: 'Fake agent is waiting for your input' });
     else if (word === 'prompt' || word === 'stop') notify(word, {});
     else if (word === 'size') process.stdout.write(`size ${process.stdout.columns}x${process.stdout.rows}\r\n`);
@@ -69,3 +87,118 @@ process.stdin.on('data', (data) => {
     if (word === 'quit') setTimeout(() => process.exit(0), 50);
   }
 });
+
+/** The hook path of each real agent, driven by the flags its Hangar adapter passed. */
+async function makeStandIn(kind) {
+  const valueAfter = (flag) => {
+    const i = args.indexOf(flag);
+    return i >= 0 ? args[i + 1] : undefined;
+  };
+  const prefixed = (prefix) => args.find((a) => a.startsWith(prefix))?.slice(prefix.length);
+  const model = prefixed('--model=') ?? valueAfter('--model');
+  const describe = (resumed) => `fake ${kind}${model ? ` (model ${model})` : ''}${resumed ? ` resuming ${resumed}` : ''}`;
+  const quiet = (child) => child.on('error', () => {});
+  if (kind === 'claude') {
+    const file = valueAfter('--settings');
+    const hooks = file === undefined ? {} : JSON.parse(readFileSync(file, 'utf8')).hooks ?? {};
+    const sessionId = prefixed('--resume=') ?? randomUUID();
+    const run = (hook, matcher, payload) => {
+      for (const group of hooks[hook] ?? []) {
+        if (group.matcher !== undefined && group.matcher !== matcher) continue;
+        for (const h of group.hooks ?? []) {
+          const child = spawn(process.platform === 'win32' ? 'bash' : '/bin/sh', ['-c', h.command], { stdio: ['pipe', 'ignore', 'ignore'] });
+          quiet(child);
+          child.stdin.on('error', () => {});
+          child.stdin.end(JSON.stringify({ session_id: sessionId, hook_event_name: hook, ...payload }));
+        }
+      }
+    };
+    const map = { 'session-start': ['SessionStart'], prompt: ['UserPromptSubmit'], permission: ['Notification', 'permission_prompt', { message: 'Fake Claude needs your permission to use Bash' }], idle: ['Notification', 'idle_prompt', { message: 'Fake Claude is waiting for your input' }], stop: ['Stop'] };
+    return { banner: describe(prefixed('--resume=')), word: (w) => map[w] && run(map[w][0], map[w][1], map[w][2] ?? {}) };
+  }
+  if (kind === 'codex') {
+    const c = args.flatMap((a, i) => (a === '-c' ? [args[i + 1] ?? ''] : [])).find((v) => v.startsWith('notify='));
+    const argv = c === undefined ? undefined : JSON.parse(c.slice('notify='.length));
+    const resumed = args[0] === 'resume' ? args[1] : undefined;
+    const thread = resumed ?? randomUUID();
+    return {
+      banner: describe(resumed),
+      word: (w) => {
+        if (w !== 'stop' || argv === undefined) return;
+        const payload = { type: 'agent-turn-complete', 'thread-id': thread, 'turn-id': randomUUID(), cwd: process.cwd(), client: 'codex-tui', 'input-messages': ['(fake)'], 'last-assistant-message': 'Fake Codex finished.' };
+        quiet(spawn(argv[0], [...argv.slice(1), JSON.stringify(payload)], { stdio: 'ignore' }));
+      },
+    };
+  }
+  if (kind === 'opencode') {
+    const config = process.env.OPENCODE_CONFIG_CONTENT ? JSON.parse(process.env.OPENCODE_CONFIG_CONTENT) : process.env.OPENCODE_CONFIG ? JSON.parse(readFileSync(process.env.OPENCODE_CONFIG, 'utf8')) : {};
+    const plugins = [];
+    for (const url of config.plugin ?? []) {
+      const mod = await import(url);
+      for (const make of Object.values(mod)) plugins.push(await make({ directory: process.cwd() }));
+    }
+    const resumed = prefixed('--session=');
+    const hex = () => [...Array(12)].map(() => '0123456789abcdef'[Math.floor(Math.random() * 16)]).join('');
+    const b62 = () => [...Array(14)].map(() => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 62)]).join('');
+    const ses = resumed ?? `ses_${hex()}${b62()}`;
+    let n = 0;
+    let permission;
+    const emit = (type, properties) => {
+      for (const p of plugins) void p.event?.({ event: { id: `evt_${++n}`, type, properties } });
+    };
+    return {
+      banner: describe(resumed),
+      word: (w) => {
+        if (w === 'session-start') emit(resumed ? 'session.updated' : 'session.created', { sessionID: ses, info: { id: ses, title: 'fake', time: { created: Date.now(), updated: Date.now() } } });
+        else if (w === 'prompt') emit('message.updated', { sessionID: ses, info: { id: `msg_${++n}`, role: 'user' } });
+        else if (w === 'permission') {
+          permission = `per_${b62()}`;
+          emit('permission.asked', { id: permission, sessionID: ses, permission: 'bash', patterns: ['rm -rf build'], metadata: { command: 'rm -rf build' }, always: [] });
+        } else if (w === 'allow' && permission) emit('permission.replied', { sessionID: ses, requestID: permission, reply: 'once' });
+        else if (w === 'stop') {
+          emit('message.updated', { sessionID: ses, info: { id: `msg_turn_${n}`, role: 'assistant', cost: 0.0125 } });
+          emit('session.status', { sessionID: ses, status: { type: 'idle' } });
+          emit('session.idle', { sessionID: ses });
+        } else if (w === 'error') emit('session.error', { sessionID: ses, error: { name: 'APIError', data: { message: 'fake overload' } } });
+      },
+    };
+  }
+  if (kind === 'pi') {
+    const handlers = new Map();
+    const pi = { on: (name, fn) => handlers.set(name, [...(handlers.get(name) ?? []), fn]) };
+    for (let i = 0; i < args.length; i++) if (args[i] === '--extension' || args[i] === '-e') (await import(pathToFileURL(args[i + 1]).href)).default(pi);
+    const resumed = valueAfter('--session');
+    // Like pi, the session file is written once there is an answer; only into PI_CODING_AGENT_DIR, so a trial never
+    // writes into your real ~/.pi.
+    const agentDir = process.env.PI_CODING_AGENT_DIR;
+    const id = randomUUID();
+    const file = resumed ?? (agentDir ? path.join(agentDir, 'sessions', `--${process.cwd().replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`, `${new Date().toISOString().replace(/[:.]/g, '-')}_${id}.jsonl`) : undefined);
+    const ctx = { sessionManager: { getSessionFile: () => file, getSessionId: () => id } };
+    const fire = (name, event) => {
+      for (const fn of handlers.get(name) ?? []) fn({ type: name, ...event }, ctx);
+    };
+    return {
+      banner: describe(resumed) + (agentDir || resumed ? '' : ' (PI_CODING_AGENT_DIR unset: no session file, so no resume)'),
+      word: (w) => {
+        if (w === 'session-start') fire('session_start', { reason: resumed ? 'resume' : 'startup' });
+        else if (w === 'prompt') fire('agent_start', {});
+        else if (w === 'question') fire('tool_execution_start', { toolCallId: 'toolu_fake', toolName: 'ask_user', args: { question: 'Fake pi asks: which branch?' } });
+        else if (w === 'answer') fire('tool_execution_end', { toolCallId: 'toolu_fake', toolName: 'ask_user', result: {}, isError: false });
+        else if (w === 'error') fire('message_end', { message: { role: 'assistant', stopReason: 'error', errorMessage: 'fake rate limit', usage: { cost: { total: 0 } } } });
+        else if (w === 'stop') {
+          if (file !== undefined && !resumed && agentDir) {
+            mkdirSync(path.dirname(file), { recursive: true });
+            try {
+              writeFileSync(file, `${JSON.stringify({ type: 'session', version: 3, id, timestamp: new Date().toISOString(), cwd: process.cwd() })}\n`, { flag: 'wx' });
+            } catch {
+              // Already written by an earlier turn.
+            }
+          }
+          fire('message_end', { message: { role: 'assistant', stopReason: 'stop', usage: { cost: { total: 0.0125 } } } });
+          fire('agent_end', { messages: [] });
+        }
+      },
+    };
+  }
+  throw new Error(`unknown kind ${kind}`);
+}

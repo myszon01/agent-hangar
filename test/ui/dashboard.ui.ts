@@ -143,10 +143,21 @@ describe('dashboard (browser)', () => {
     await page.keyboard.press('Escape');
     await page.getByRole('form', { name: 'New session' }).waitFor({ state: 'detached' });
     await page.getByRole('button', { name: 'New session' }).click();
+    // The agents the coordinator offers, and a model for the agent's own flag.
+    assert.deepEqual(await page.getByLabel('Agent').locator('option').allTextContents(), ['Claude Code']);
     await page.getByLabel(/^Folder/).fill(work);
     await page.getByLabel('Name (optional)').fill('ui-test');
+    // A model the coordinator would refuse is named at the field, with the rule, and nothing is launched.
+    await page.getByLabel('Model (optional)').fill('bad model');
+    await page.getByRole('alert').filter({ hasText: /^Model: letters, digits/ }).waitFor();
+    assert.equal(await page.getByLabel('Model (optional)').getAttribute('aria-invalid'), 'true');
+    await page.getByRole('button', { name: 'Start session' }).click();
+    assert.equal(coordinator.sessions.views().length, 0, 'an invalid model launches nothing');
+    await page.getByLabel('Model (optional)').fill('opus');
+    assert.equal(await page.getByRole('alert').filter({ hasText: /^Model:/ }).count(), 0);
     await page.getByRole('button', { name: 'Start session' }).click();
     await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    assert.ok(coordinator.sessions.views().some((v) => v.name === 'ui-test' && coordinator.sessions.record(v.id)?.model === 'opus'), 'the model reached the session');
     await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
 
     // xterm.js's own <style> elements carry the page's nonce, so the CSP lets them apply.
@@ -247,18 +258,26 @@ describe('dashboard (browser)', () => {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
     await page.goto(link.codeUrl!);
+    // Waits on the launch's own response, not on what the page shows: "Connected" and "fake agent ready" can
+    // already be on screen from another session, and then the new one isn't in views() yet.
+    const ids = new Map<string, string>();
     const launch = async (name: string) => {
       await page.getByRole('button', { name: 'New session' }).click();
       await page.getByLabel(/^Folder/).fill(work);
       await page.getByLabel('Name (optional)').fill(name);
+      const response = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/sessions' && r.request().method() === 'POST');
       await page.getByRole('button', { name: 'Start session' }).click();
+      const launched = await response;
+      assert.equal(launched.status(), 201, `launching ${name}: ${await launched.text()}`);
+      const id = ((await launched.json()) as { session: { id: string } }).session.id;
+      ids.set(name, id);
+      assert.ok(coordinator.sessions.views().some((v) => v.id === id), `${name} is in views()`);
       await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
       await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
     };
     // The PTY size as the session host holds it, by session name.
     const ptySize = async (name: string) => {
-      const state = await coordinator.sessions.views();
-      const id = state.find((s) => s.name === name)!.id;
+      const id = ids.get(name)!;
       const stored = JSON.parse(readFileSync(path.join(paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; hostTarget?: { hostId: string } }[] };
       const hostId = stored.sessions.find((s) => s.id === id)?.hostTarget?.hostId;
       const info = (await coordinator.hosts.current!.client.list()).find((s) => s.hostId === hostId);

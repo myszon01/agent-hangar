@@ -22,6 +22,12 @@ import type { HostConnector } from '../../src/coordinator/hosts.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { bucketId, bucketKeyFor } from '../../src/protocol/groups.ts';
 import { fakeAdapters, type FakeAgentControl } from './fake-adapter.ts';
+import type { AgentAdapters } from '../../src/agents/adapter.ts';
+import { claudeAdapter } from '../../src/agents/claude.ts';
+import { codexAdapter } from '../../src/agents/codex.ts';
+import { opencodeAdapter } from '../../src/agents/opencode.ts';
+import { piAdapter } from '../../src/agents/pi.ts';
+import { execFileSync } from 'node:child_process';
 import { raw } from './helpers.ts';
 import { WebSocket } from 'ws';
 import { decodeOutputFrame } from '../../src/protocol/terminal.ts';
@@ -73,8 +79,10 @@ interface Harness {
   close: () => Promise<void>;
 }
 
-async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; log?: (line: string) => void } = {}): Promise<Harness> {
-  const { adapters, control } = fakeAdapters();
+async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; log?: (line: string) => void; adapters?: AgentAdapters; agentEnv?: NodeJS.ProcessEnv } = {}): Promise<Harness> {
+  const fake = fakeAdapters();
+  const control = fake.control;
+  const adapters = options.adapters ?? fake.adapters;
   const base = defaultHostConnector(paths, { version: options.version ?? '0.0.0', log: quiet, distRoot: SRC });
   const connect = options.wrap?.(base) ?? base;
   const coordinator = await startCoordinator(paths, {
@@ -82,6 +90,7 @@ async function harness(paths: Paths = fresh(), options: { version?: string; wrap
     log: options.log ?? quiet,
     flags: { bind: { port: 0 } },
     adapters,
+    ...(options.agentEnv !== undefined && { agentEnv: options.agentEnv }),
     ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),
     // Every host a test connects to is killed at the end, even one connected before this function returns.
     hostConnector: async (o) => {
@@ -126,6 +135,27 @@ const startedFiles = (paths: Paths, id: string) => {
 };
 
 describe('sessions: launch, stop, resume, remove', () => {
+  it('lists the agents for the launcher, and passes the chosen model at launch and again on resume', async () => {
+    const h = await harness();
+    try {
+      const agents = await h.api('GET', '/api/agents');
+      assert.equal(agents.status, 200);
+      assert.deepEqual((agents.body['agents'] as { kind: string; installed: boolean }[]).map((a) => [a.kind, a.installed]), [['claude', true]]);
+      h.control.installed = false;
+      assert.equal(((await h.api('GET', '/api/agents')).body['agents'] as { installed: boolean }[])[0]!.installed, false);
+      h.control.installed = true;
+
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, model: 'opus' }));
+      await eventually(() => startedFiles(h.paths, s.id).length === 1);
+      const args = startedFiles(h.paths, s.id)[0]!.args;
+      assert.deepEqual(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2), ['--model', 'opus']);
+      assert.equal(h.coordinator.sessions.record(s.id)?.model, 'opus');
+      assert.equal((await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, model: '--yolo' })).status, 400);
+    } finally {
+      await h.close();
+    }
+  });
+
   it('launches the agent in the host, projects only the view, stops, resumes and removes it', async () => {
     const h = await harness();
     try {
@@ -213,8 +243,11 @@ describe('sessions: launch, stop, resume, remove', () => {
         const host = await connect(o);
         const spawn = host.client.spawn.bind(host.client);
         host.client.spawn = async (request) => {
+          // Listening before the spawn: the exit can arrive before the reply's await resumes (on a slow runner the
+          // agent's 200 ms exit beats it), and a listener added after it would wait forever.
+          const exited = new Promise<void>((resolve) => host.client.once('exit', () => setTimeout(resolve, 50)));
           const info = await spawn(request);
-          await new Promise<void>((resolve) => host.client.once('exit', () => setTimeout(resolve, 50)));
+          await exited;
           return info;
         };
         return host;
@@ -1138,4 +1171,171 @@ describe('the host link', () => {
     assert.deepEqual(calls, [false, true], 'a probe, then exactly one start');
     link.close();
   });
+});
+
+describe('sessions: reported spend', () => {
+  it('a run\'s spend never goes down: forged or out-of-order reports below it are ignored; a resume adds runs', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(() => startedFiles(h.paths, s.id).length === 1);
+      // Each run has its own token; directory order isn't start order, so the current one is the one not used yet.
+      const tokens = () => startedFiles(h.paths, s.id).map((f) => (f as unknown as { hookToken: string }).hookToken);
+      let token = tokens()[0]!;
+      const report = (spendUsd: unknown) => h.coordinator.sessions.hook(s.id, token, { v: 1, agent: 'claude', event: 'spend', payload: { spendUsd } });
+      const spend = () => h.coordinator.sessions.record(s.id)?.spend;
+      report(0.5);
+      assert.deepEqual(spend(), { microUsd: 500_000, earlierRunsMicroUsd: 0 });
+      for (const forged of [0, 0.2, -5, Number.NaN, 1e7, '9']) report(forged);
+      assert.deepEqual(spend(), { microUsd: 500_000, earlierRunsMicroUsd: 0 }, 'a lower, negative, NaN, huge or non-number report changes nothing');
+      report(1e6);
+      assert.equal(spend()?.microUsd, 1e12, 'the sanity bound itself is accepted');
+      report(0.75);
+      assert.equal(spend()?.microUsd, 1e12);
+
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 200);
+      await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+      h.coordinator.sessions.setConversationRef(s.id, { kind: 'claude', value: '01940000-0000-7000-8000-000000000000' });
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, {})).status, 200);
+      await eventually(() => startedFiles(h.paths, s.id).length === 2);
+      const first = token;
+      token = tokens().find((t) => t !== first)!;
+      assert.equal(report(0.1), true, 'the new run\'s token is accepted');
+      report(0.25);
+      assert.deepEqual(spend(), { microUsd: 1e12 + 250_000, earlierRunsMicroUsd: 1e12 }, 'the new run reports from zero and is added');
+      report(0.1);
+      assert.equal(h.coordinator.sessions.hook(s.id, first, { v: 1, agent: 'claude', event: 'spend', payload: { spendUsd: 5 } }), false, 'the old run\'s token no longer works');
+      assert.equal(spend()?.microUsd, 1e12 + 250_000);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+describe('sessions: every agent kind, through the real adapters and the stand-ins', () => {
+  // scripts/stand-ins.mjs, as the clients use it: claude, codex, opencode and pi on PATH, each reporting
+  // through the hook path its real agent uses, from the flags Hangar's adapter passed.
+  const bin = path.join(root, 'stand-ins');
+  execFileSync(process.execPath, [fileURLToPath(new URL('../../scripts/stand-ins.mjs', import.meta.url)), bin]);
+  const piDir = path.join(root, 'pi-agent');
+  // A copy of process.env is a plain object: on Windows its key is `Path`, no longer matched case-insensitively.
+  const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+  const agentEnv = { ...process.env, [pathKey]: `${bin}${path.delimiter}${process.env[pathKey] ?? ''}`, PI_CODING_AGENT_DIR: piDir, CODEX_HOME: path.join(root, 'no-codex-home') };
+  const adapters: AgentAdapters = new Map([
+    ['claude', claudeAdapter()],
+    ['codex', codexAdapter()],
+    ['opencode', opencodeAdapter()],
+    ['pi', piAdapter()],
+  ]);
+  type Item = { id: string; kind: string; title: string; earlierRun?: boolean; detail?: { text?: string } };
+  const kinds: { kind: string; model: string; waits: string[]; answer?: string; spends: boolean; skip?: boolean }[] = [
+    // Claude Code's hook commands run through a POSIX shell (Git Bash on Windows, not on every machine).
+    { kind: 'claude', model: 'opus', waits: ['permission', 'idle'], spends: false, skip: process.platform === 'win32' },
+    // Codex: finished turns only until step 7b.
+    { kind: 'codex', model: 'gpt-5-codex', waits: [], spends: false },
+    { kind: 'opencode', model: 'anthropic/claude-sonnet-4-5', waits: ['permission'], answer: 'allow', spends: true },
+    { kind: 'pi', model: 'anthropic/claude-sonnet-4-5:high', waits: ['question'], answer: 'answer', spends: true },
+  ];
+  it('every stand-in answers --version and exits (try-it checks PATH that way)', { skip: process.platform === 'win32' }, () => {
+    for (const k of kinds) {
+      const out = execFileSync(path.join(bin, k.kind), ['--version'], { encoding: 'utf8', timeout: 10_000 });
+      assert.match(out, new RegExp(`stand-in \\(fake ${k.kind}\\)`));
+    }
+  });
+  it('pi stopped before its first answer offers no Resume, and says why; after one it does', async () => {
+    const h = await harness(fresh(), { adapters, agentEnv });
+    try {
+      const view = async (id: string) => sessionOf(await h.api('GET', `/api/sessions/${id}`));
+      const first = sessionOf(await h.api('POST', '/api/sessions', { kind: 'pi', cwd: work }));
+      await eventually(() => h.coordinator.sessions.record(first.id)?.conversationRef);
+      await h.api('POST', `/api/sessions/${first.id}/stop`, {});
+      await eventually(async () => (await statusOf(h, first.id)) === 'exited');
+      assert.equal((await view(first.id)).resumable, false, 'pi wrote no session file yet');
+      const agents = (await h.api('GET', '/api/agents')).body['agents'] as { kind: string; noResumeReason: string }[];
+      assert.match(agents.find((a) => a.kind === 'pi')!.noResumeReason, /^Nothing to resume: pi hadn't saved its session yet/);
+
+      const second = sessionOf(await h.api('POST', '/api/sessions', { kind: 'pi', cwd: work }));
+      await eventually(() => h.coordinator.sessions.record(second.id)?.conversationRef);
+      await h.coordinator.sessions.flush();
+      const hostId = (JSON.parse(readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; hostTarget: { hostId: string } }[] }).sessions.find((r) => r.id === second.id)!.hostTarget.hostId;
+      h.coordinator.hosts.current!.client.write(hostId, 'stop\r');
+      await eventually(async () => ((await h.api('GET', '/api/inbox')).body['review'] as unknown[]).length === 1);
+      await h.api('POST', `/api/sessions/${second.id}/stop`, {});
+      await eventually(async () => (await statusOf(h, second.id)) === 'exited');
+      assert.equal((await view(second.id)).resumable, true, 'its session file exists now');
+    } finally {
+      await h.close();
+    }
+  });
+  for (const k of kinds) {
+    it(`${k.kind}: launches with its model, reports waits and finished turns, its spend, and resumes its conversation`, { skip: k.skip }, async () => {
+      // A short silence window: an agent without a start hook (Codex) must not be reported as having broken hooks.
+      const h = await harness(fresh(), { adapters, agentEnv, hookSilenceMs: 300 });
+      try {
+        const agents = (await h.api('GET', '/api/agents')).body['agents'] as { kind: string; installed: boolean }[];
+        assert.ok(agents.find((a) => a.kind === k.kind)?.installed, 'the stand-in is found on PATH');
+        const launched = await h.api('POST', '/api/sessions', { kind: k.kind, cwd: work, model: k.model });
+        assert.equal(launched.status, 201, JSON.stringify(launched.body));
+        const s = sessionOf(launched);
+        const hostId = () => (JSON.parse(readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; hostTarget: { hostId: string } }[] }).sessions.find((r) => r.id === s.id)!.hostTarget.hostId;
+        await h.coordinator.sessions.flush();
+        const type = (word: string) => h.coordinator.hosts.current!.client.write(hostId(), `${word}\r`);
+        const inbox = async () => (await h.api('GET', '/api/inbox')).body as { inbox: Item[]; review: Item[] };
+        // Each hook is its own process, so they can arrive out of order: wait for each word's effect before the next.
+        const attention = async () => sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention;
+        if (k.kind === 'codex') {
+          assert.equal(await attention(), 'idle', 'Codex has no start hook: Idle from launch, not unknown');
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).hooksSilent, false, 'and its quiet start is no hooks_silent');
+        }
+        if (k.kind !== 'codex') await eventually(() => h.coordinator.sessions.record(s.id)?.conversationRef);
+        if (k.kind !== 'codex') {
+          await type('prompt');
+          await eventually(async () => (await attention()) === 'running');
+        }
+        for (const wait of k.waits) {
+          await type(wait);
+          const items = await eventually(async () => ((await inbox()).inbox.length === 1 ? (await inbox()).inbox : undefined));
+          assert.equal(items[0]!.kind, wait === 'idle' ? 'question' : wait);
+          await type(k.answer ?? 'prompt');
+          await eventually(async () => (await inbox()).inbox.length === 0 && (await attention()) === 'running');
+        }
+        await type('stop');
+        const review = await eventually(async () => ((await inbox()).review.length === 1 ? (await inbox()).review : undefined));
+        if (k.kind === 'codex') assert.equal(review[0]!.detail?.text, 'Fake Codex finished.', 'the last message is on the review item');
+        if (k.kind === 'opencode' || k.kind === 'pi') {
+          // Client A's repro: an error in the run, then Stop and Resume, used to keep the old run's attention.
+          await type('error');
+          await eventually(async () => (await inbox()).inbox.some((i) => i.kind === 'error'));
+        }
+        const record = await eventually(() => h.coordinator.sessions.record(s.id)?.conversationRef);
+        assert.equal(record.kind, k.kind);
+        if (k.spends) assert.equal((await eventually(() => h.coordinator.sessions.record(s.id)?.spend)).microUsd, 12_500);
+        else assert.equal(h.coordinator.sessions.record(s.id)?.spend, undefined, 'no spend: this agent reports none');
+
+        assert.equal((await h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 200);
+        await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+        const resumed = await h.api('POST', `/api/sessions/${s.id}/resume`, {});
+        assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+        await eventually(async () => (await statusOf(h, s.id)) === 'running');
+        // A new run starts afresh, for every kind: Idle, the old run's review accepted. An error it reported
+        // stays in the Inbox, as the previous run's, until it is dismissed.
+        await eventually(async () => (await attention()) === 'idle');
+        const after = await inbox();
+        assert.deepEqual(after.review, []);
+        if (k.kind === 'opencode' || k.kind === 'pi') {
+          assert.deepEqual(after.inbox.map((i) => [i.kind, i.earlierRun]), [['error', true]]);
+          assert.equal((await h.api('POST', `/api/inbox/${after.inbox[0]!.id}/resolve`, { outcome: 'dismissed' })).status, 200);
+          assert.deepEqual((await inbox()).inbox, []);
+        } else assert.deepEqual(after.inbox, []);
+        await type('stop');
+        if (k.spends) assert.equal((await eventually(() => (h.coordinator.sessions.record(s.id)?.spend?.microUsd ?? 0) > 20_000 && h.coordinator.sessions.record(s.id)!.spend)).microUsd, 25_000, 'the earlier run is added, exactly');
+        // pi's session file comes back canonical (macOS /var is /private/var): the same file.
+        const same = (ref: { value: string } | undefined) => (k.kind === 'pi' && ref !== undefined ? realpathSync.native(ref.value) : ref?.value);
+        assert.equal(same(h.coordinator.sessions.record(s.id)?.conversationRef), same(record), 'the same conversation');
+      } finally {
+        await h.close();
+      }
+    });
+  }
 });

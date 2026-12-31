@@ -44,11 +44,19 @@ describe('InboxManager', () => {
   it('a session started again is unknown until its first hook; removing it drops its items', async () => {
     const state = mkdtempSync(path.join(tmpdir(), 'ah-inbox-'));
     const { inbox } = manager(state);
-    inbox.apply(S1, [{ type: 'session-started' }, { type: 'turn-finished', title: 'Done' }]);
-    assert.equal(inbox.attention(S1), 'review');
+    inbox.apply(S1, [{ type: 'session-started' }, { type: 'turn-finished', title: 'Done' }, { type: 'error', title: 'Boom' }, { type: 'permission', title: 'May I?' }]);
+    assert.equal(inbox.attention(S1), 'needs-you');
     inbox.restarted(S1);
     assert.equal(inbox.hasLifecycle(S1), false);
-    assert.equal(inbox.review().length, 1, 'an earlier turn stays for review');
+    assert.equal(inbox.attention(S1), 'unknown', 'a new run starts afresh: not the old run\'s review, error or wait');
+    assert.equal(inbox.review().length, 0, 'resuming accepts the finished turn');
+    const kept = inbox.inbox();
+    assert.deepEqual(kept.map((i) => [i.kind, i.title, i.earlierRun]), [['error', 'Boom', true]], 'the wait is superseded; the error stays, as the previous run\'s');
+    inbox.restarted(S1);
+    inbox.apply(S1, [{ type: 'session-started' }]);
+    assert.equal(inbox.attention(S1), 'idle', 'an earlier run\'s error doesn\'t make the session Failed');
+    inbox.resolve(kept[0]!.id, { outcome: 'dismissed' });
+    assert.equal(inbox.inbox().length, 0, 'until the user dismisses it');
     inbox.removeSession(S1);
     assert.equal(inbox.review().length, 0);
     await inbox.flush();

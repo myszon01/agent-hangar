@@ -22,7 +22,7 @@ import { LaunchRefusedError, type AgentAdapters, type LaunchSpec } from '../agen
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
 import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
-import { TERMINAL_SIZE, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
+import { TERMINAL_SIZE, type AgentInfo, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
 import { bucketKeyFor, checkRevision, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
 import { parseTailResult, type HostSessionInfo } from '../protocol/host.ts';
 import { makeId } from '../protocol/ids.ts';
@@ -238,7 +238,11 @@ export class SessionManager {
   // Views
 
   #view(record: SessionRecord): SessionView {
-    return projectSessionView(record, this.#o.inbox.attention(record.id), effectiveGroupId(record, this.#groups));
+    const view = projectSessionView(record, this.#o.inbox.attention(record.id), effectiveGroupId(record, this.#groups));
+    // Recorded isn't always resumable (pi before its first answer): offer Resume only when the agent could.
+    const canResume = this.#o.adapters.get(record.kind)?.canResume;
+    if (view.resumable && record.conversationRef !== undefined && canResume !== undefined && !canResume(record.conversationRef, this.#env())) view.resumable = false;
+    return view;
   }
 
   views(): SessionView[] {
@@ -294,7 +298,28 @@ export class SessionManager {
   // -------------------------------------------------------------------------------------------------------
   // Lifecycle
 
+  /** The agents this version supports and which are installed, for the launcher. */
+  async agents(): Promise<AgentInfo[]> {
+    const env = this.#env();
+    const list: AgentInfo[] = [];
+    for (const adapter of this.#o.adapters.values()) {
+      let installed = false;
+      let notes: string[] = [];
+      try {
+        installed = (await adapter.detect(env)) !== undefined;
+        notes = installed ? (adapter.notes?.(env) ?? []).slice(0, 4) : [];
+      } catch (error) {
+        this.#o.log(`could not check for ${adapter.kind}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      list.push({ kind: adapter.kind, label: adapter.label, installed, model: { ...adapter.model }, notes, noResumeReason: adapter.noResumeReason });
+    }
+    return list;
+  }
+
   async launch(request: LaunchRequest): Promise<SessionView> {
+    if (request.model !== undefined && this.#o.adapters.get(request.kind)?.model.supported === false) {
+      throw new SessionError('launch_refused', `${request.kind} takes no model from Hangar`);
+    }
     const adapter = this.#o.adapters.get(request.kind);
     if (adapter === undefined) throw new SessionError('agent_not_found', `${request.kind} support is not available in this version yet`);
     // Counted and reserved synchronously, before the first await, so concurrent launches can't pass the cap.
@@ -317,6 +342,7 @@ export class SessionManager {
       kind: request.kind,
       cwd,
       bucketKey,
+      ...(request.model !== undefined && { model: request.model }),
       status: 'starting',
       createdAt: new Date(this.#now()).toISOString(),
     };
@@ -354,7 +380,7 @@ export class SessionManager {
     mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
     let spec: LaunchSpec;
     try {
-      spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, notifyCommand: this.#notifyCommand(host.info.versionId), ...(resume !== undefined && { resume }) });
+      spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, notifyCommand: this.#notifyCommand(host.info.versionId), ...(resume !== undefined && { resume }), ...(record.model !== undefined && { model: record.model }), env: this.#env() });
     } catch (error) {
       if (error instanceof LaunchRefusedError) throw new SessionError(resume !== undefined ? 'not_resumable' : 'launch_refused', error.message);
       throw error;
@@ -375,6 +401,8 @@ export class SessionManager {
     // Before the spawn: the new agent's first hook may arrive before the host answers.
     this.#o.inbox.restarted(record.id);
     delete record.hooksSilent;
+    // A new run of the agent reports its spend from zero again.
+    if (record.spend !== undefined) record.spend = { microUsd: record.spend.microUsd, earlierRunsMicroUsd: record.spend.microUsd };
     let info: HostSessionInfo;
     try {
       info = await host.client.spawn({ argv: spec.argv, cwd: record.cwd, env, cols, rows });
@@ -383,6 +411,8 @@ export class SessionManager {
     }
     record.hostTarget = { backend: 'pty', hostId: info.hostId, hostMajor: CURRENT_HOST_MAJOR };
     record.status = 'running';
+    // An agent with no start hook (Codex) is Idle once started: its silence until the first turn is expected.
+    if (adapter.startHook === false) this.#o.inbox.apply(record.id, [{ type: 'session-started' }]);
     this.#watchHooks(record.id, info.hostId);
     delete record.exit;
     this.#byHostId.set(info.hostId, record.id);
@@ -410,6 +440,7 @@ export class SessionManager {
     const timer = setTimeout(() => {
       const record = this.#records.get(id);
       if (record?.status !== 'running' || record.hostTarget?.hostId !== hostId || this.#o.inbox.hasLifecycle(id)) return;
+      if (this.#o.adapters.get(record.kind)?.startHook === false) return;
       this.#o.log(`session ${id} sent no hook within ${Math.round(this.#silenceMs / 1000)} s; its hooks may be broken, so its status is unknown`);
       record.hooksSilent = true;
       this.#persistSessions();
@@ -443,6 +474,17 @@ export class SessionManager {
     const result = adapter?.parseHook?.(ingress.event, ingress.payload);
     if (result === undefined) return true;
     if (result.conversation !== undefined) this.setConversationRef(id, result.conversation);
+    if (result.spendUsd !== undefined) {
+      // The agent reports this run's spend, cumulative; earlier runs of the session (before a resume) are added
+      // (6.12). A run's spend never goes down: a lower report (forged, or out of order) is ignored.
+      // In integer micro-dollars, so sums and the step-8 cap comparison don't drift.
+      const earlier = record.spend?.earlierRunsMicroUsd ?? 0;
+      const spent = earlier + Math.round(result.spendUsd * 1e6);
+      if (spent > (record.spend?.microUsd ?? 0)) {
+        record.spend = { microUsd: spent, earlierRunsMicroUsd: earlier };
+        this.#persistSessions();
+      }
+    }
     this.#o.inbox.apply(id, result.signals);
     return true;
   }

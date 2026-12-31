@@ -313,6 +313,25 @@ code {
   font-size: 12px;
 }
 
+.item-detail {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.item-earlier {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.item-detail-label {
+  color: var(--muted);
+}
+
+.no-resume {
+  margin: 0;
+}
+
 .launcher-dialog {
   padding: 0;
   border: 0;

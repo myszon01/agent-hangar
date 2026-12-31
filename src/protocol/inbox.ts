@@ -68,6 +68,11 @@ export interface InboxItem {
   createdAt: string;
   expiresAt?: string;
   stale: boolean;
+  /**
+   * An error from a run before the current one, kept open until the user dismisses it. It is shown as the
+   * previous run's, and doesn't make the session Failed: the run it came from is gone.
+   */
+  earlierRun?: true;
   resolution?: InboxResolution;
 }
 
@@ -112,7 +117,7 @@ export function deriveSessionAttention(items: readonly InboxItem[], lifecycle: L
     if (!isOpen(item)) continue;
     if (item.kind === 'permission' || item.kind === 'question' || item.kind === 'decide' || item.kind === 'connector-write') return 'needs-you';
     if (item.kind === 'review') review = true;
-    if (item.kind === 'error') error = true;
+    if (item.kind === 'error' && item.earlierRun !== true) error = true;
   }
   if (review) return 'review';
   if (error) return 'error';
@@ -367,6 +372,30 @@ export function acknowledgeReview(state: SessionInboxState, principal: string, n
   return { state: { lifecycle: state.lifecycle, items }, created: [], updated, removed: [] };
 }
 
+/**
+ * The agent starts again (Resume): what its previous run left open no longer applies. A finished turn is
+ * accepted (resuming carries on from it, as typing in the terminal does) and waits are superseded, since the
+ * process they came from is gone. An error stays open, marked as the earlier run's, until the user dismisses it,
+ * so what went wrong isn't lost; it no longer makes the session Failed. The lifecycle is unknown until the new
+ * run's first hook.
+ */
+export function restartSession(state: SessionInboxState, principal: string, now: number): TransitionResult {
+  const updated: InboxItem[] = [];
+  const items = state.items.map((item) => {
+    if (!isOpen(item)) return item;
+    if (item.kind === 'error') {
+      if (item.earlierRun === true) return item;
+      const next: InboxItem = { ...item, earlierRun: true };
+      updated.push(next);
+      return next;
+    }
+    const next = item.kind === 'review' ? resolve(item, 'acknowledged', 'terminal', principal, now) : resolve(item, 'superseded', 'agent', principal, now);
+    updated.push(next);
+    return next;
+  });
+  return { state: { lifecycle: 'unknown', items }, created: [], updated, removed: [] };
+}
+
 /** The outcomes `POST /api/inbox/:id/resolve` accepts in v0.1 (deciding from Hangar is the 6.9 seam). */
 export const V01_RESOLVE_OUTCOMES = ['acknowledged', 'dismissed'] as const;
 export type ResolveRequest = { outcome: (typeof V01_RESOLVE_OUTCOMES)[number] };
@@ -457,6 +486,7 @@ export function sanitizeInboxItem(raw: unknown): InboxItem | undefined {
     if (detail !== undefined) item.detail = detail;
   }
   if (isIsoTime(raw.expiresAt)) item.expiresAt = raw.expiresAt;
+  if (raw.earlierRun === true) item.earlierRun = true;
   if (raw.resolution !== undefined) {
     const r = raw.resolution;
     if (!isRecord(r) || !isOneOf(RESOLUTION_OUTCOMES, r.outcome) || !isIsoTime(r.at) || !isRecord(r.resolvedBy)) return undefined;

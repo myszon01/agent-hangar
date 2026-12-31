@@ -16,6 +16,7 @@ import {
   openInbox,
   readyForReview,
   resolveItem,
+  restartSession,
   type AttentionSignal,
   type InboxItem,
   type ResolveError,
@@ -119,10 +120,9 @@ export class InboxManager {
   /** A session was started again (launch or resume): nothing is known about it until its first hook. */
   restarted(sessionId: string): void {
     const state = this.#sessions.get(sessionId);
-    if (state === undefined || state.lifecycle === 'unknown') return;
+    if (state === undefined) return;
     const before = this.attention(sessionId);
-    state.lifecycle = 'unknown';
-    this.#commit(sessionId, { state, created: [], updated: [], removed: [] }, before);
+    this.#commit(sessionId, restartSession(state, LOCAL_OWNER, this.#now()), before);
   }
 
   acknowledge(sessionId: string): void {

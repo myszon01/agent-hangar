@@ -28,7 +28,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 /**
  * Untrusted text for display: removes C0/C1 control characters (except, when allowed, newline and tab),
- * lone surrogates and bidi overrides, then caps the length in UTF-16 code units without splitting a pair.
+ * lone surrogates, bidi controls and marks, and zero-width space, word joiner and BOM, then caps the length in UTF-16 code units without splitting a pair.
  */
 export function cleanText(value: string, maxChars: number, options: { multiline?: boolean } = {}): string {
   let out = '';
@@ -47,6 +47,10 @@ export function cleanText(value: string, maxChars: number, options: { multiline?
     const keepWhitespace = options.multiline === true && (code === 0x0a || code === 0x09);
     if (!keepWhitespace && (code < 0x20 || (code >= 0x7f && code <= 0x9f))) continue;
     if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) continue; // bidi controls
+    if (code === 0x200e || code === 0x200f || code === 0x061c) continue; // bidi marks
+    // Invisible zero-width characters. ZWNJ and ZWJ (U+200C, U+200D) are kept: Persian and other scripts and
+    // emoji sequences need them.
+    if (code === 0x200b || code === 0x2060 || code === 0xfeff) continue;
     if (out.length + 1 > maxChars) break;
     out += value[i]!;
   }

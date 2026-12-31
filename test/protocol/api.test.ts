@@ -40,6 +40,18 @@ describe('session API bodies', () => {
     assert.equal(parseStopRequest({ ...handshake, extra: 1 }), undefined);
   });
 
+  it('a model is a plain name for the agent\'s own flag: never a flag, a space or a shell character', () => {
+    const ok = (model: string) => parseLaunchRequest({ kind: 'claude', cwd: '/w', model })?.model;
+    for (const model of ['sonnet', 'claude-opus-4-1', 'gpt-5-codex', 'anthropic/claude-sonnet-4', 'openrouter/meta-llama/llama-3.1:free', 'model@2025-01-01', 'sonnet[1m]', 'opus[1m]']) assert.equal(ok(model), model);
+    assert.equal(parseLaunchRequest({ kind: 'claude', cwd: '/w', model: '' })?.model, undefined, 'empty means the default');
+    for (const model of ['--dangerously-skip-permissions', '-m', 'a b', 'a;b', 'a$b', '`x`', 'a"b', "a'b", 'x'.repeat(129), 5]) {
+      assert.equal(parseLaunchRequest({ kind: 'claude', cwd: '/w', model }), undefined, String(model));
+    }
+    const base = { id: 's_01JH0000000000000000000000', kind: 'claude', cwd: '/w', bucketKey: 'dir:/w', createdAt: '2026-12-31T00:00:00.000Z', status: 'exited' };
+    assert.equal(sanitizeSessionRecord({ ...base, model: 'opus' })?.model, 'opus');
+    assert.equal(sanitizeSessionRecord({ ...base, model: '--yolo' })?.model, undefined, 'an edited sessions.json can\'t smuggle a flag');
+  });
+
   it('a stored host target needs a host ID and a protocol major', () => {
     const base = { id: 's_01JH0000000000000000000000', kind: 'claude', cwd: '/w', bucketKey: 'dir:/w', createdAt: '2026-12-31T00:00:00.000Z', status: 'exited' };
     assert.deepEqual(sanitizeSessionRecord({ ...base, hostTarget: { backend: 'pty', hostId: 'h_01JH0000000000000000000000', hostMajor: 1 } })?.hostTarget, { backend: 'pty', hostId: 'h_01JH0000000000000000000000', hostMajor: 1 });

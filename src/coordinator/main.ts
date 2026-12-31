@@ -31,10 +31,18 @@ import { removeLauncherPage, sweepLauncherPages } from './launcher.ts';
 import { CoordinatorServer } from './server.ts';
 import type { AgentAdapters } from '../agents/adapter.ts';
 import { claudeAdapter } from '../agents/claude.ts';
+import { codexAdapter } from '../agents/codex.ts';
+import { opencodeAdapter } from '../agents/opencode.ts';
+import { piAdapter } from '../agents/pi.ts';
 
-/** The agents this version supports (section 2.4); the other adapters land in step 7. */
+/** The agents this version supports (section 2.4). */
 function defaultAdapters(): AgentAdapters {
-  return new Map([['claude', claudeAdapter()]]);
+  return new Map([
+    ['claude', claudeAdapter()],
+    ['codex', codexAdapter()],
+    ['opencode', opencodeAdapter()],
+    ['pi', piAdapter()],
+  ]);
 }
 import { HostLink, HostNotRunningError, defaultHostConnector, tidyCopies, type HostConnector } from './hosts.ts';
 import { SessionManager } from './sessions.ts';

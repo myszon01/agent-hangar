@@ -62,6 +62,9 @@ describe('Claude settings and launch', () => {
       assert.throws(() => adapter.buildLaunch({ ...base, resume: { kind: 'claude', value } }), LaunchRefusedError, value);
     }
     assert.throws(() => adapter.buildLaunch({ ...base, resume: { kind: 'codex', value: UUID } }), LaunchRefusedError);
+    // The model goes with its flag in one argument, so it can never be read as a flag of its own.
+    assert.deepEqual(adapter.buildLaunch({ ...base, model: 'opus' }).argv.slice(1), ['--settings', settingsFile, '--model=opus']);
+    assert.deepEqual(adapter.buildLaunch({ ...base, resume: { kind: 'claude', value: UUID }, model: 'sonnet' }).argv.slice(-2), [`--resume=${UUID}`, '--model=sonnet']);
   });
 
   it('prepends a resolved shim script, and refuses an unresolved .cmd whose arguments cmd.exe would re-parse', () => {

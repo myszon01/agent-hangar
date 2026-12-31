@@ -645,6 +645,15 @@ items** (one record per thing that wants a person, for the inbox and later the p
 | `idle` | Nothing pending | ○ Idle |
 | `unknown` | No hook seen (adopted session, unsupported version, hooks broken) | ? Status unknown |
 
+An agent without a start hook (`startHook: false` on its adapter: Codex, whose only hook is a finished turn) is
+`idle` once spawned, and its silence before the first turn is not reported as `hooks_silent`. Every new run
+of the agent (each spawn: Resume; a coordinator restart that re-adopts a running agent is not one) starts afresh: the previous run's open `review` items are
+acknowledged and its waits superseded, since the process they came from is gone. An error it reported stays
+open, marked `earlierRun` and shown as "Previous run: …", until the user dismisses it, and doesn't make the
+session Failed. Resume is offered only when the agent could resume (`canResume` on the adapter: pi needs its
+session file, written after its first answer); otherwise the session says why (`noResumeReason`). The lifecycle is
+`unknown` until the new run's first hook (or `idle` at once, without a start hook).
+
 **Inbox items** are first-class records in the coordinator:
 
 ```ts
@@ -754,58 +763,153 @@ Resume: `claude --resume=<session_id>` ([6.11](#611-conversation-references-are-
 carries `session_id`, `cwd` and `hook_event_name`; the adapter reads only those and the notification `message`
 (bounded). `session_id` must be a UUID, or it is ignored.
 
+Model: `--model=<alias or ID>` (aliases such as `sonnet`, `opus`, `sonnet[1m]`); it works with `--resume` too.
+Spend: none from hooks, verified at 2.1.358 ([6.12](#612-spend-as-reported-by-the-agent)).
+
 ### 6.4 Codex
 
-Injected with two argv elements, `-c` and `notify=[<node>,<notify.js>,"codex:notify"]` (no shell is involved).
-The value is TOML. Each array element is encoded with `JSON.stringify`, because JSON string escapes are valid
-TOML basic-string escapes. Strings containing control characters (U+0000–U+001F, U+007F) or lone surrogates are
-**refused** rather than encoded, since `JSON.stringify` emits DEL and lone surrogates that TOML rejects. A Windows
-path such as `C:\Users\n…\node_modules` stays a path instead of gaining
-a newline (`\n`) or an invalid `\U` escape. Codex runs the `notify` program with a JSON argument
-(`type: "agent-turn-complete"`, thread ID, last assistant message) at the end of each turn.
+Pinned: `@openai/codex` 0.180.0, verified against tag `rust-v0.180.0` (commit cc8ab2e). Sources cited as
+`codex-rs/…`.
 
-- `agent-turn-complete` → `review` item, and the thread ID becomes the conversation reference
-  (`codex resume -- <id>`, see [6.11](#611-conversation-references-are-untrusted)).
-- Codex's `notify` doesn't fire on approval requests in the versions we know. Permission waits therefore come
-  from the fallback: we also set `-c tui.notifications=true` so the Codex TUI emits a terminal notification
-  (OSC 9) when it needs approval, which the host detects. This is still deterministic (emitted by Codex's code,
-  not the model) but carries less detail. If a pinned Codex version offers a richer hook, the adapter switches
-  to it.
-- `-c notify=…` replaces a user's own `notify` setting for Hangar sessions. v0.1 does not chain to it, and the
-  launcher says so when the user's `config.toml` has one; chaining is a possible later addition.
+Injected with two argv elements, `-c` and `notify=[<node>,<notify.js>,"codex:turn-complete"]`. No shell is
+involved: Codex runs `notify` as an argument array with stdin, stdout and stderr null, and appends one JSON
+string as the last argument (`codex-rs/hooks/src/legacy_notify.rs`). `-c` is repeatable and accepted before or
+after a subcommand. Its keys are checked against a frozen list, and `notify` and `tui.*` are on it. The value is
+TOML. Each array element is encoded with `JSON.stringify`, because JSON string escapes are valid TOML
+basic-string escapes. Strings containing control characters (U+0000–U+001F, U+007F) or lone surrogates are
+**refused** rather than encoded, since `JSON.stringify` emits DEL and lone surrogates that TOML rejects. A Windows
+path such as `C:\Users\n…\node_modules` stays a path instead of gaining a newline (`\n`) or an invalid `\U`
+escape. A test reads the value back with a real TOML parser.
+
+- **Payload**: the only event is `agent-turn-complete`, with `thread-id` (a UUID), `turn-id`, `cwd`, `client`,
+  `input-messages` and `last-assistant-message`. On Windows, when the command line would be too long, Codex drops
+  the messages and adds `messages-omitted: true`. The adapter reads only `type`, `thread-id` (as the
+  conversation reference) and `last-assistant-message` (bounded).
+- `agent-turn-complete` → `review` item.
+- **Resume**: `codex resume <uuid>`. A UUID never starts with `-`, so `--` isn't needed, and the UUID is checked
+  again at resume time.
+- **Model**: `--model=<name>`. `-c model=` also works but prints a deprecation hint.
+- **Approval requests never reach `notify`.** Codex 0.180.0 does have lifecycle hooks (`PermissionRequest`,
+  `Stop`, …), but they run as shell strings with JSON on stdin, which our argv-only rule excludes. Hooks from the
+  user, the project or `-c` also run only once trusted by hash. So approval waits come from the terminal
+  instead. **Step 7b** sets `tui.notifications` to the approval and question events, with `tui.notification_method`
+  set explicitly (`auto` sends a bare BEL to an unrecognised terminal) and `tui.notification_condition="always"`.
+  The coordinator's fallback detector ([6.7](#67-fallback-bell-and-osc)) turns the resulting OSC 9 into an item.
+  Until 7b lands, the launcher says plainly that Hangar shows Codex's finished turns but not its approval
+  requests.
+- `-c notify=…` replaces a user's own `notify`: arrays from config layers replace each other, they aren't merged.
+  v0.1 doesn't chain to the user's notifier, and the launcher says so when the user's `config.toml`
+  (`$CODEX_HOME/config.toml`, else `~/.codex/config.toml`) sets a top-level `notify`.
+- **Spend**: none, and no tokens either. The `notify` payload carries neither tokens nor cost (its schema,
+  `codex-rs/hooks/src/legacy_notify.rs:16-30`, is the fields above). Codex writes token counts only to its own
+  rollout files (`$CODEX_HOME/sessions/…/rollout-*.jsonl`, `token_count` events: `codex-rs/rollout/src/policy.rs:57,150`),
+  which Hangar doesn't read in v0.1; a token cap could read them later. Dollar figures exist only server-side, in
+  the account's usage (ChatGPT login only), so the spend cap is unavailable for Codex ([6.12](#612-spend-as-reported-by-the-agent)).
+- **Windows**: the npm package's `bin/codex.js` starts the native `codex.exe` from the platform package. Hangar
+  resolves the npm `.cmd` shim to `node bin/codex.js` and spawns that.
 
 ### 6.5 OpenCode
 
-OpenCode loads plugins from config. The adapter writes `<session-dir>/opencode/hangar-plugin.js` and a config
-file that lists it, and points OpenCode at it with the `OPENCODE_CONFIG` environment variable (merged with the
-user's global and project config). The plugin subscribes to OpenCode events and spawns our `notify` CLI with
-the event JSON on stdin:
+Pinned: `opencode-ai` 1.19.6, verified against tag `v1.19.6` (commit f4e363c, repository now `anomalyco/opencode`).
+
+The adapter writes `<session-dir>/opencode-plugin.mjs` and `<session-dir>/opencode-config.json`. The config
+lists the plugin by `file://` URL and includes `$schema`, because OpenCode writes a `$schema` into an
+`OPENCODE_CONFIG` file that lacks one. The config is named by the `OPENCODE_CONFIG` environment variable.
+OpenCode merges it after the user's global config and before project config; `plugin` lists from all sources add
+up. If the user has set `OPENCODE_CONFIG` themselves, it is kept and the plugin goes in `OPENCODE_CONFIG_CONTENT`
+instead (merged later; it holds only `plugin`). If both are set, the launch is refused rather than replace either.
+`OPENCODE_PURE` turns off every external plugin, and the launcher warns when it is set.
+
+**Hook variables stay out of tools** (accepted in the step-7a security review). When the plugin loads, it takes `AGENT_HANGAR_SESSION_ID`, `_URL`,
+`_DISCOVERY` and `_HOOK_TOKEN` out of `process.env`, keeping them for its own `notify` calls. The TUI runs
+OpenCode's server in a Worker whose environment is a copy of `process.env` at start (`cli/cmd/tui.ts:249-253`).
+Plugins load there, and the shell tool builds each command's environment from that Worker's `process.env` when
+it runs (`tool/shell.ts:416-425`; `session/prompt.ts:553-562` for `!` commands). So tools, and an `opencode`
+started inside the session, never get the token. Such a nested OpenCode still inherits `OPENCODE_CONFIG` and
+loads the plugin, but with no token the plugin reports nothing, so it can't report as this session: that closes
+the impersonation. `OPENCODE_CONFIG` is kept on purpose: OpenCode
+re-reads its config on reload (SIGUSR2, `tui.ts:258`), and without it Hangar's plugin would drop out. The taken
+values are kept on `globalThis`, so a re-import after a reload still has them. Not verified: that Bun gives the
+Worker its own `process.env` exactly as Node does (the TUI passes `env` explicitly, which in both runtimes makes
+the Worker's own copy).
+
+What this is not: on Linux, `/proc/<agent pid>/environ` still shows the environment the agent started with,
+token included, to any process of the same user (a tool can read `/proc/$PPID/environ`). Taking the variables
+out of `process.env` stops casual inheritance by tools and nested agents; it is not confidentiality against code
+running as the user. What the token allows is bounded: it is per session, revoked when the run ends, and posts only
+hook events for that session.
+
+The plugin runs in OpenCode's Bun runtime. Its only export is the plugin, because OpenCode treats every export
+of a module as one. It spawns our `notify` with the event JSON as the last argument: no shell, stdio ignored,
+`unref`'d, never awaited. Event shapes follow the runtime (`packages/schema/src/v1/session.ts`,
+`v1/permission.ts`), not the plugin package's `.d.ts`, which is stale at 1.19.6 (it still says
+`permission.updated`):
 
 | OpenCode event | Our event | Attention |
 |---|---|---|
-| `session.created` / `session.updated` | `opencode:session` | conversation reference (session ID) |
-| `permission.updated` (asked) | `opencode:permission` | `permission` item (OpenCode's permission ID as `agentRequestId`) |
-| `session.idle` | `opencode:idle` | `review` item |
-| `session.error` | `opencode:error` | `error` |
+| `session.created` / `session.updated` (first without `parentID`) | `opencode:session-start` | conversation reference (session ID); `idle` |
+| `message.updated` with a user message in the main session | `opencode:prompt` | `running` |
+| `permission.asked` (`{id: "per_…", sessionID, permission, patterns, …}`) | `opencode:permission` | `permission` item (`per_…` as `agentRequestId`) |
+| `permission.replied` (`{sessionID, requestID, reply}`) | `opencode:permission-replied` | the matching item superseded |
+| `session.idle` of the main session | `opencode:idle` | `review` item, with this run's spend |
+| `session.error` (not a subagent's; not `MessageAbortedError`, which is Esc) | `opencode:error` | `error` |
 
-The plugin is fire-and-forget (`spawn` with `detached`, no await on the result) so it can't slow the agent.
-Event names are checked against the pinned OpenCode version in the adapter's tests; OpenCode has renamed events
-before.
+- Sessions with a `parentID` are subagents. Their idle and errors aren't the main turn's, but their permission
+  requests are shown (they wait for the same user) and their cost counts.
+- **Resume**: `--session=<id>`, checked against the shape OpenCode generates, `^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`
+  (OpenCode itself checks only the `ses` prefix). A bad ID makes OpenCode exit 1 with "Invalid session ID".
+- **Model**: `--model=<provider/model>`. OpenCode splits on the first `/`, and a model without one is refused by
+  the adapter: OpenCode would only show a warning toast and carry on.
+- A plugin permission hook (`permission.ask`) is declared in the plugin types but never called at 1.19.6.
+  Deciding from Hangar (6.9) would use OpenCode's `POST /permission/:requestID/reply`, later.
+- **Spend**: each assistant message's `cost` (USD from models.dev prices; cumulative within a message). The
+  latest value per message, subagents' included, is summed for the run and sent with `session.idle`.
+- **Windows**: there is no JS launcher. npm's `opencode.cmd` points at `node_modules\opencode-ai\bin\opencode.exe`,
+  which postinstall replaces with the native binary. Hangar resolves the shim to that `.exe` and spawns it directly.
 
 ### 6.6 pi
 
-pi loads TypeScript extensions; the adapter passes `--extension <session-dir>/pi/hangar-extension.ts`. The
-extension listens to pi's lifecycle events (`session_start`, `agent_start`, `agent_end`) and to events from the
-permission and ask-user extensions when present, and spawns `notify` the same way as the OpenCode plugin.
+Pinned: `@mariozechner/pi-coding-agent` 0.73.1, verified against tag `v0.73.1` (commit 781152f). It is the last
+release under that name. From 0.74.0 the package is `@earendil-works/pi-coding-agent`, and re-pinning is a
+later adapter change.
 
-- `agent_start` → `running`; `agent_end` → `review` item; `session_start` → conversation reference (session file,
-  kept server-side).
-- pi has no built-in permission prompt. If `@gotgenes/pi-permission-system` or `pi-ask-user` is installed, their
-  prompt events map to `permission` / `question` items. Without them, pi's own `agent_end` is the only signal
-  besides the fallback.
-- Child agents (pi-subagents) must not overwrite the top-level conversation reference: the extension only
-  reports `session_start` for the top-level session, and the coordinator ignores a reference change after the
-  first unless the event says it's a deliberate new session.
+The adapter passes `--extension <session-dir>/pi-extension.mjs`. pi loads it in its own Node process
+(`export default function (pi) { pi.on(…) }`; `src/core/extensions/loader.ts`), and it spawns `notify` the same
+way as the OpenCode plugin. pi's flags take their value as the next argument: `--model=x` would be read as an
+unknown flag (`src/cli/args.ts`). Values never start with `-`: models are checked in `src/protocol`, and session
+paths are absolute.
+
+| pi event | Our event | Attention |
+|---|---|---|
+| `session_start` (session file from `ctx.sessionManager.getSessionFile()`) | `pi:session-start` | conversation reference (session file, kept server-side); `idle` |
+| `agent_start` | `pi:agent-start` | `running` |
+| `tool_execution_start` / `_end` of the `ask_user` tool (pi-ask-user) | `pi:question` / `pi:answered` | `question` item, matched by tool call ID |
+| `message_end` of an assistant message with `stopReason: "error"` | `pi:error` | `error` |
+| `agent_end` | `pi:agent-end` | `review` item, with this run's spend |
+
+- **Hook variables stay out of tools**, as for OpenCode: the extension takes Hangar's hook variables out of
+  `process.env` when it loads. pi's bash tool builds its environment from `process.env` each time it runs a
+  command (`getShellEnv`, `src/utils/shell.ts:108-120`, called from `src/core/tools/bash.ts:138`). Extensions
+  load before any tool runs, so tools and subagent processes (`pi -p` children) never get the token. As for
+  OpenCode, the agent's own `/proc/<pid>/environ` on Linux still shows it to same-user processes: this narrows
+  inheritance, it isn't confidentiality against code running as the user ([6.5](#65-opencode)).
+- pi has no built-in permission prompt; only extensions gate, through `tool_call`. pi-ask-user 0.9.0 (the last
+  for `@mariozechner`) emits no "question shown" event, so the tool's execution is the signal.
+  `@gotgenes/pi-permission-system` 5.11.0 emits only decisions, not "prompt shown", so it isn't mapped; the
+  fallback covers it.
+- Subagents (pi-subagents) are separate `pi -p` processes that don't load an extension passed with `-e`, so they
+  can't overwrite the conversation reference.
+- **Resume**: `--session <file>`. A full path keeps pi from treating the value as an ID prefix, which could find a
+  session under another project and ask on stdin whether to fork it. The file is checked again at resume time:
+  canonical, `.jsonl`, inside pi's sessions folder (`PI_CODING_AGENT_SESSION_DIR`, else
+  `PI_CODING_AGENT_DIR/sessions`, else `~/.pi/agent/sessions`), and starting with pi's session header. pi writes
+  the file only after the first answer, so a session stopped before that isn't resumable, and the error says so.
+  A `sessionDir` set in pi's own settings isn't followed in v0.1.
+- **Model**: `--model <provider/id[:thinking]>`.
+- **Spend**: each assistant message's `usage.cost.total` (USD from pi's model prices), summed for the run, sent
+  with `agent_end`.
+- **Windows**: the bin is `dist/cli.js` (a Node script). Hangar resolves the npm `.cmd` shim to
+  `node dist/cli.js`.
 
 ### 6.7 Fallback: bell and OSC
 
@@ -933,6 +1037,28 @@ only for an agent that deliberately abuses its own environment. Here is what we 
   accounts are the boundary against that, and we say so in the UI and docs.
 - Items show their source (`confidence`), and permission items created only by `notify` never enable
   one-click approval. Approval needs the structured blocking hook (6.9), whose request the agent program makes.
+
+### 6.12 Spend as reported by the agent
+
+Founder decision 2026-12-31: the spend cap stays in v0.1. Hangar enforces it only from the spend the agent
+itself reports. The figure is always labelled "as reported by <agent>", Hangar never estimates, and the launcher
+says the cap can overshoot by up to one turn. Each adapter declares its source (`spend` in `AgentAdapter`), and an
+agent with none gets a disabled field with the reason. Sources verified at the pinned versions:
+
+| Agent | Source | When it arrives |
+|---|---|---|
+| Claude Code 2.1.358 | **None from hooks.** No hook payload carries cost (Stop and SessionEnd included). The status line's input has `cost.total_cost_usd`, but Claude keeps one `statusLine`, so a `--settings` status line would replace the user's. OpenTelemetry has cost too, but would redirect the user's own telemetry setup. | — |
+| Codex 0.180.0 | **None.** `notify` carries no tokens and no cost (`legacy_notify.rs:16-30`). Token counts are only in Codex's rollout files, not read in v0.1; dollars only in the server-side account usage. | — |
+| OpenCode 1.19.6 | Each assistant message's `cost` | at `session.idle` (end of turn) |
+| pi 0.73.1 | Each assistant message's `usage.cost.total` | at `agent_end` (end of turn) |
+
+The hook reports this run's spend, cumulative, in dollars. The coordinator keeps it on the session record in
+integer micro-dollars (`spend.microUsd` over every run, `earlierRunsMicroUsd` for the runs before a resume, because
+an agent reports each run from zero), so sums and the step-8 cap comparison don't drift.
+A run's spend never goes down: both sources are cumulative within a run, so a lower report (out of order, or
+forged) is ignored, as are negative, non-finite and implausible (over $1,000,000) values. The cap is a
+convenience against runaway sessions, not a security control: an agent or project can misreport it.
+Step 8 adds the launcher field, the spend on the session, and the inbox item when the cap is reached.
 
 ## 7. Reconnect and resync
 
@@ -1354,7 +1480,13 @@ Small PRs, each green on all three OSes, each merged by the Founder:
   40×10 (a phone scrolls instead), and the size passes to the remaining viewer when its owner leaves. `notify`
   sends its token only after the hook challenge ([5.5](#55-hook-ingress)), and follows `coordinator.json`.
 - **6. Reconnect and resync**: offsets, replay per the spike's choice, gap handling, SSE resume/reset.
-- **7. Other adapters**: Codex, OpenCode, pi; fallback detector.
+- **7. Other adapters**, in two PRs:
+  - **7a**: the Codex, OpenCode and pi adapters (launch, hooks, resume, model; Windows shims) verified at the
+    pinned versions ([6.4](#64-codex)–[6.6](#66-pi)), model choice in the launcher, each adapter's spend source
+    ([6.12](#612-spend-as-reported-by-the-agent)), and stand-ins for all four agents (`scripts/stand-ins.mjs`).
+  - **7b**: the fallback detector in the coordinator (BEL, OSC 9, OSC 777, moved out of the host), which also
+    gives Codex its approval waits through `tui.notifications`; DA1 answered by the host while no viewer is
+    attached; queries in flight at replay-start.
 - **8. Dashboard**: launcher, groups, inbox and Ready for review, command palette, accessibility pass.
 - **9. Packs**: crew-core loader and per-session apply (depends on hangar-crew PR #1).
 - **10. `doctor`**, packaging smoke test from a packed tarball.
@@ -1381,9 +1513,9 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Inbox keymap (`]` next, `⏎` open, `d` dismiss, `Esc`) | 8 (accessibility pass) |
 | Undo toast after Dismiss / Review | 8 (the resolve route needs an undo window) |
 | `cols×rows` readout in the terminal header | 8 (the `size` message already carries it) |
-| Model choice in the launcher | 7 (per adapter: each agent's own flag, in `src/agents/<kind>.ts`) |
-| Spend cap in the launcher | **Proposed: not in v0.1.** Money-adjacent: agents enforce no cap Hangar can set reliably, and a cap that looks enforced but isn't would mislead. Founder decision pending |
-| Cost "as reported by agents" | **Proposed: not in v0.1**, same reason; v0.2 at the earliest, shown only when the agent reports it, always labelled as the agent's own figure. Founder decision pending |
+| Model choice in the launcher | 7a (per adapter: each agent's own flag, in `src/agents/<kind>.ts`) |
+| Spend cap in the launcher | 7a (the source per adapter, [6.12](#612-spend-as-reported-by-the-agent)) and 8 (the launcher field, stopping or pausing the session at the cap, the inbox item saying why). Founder decision 2026-12-31: enforced only from spend the agent reports |
+| Cost "as reported by agents" | 7a (recorded on the session) and 8 (shown on the session, labelled "as reported by <agent>"); never estimated |
 | The "git clean" check in the launcher | 8 (read-only `git status --porcelain` in the cwd, with a time limit) |
 | Snooze on inbox items | 8 |
 | "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint in 8 |
@@ -1411,7 +1543,7 @@ Tracked here until each lands in the step named:
 |---|---|
 | Move fallback attention detection (BEL/OSC parsing and its meaning) out of the session host into the coordinator; the host only streams bytes. Keeps meaning out of the process whose restart kills sessions. | 3 / 7 |
 | Drop the tmux adopt backend from v0.1 (revisit after v0.1). | 3 |
-| Drop Codex chain-notify from v0.1; document that our `-c notify` overrides the user's own for Hangar sessions. | 7 |
+| Drop Codex chain-notify from v0.1; document that our `-c notify` overrides the user's own for Hangar sessions. | 7a (done: 6.4, and the launcher warns) |
 | Defer undoable project-level pack installs; v0.1 applies packs per session only and refuses agents that can't. | 9 |
 | Host handshake: the challenge-response of [5.1](#51-host-protocol-v1-coordinator--session-host) is used on every platform (resolved; required on Windows because Node can't set a pipe DACL). | 3 |
 | Hook liveness: no `SessionStart` (or the agent's first event) within N seconds of launch → `unknown` with "hooks may be broken". | Done in 5: a running session with no hook within 30 s stays `unknown`, is logged, gets a `hooks_silent` warning event, and its view's `hooksSilent` (persisted, so it survives a coordinator restart) shows "Status unknown: no Hangar hooks heard from this agent" in the dashboard |
@@ -1441,5 +1573,5 @@ Tracked here until each lands in the step named:
 | crew-core and `docs/plan-format.md` (`hangar-plan/1`) are in hangar-crew PR #1, not yet merged. Delivery step 9 needs crew-core on `main` (or a published version) to pin. | Founder (merge) | Open |
 | npm name `agent-hangar` appears unclaimed (registry 404 on 2026-12-30). Reserving or publishing it is a Founder action; `package.json` is `private: true` until then. | Founder | Later, with the first release |
 | Auth on by default on loopback (L3) departs from the brief's default. | CTO | Decided here (security design); the Founder can overrule |
-| Codex approval events: confirm whether the pinned Codex version offers a hook richer than `notify` + OSC 9. | CTO | Verify in the adapter PR |
-| OpenCode and pi event names drift between versions; pin tested versions per adapter. | CTO | Adapter PR |
+| Codex approval events: confirm whether the pinned Codex version offers a hook richer than `notify` + OSC 9. | CTO | Answered in 6.4: 0.180.0 has lifecycle hooks, but they run shell strings and need trusting, so approval waits come from `tui.notifications` (7b) |
+| OpenCode and pi event names drift between versions; pin tested versions per adapter. | CTO | Pinned in 6.5 and 6.6 (opencode-ai 1.19.6, pi 0.73.1), with contract tests on synthetic fixtures; recorded fixtures wait for the Founder's capture |
