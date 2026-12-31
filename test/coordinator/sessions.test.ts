@@ -18,6 +18,7 @@ import { installVersion, packageCopyFiles, readRefs } from '../../src/platform/v
 import { defaultHostConnector } from '../../src/coordinator/hosts.ts';
 import { CoordinatorRunningError, startCoordinator, type CoordinatorOptions, type RunningCoordinator } from '../../src/coordinator/main.ts';
 import { expandHome, isRefusedWindowsCwd } from '../../src/coordinator/sessions.ts';
+import { LAUNCH_GRACE_MS } from '../../src/coordinator/terminal.ts';
 import type { HostConnector } from '../../src/coordinator/hosts.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { bucketId, bucketKeyFor } from '../../src/protocol/groups.ts';
@@ -731,6 +732,103 @@ describe('sessions: hooks and the inbox', () => {
     }
   });
 
+  it('a bell in a session nobody watches is a fallback item: one at a time, and gone with the next prompt', async () => {
+    const h = await harness();
+    try {
+      h.control.hooks = true;
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(async () => sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
+      await h.coordinator.sessions.flush();
+      const host = h.coordinator.hosts.current!;
+      const type = (word: string) => host.client.write(hostIdOf(h.paths, s.id), `${word}\r`);
+      const open = async () => (await h.api('GET', '/api/inbox')).body['inbox'] as Item[];
+      await type('bell');
+      const [item] = await eventually(async () => ((await open()).length === 1 ? open() : undefined));
+      assert.deepEqual([item!.kind, item!.title, item!.confidence], ['question', 'The agent rang the terminal bell', 'fallback']);
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'needs-you');
+      await new Promise((r) => setTimeout(r, 1100));
+      await type('bell');
+      await type('size');
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual((await open()).map((i) => i.id), [item!.id], 'a second bell adds nothing');
+      await type('prompt');
+      await eventually(async () => (await open()).length === 0);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a flood of forged notifications keeps the coordinator responsive and raises one item, the latest', async () => {
+    const h = await harness();
+    try {
+      h.control.hooks = true;
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(async () => sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
+      await h.coordinator.sessions.flush();
+      // The longest the event loop went without a turn, counting only the CPU time this process used meanwhile: on
+      // a shared CI runner the process is also preempted, which stalls the loop without any work of ours (seen:
+      // 20 to 110 ms on the same code). A real stall, our code busy, uses CPU throughout and still counts.
+      let worst = 0;
+      let last = { wall: performance.now(), cpu: process.cpuUsage() };
+      const timer = setInterval(() => {
+        const now = { wall: performance.now(), cpu: process.cpuUsage() };
+        const cpu = process.cpuUsage(last.cpu);
+        worst = Math.max(worst, Math.min(now.wall - last.wall, (cpu.user + cpu.system) / 1000));
+        last = now;
+      }, 10);
+      try {
+        await h.coordinator.hosts.current!.client.write(hostIdOf(h.paths, s.id), 'notify-flood\r');
+        const open = async () => (await h.api('GET', '/api/inbox')).body['inbox'] as Item[];
+        await eventually(async () => (await open()).some((i) => i.title === 'the last one'));
+        assert.deepEqual((await open()).map((i) => i.title), ['the last one'], 'one open item, with the latest text');
+      } finally {
+        clearInterval(timer);
+      }
+      assert.ok(worst < 100, `the event loop stalled for ${worst.toFixed(0)} ms`);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('with no tab attached, the host answers DA1 (the startup one after the launch grace) and nothing else', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await h.coordinator.sessions.flush();
+      const received = () => readdirSync(path.join(h.paths.state, 'sessions', s.id)).filter((f) => f.startsWith('input-')).map((f) => readFileSync(path.join(h.paths.state, 'sessions', s.id, f), 'utf8')).join('').split('\n').filter(Boolean).map((l) => JSON.parse(l) as string).join('');
+      // The PTY is in line mode, so what the host types reaches the stand-in when a line ends: each step types one.
+      const type = (word: string) => h.coordinator.hosts.current!.client.write(hostIdOf(h.paths, s.id), `${word}\r`);
+      const lines = () => received().replace(/\r\n|\r|\n/g, '|');
+      // The stand-in's startup queries (CSI 6 n, CSI c): only DA1 is answered, once the launching tab didn't come.
+      await new Promise((r) => setTimeout(r, LAUNCH_GRACE_MS - 700));
+      await type('early');
+      await eventually(() => lines().endsWith('early|'));
+      await new Promise((r) => setTimeout(r, 1000));
+      await type('later');
+      await eventually(() => lines().endsWith('later|'));
+      // On Windows, ConPTY answers DA1 (and the cursor report) itself and never passes DA1 on (section 10): the
+      // host sees none, so adds none. There, each batch of queries still gets exactly one DA1 answer, ConPTY's.
+      /* eslint-disable no-control-regex -- terminal replies */
+      const conpty = process.platform === 'win32';
+      const da1s = () => lines().match(/\x1b\[\?[\d;]*c/g) ?? [];
+      const words = () => lines().replace(/\x1b\[[\d;?]*[Rc]/g, '');
+      /* eslint-enable no-control-regex */
+      if (conpty) assert.deepEqual([da1s().length, words()], [1, 'early|later|'], `ConPTY's one answer: ${JSON.stringify(lines())}`);
+      else assert.equal(lines(), 'early|\x1b[?1;2clater|', 'not during the grace, then once');
+      // A TUI's probe (CSI 6 n, OSC 11 ?, then DA1 as the end marker): DA1 alone is answered, at once.
+      await type('queries');
+      await new Promise((r) => setTimeout(r, 300));
+      await type('done');
+      await eventually(() => lines().endsWith('done|'));
+      if (conpty) {
+        assert.deepEqual([da1s().length, words()], [2, 'early|later|queries|done|'], `one DA1 answer per batch: ${JSON.stringify(lines())}`);
+        assert.ok(!lines().includes('\x1b[?1;2c'), 'none from the host');
+      } else assert.equal(lines(), 'early|\x1b[?1;2clater|queries|\x1b[?1;2cdone|', 'no other answer, nothing twice');
+    } finally {
+      await h.close();
+    }
+  });
+
   it('the hook route takes only the session\'s own token, never a browser request, and only valid bodies', async () => {
     const h = await harness();
     try {
@@ -846,9 +944,12 @@ interface Viewer {
   closed: Promise<{ code: number; reason: string }>;
 }
 
-function viewer(h: Harness, id: string, options: { offset?: number; origin?: string; credential?: string | null; protocol?: string } = {}): Promise<Viewer> {
+function viewer(h: Harness, id: string, options: { offset?: number; origin?: string; credential?: string | null; protocol?: string; launched?: boolean } = {}): Promise<Viewer> {
   const port = h.coordinator.port;
-  const url = `ws://127.0.0.1:${port}/api/sessions/${id}/terminal${options.offset !== undefined ? `?offset=${options.offset}` : ''}`;
+  const query = new URLSearchParams();
+  if (options.offset !== undefined) query.set('offset', String(options.offset));
+  if (options.launched === true) query.set('launched', '1');
+  const url = `ws://127.0.0.1:${port}/api/sessions/${id}/terminal${query.size > 0 ? `?${query}` : ''}`;
   const ws = new WebSocket(url, options.protocol ?? 'agent-hangar.terminal.v1', { origin: options.origin ?? `http://127.0.0.1:${port}` });
   const messages: Record<string, unknown>[] = [];
   const chunks: Buffer[] = [];
@@ -877,6 +978,115 @@ function viewer(h: Harness, id: string, options: { offset?: number; origin?: str
     ws.once('error', reject);
   });
 }
+
+/**
+ * A tab as xterm.js is one: it owns the terminal (it sends its size) and answers the queries in its live output
+ * (from `hello.liveFrom`), in order. It records which queries it saw at all.
+ */
+async function answeringTab(h: Harness, id: string, options: { launched?: boolean } = {}) {
+  const v = await viewer(h, id, options);
+  let liveFrom = Number.POSITIVE_INFINITY;
+  const seen: string[] = [];
+  v.ws.on('message', (data, isBinary) => {
+    if (!isBinary) {
+      const m = JSON.parse(String(data)) as Record<string, unknown>;
+      if (m['type'] === 'hello') {
+        liveFrom = m['liveFrom'] as number;
+        v.ws.send(JSON.stringify({ type: 'resize', cols: 80, rows: 24 }));
+      }
+      return;
+    }
+    const frame = decodeOutputFrame(new Uint8Array(data as Buffer))!;
+    const text = Buffer.from(frame.data).toString('latin1');
+    /* eslint-disable-next-line no-control-regex -- terminal queries */
+    for (const match of text.matchAll(/\x1b\[6n|\x1b\]11;\?\x1b\\|\x1b\[c/g)) {
+      seen.push(match[0]);
+      if (frame.offset + match.index + match[0].length <= liveFrom) continue; // replay: not answered
+      const reply = match[0] === '\x1b[6n' ? '\x1b[1;1R' : match[0] === '\x1b[c' ? '\x1b[?1;2c' : '\x1b]11;rgb:0000/0000/0000\x1b\\';
+      v.ws.send(JSON.stringify({ type: 'input', data: reply }));
+    }
+  });
+  return { ...v, seen };
+}
+
+describe('sessions: terminal queries (section 5.4)', () => {
+  const answersOf = (h: Harness, id: string) => {
+    const dir = path.join(h.paths.state, 'sessions', id);
+    const all = readdirSync(dir).filter((f) => f.startsWith('input-')).map((f) => readFileSync(path.join(dir, f), 'utf8')).join('').split('\n').filter(Boolean).map((l) => JSON.parse(l) as string).join('');
+    /* eslint-disable no-control-regex -- terminal replies */
+    return { da1: all.match(/\x1b\[\?[\d;]*c/g)?.length ?? 0, cpr: all.match(/\x1b\[\d+;\d+R/g)?.length ?? 0, osc11: all.match(/\x1b\]11;/g)?.length ?? 0, all };
+    /* eslint-enable no-control-regex */
+  };
+  // The PTY is in line mode: what is typed into the agent reaches it when a line ends.
+  const flush = async (h: Harness, id: string, word: string) => {
+    await h.coordinator.hosts.current!.client.write(hostIdOf(h.paths, id), `${word}\r`);
+    await eventually(() => answersOf(h, id).all.includes(word));
+  };
+  const hostIdOf = (paths: Paths, id: string) =>
+    (JSON.parse(readFileSync(path.join(paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; hostTarget: { hostId: string } }[] }).sessions.find((s) => s.id === id)!.hostTarget.hostId;
+  // On Windows, ConPTY answers DA1 and the cursor report itself and doesn't pass them on (section 10): there the
+  // answers are ConPTY's, and no tab sees the queries. Everywhere, each query gets exactly one answer.
+  const conpty = process.platform === 'win32';
+
+  it('the launching tab answers the startup queries; closed later, nothing answers them again (nor a probe it answered)', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      const tab = await answeringTab(h, s.id, { launched: true });
+      await h.coordinator.sessions.flush();
+      await eventually(() => tab.output().includes('fake agent ready'));
+      await new Promise((r) => setTimeout(r, LAUNCH_GRACE_MS + 1000)); // past the grace, as the reviewer did
+      tab.ws.close();
+      await tab.closed;
+      await new Promise((r) => setTimeout(r, 300));
+      await flush(h, s.id, 'one');
+      // Once each, on every OS: if ConPTY answered a query and also passed it on, the tab's answer would be a second.
+      const seen = JSON.stringify(tab.seen);
+      assert.deepEqual([answersOf(h, s.id).da1, answersOf(h, s.id).cpr], [1, 1], `once each: ${JSON.stringify(answersOf(h, s.id).all)}; the tab saw ${seen}`);
+      if (!conpty) assert.deepEqual(tab.seen, ['\x1b[6n', '\x1b[c'], 'the queries reach the tab, which answers them');
+
+      // Client A's sequence: an owner tab answers a probe and closes about 30 ms later. No answer comes again.
+      const other = await answeringTab(h, s.id);
+      await eventually(() => other.messages.some((m) => m['type'] === 'size' || m['type'] === 'hello'));
+      await new Promise((r) => setTimeout(r, 200));
+      other.ws.send(JSON.stringify({ type: 'input', data: 'queries\r' }));
+      await eventually(() => other.output().includes('got queries'));
+      await new Promise((r) => setTimeout(r, 30));
+      other.ws.close();
+      await other.closed;
+      await new Promise((r) => setTimeout(r, 500));
+      await flush(h, s.id, 'two');
+      const after = answersOf(h, s.id);
+      assert.deepEqual([after.da1, after.cpr], [2, 2], `once each: ${JSON.stringify(after.all)}`);
+      if (!conpty) assert.equal(after.osc11, 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a tab that attaches during the grace but didn\'t launch: the host answers the startup DA1 it saw as replay, once', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await h.coordinator.sessions.flush();
+      await new Promise((r) => setTimeout(r, 300));
+      const tab = await answeringTab(h, s.id);
+      await eventually(() => tab.output().includes('fake agent ready'));
+      await new Promise((r) => setTimeout(r, LAUNCH_GRACE_MS + 500));
+      await flush(h, s.id, 'one');
+      const got = answersOf(h, s.id);
+      assert.equal(got.da1, 1, `one DA1 answer: ${JSON.stringify(got.all)}`);
+      assert.equal(got.cpr, conpty ? 1 : 0, 'the cursor report: only ConPTY answers it there; replay here');
+      tab.ws.close();
+      await tab.closed;
+      await new Promise((r) => setTimeout(r, 300));
+      await flush(h, s.id, 'two');
+      assert.equal(answersOf(h, s.id).da1, 1, 'and not again when it closes');
+    } finally {
+      await h.close();
+    }
+  });
+});
 
 describe('sessions: terminal WebSocket', () => {
   it('an ended session keeps its last output: replayed read-only after a reconnect and after a coordinator restart', async () => {
@@ -1231,8 +1441,8 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
   const kinds: { kind: string; model: string; waits: string[]; answer?: string; spends: boolean; skip?: boolean }[] = [
     // Claude Code's hook commands run through a POSIX shell (Git Bash on Windows, not on every machine).
     { kind: 'claude', model: 'opus', waits: ['permission', 'idle'], spends: false, skip: process.platform === 'win32' },
-    // Codex: finished turns only until step 7b.
-    { kind: 'codex', model: 'gpt-5-codex', waits: [], spends: false },
+    // Codex: an approval request comes from its terminal (OSC 9, section 6.7), answered there: it lasts the turn.
+    { kind: 'codex', model: 'gpt-5-codex', waits: ['permission'], answer: 'stop', spends: false },
     { kind: 'opencode', model: 'anthropic/claude-sonnet-4-5', waits: ['permission'], answer: 'allow', spends: true },
     { kind: 'pi', model: 'anthropic/claude-sonnet-4-5:high', waits: ['question'], answer: 'answer', spends: true },
   ];
@@ -1296,11 +1506,18 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
         for (const wait of k.waits) {
           await type(wait);
           const items = await eventually(async () => ((await inbox()).inbox.length === 1 ? (await inbox()).inbox : undefined));
+          if (k.kind === 'codex') {
+            // Seen with no viewer attached: the coordinator watches every running session's output.
+            assert.deepEqual([items[0]!.kind, items[0]!.title], ['question', 'Approval requested: npm test']);
+            assert.equal(await attention(), 'needs-you');
+            break; // answered in the terminal; the turn's end ('stop', below) resolves it
+          }
           assert.equal(items[0]!.kind, wait === 'idle' ? 'question' : wait);
           await type(k.answer ?? 'prompt');
           await eventually(async () => (await inbox()).inbox.length === 0 && (await attention()) === 'running');
         }
         await type('stop');
+        if (k.kind === 'codex') await eventually(async () => (await inbox()).inbox.length === 0);
         const review = await eventually(async () => ((await inbox()).review.length === 1 ? (await inbox()).review : undefined));
         if (k.kind === 'codex') assert.equal(review[0]!.detail?.text, 'Fake Codex finished.', 'the last message is on the review item');
         if (k.kind === 'opencode' || k.kind === 'pi') {

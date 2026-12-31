@@ -57,10 +57,22 @@ export function cleanText(value: string, maxChars: number, options: { multiline?
   return out;
 }
 
-/** A bounded, trimmed, single-line string, or undefined when nothing printable is left. */
+/**
+ * `cleanText`, trimmed, cut visibly: text longer than `maxChars` ends in "…" (within the limit), so a cut message
+ * is never shown as the whole of it.
+ */
+export function clipText(value: string, maxChars: number, options: { multiline?: boolean } = {}): string {
+  const full = cleanText(value, maxChars + 1, options).trim();
+  return full.length > maxChars ? `${cleanText(full, maxChars - 1, options).trimEnd()}…` : full;
+}
+
+/**
+ * A bounded, trimmed, single-line string, or undefined when nothing printable is left. Tabs and line breaks
+ * become spaces (they separate words), and a cut ends in "…".
+ */
 export function cleanLabel(value: unknown, maxChars: number): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const text = cleanText(value, maxChars * 2).trim().slice(0, maxChars).trim();
+  const text = clipText(value.replace(/[\t\n\r]/g, ' '), maxChars);
   return text.length > 0 ? text : undefined;
 }
 

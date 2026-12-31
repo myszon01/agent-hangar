@@ -131,9 +131,10 @@ upgrades.
     through a node-pty running `tmux attach` on a grouped session. Never required, never the default.
 - **Ring buffer**: the last N bytes of output per session (default 2 MiB, configurable), each chunk tagged with a
   monotonically increasing byte offset. Used for reconnect ([7](#7-reconnect-and-resync)).
-- **Fallback attention detector**: scans the output stream for BEL outside escape sequences and for
-  OSC 9 / OSC 777 notifications, and reports them as low-confidence signals ([6.7](#67-fallback-bell-and-osc)).
-  It lands with step 7; the host protocol reserves its events.
+- **No meaning in the output**: the host streams bytes and answers one terminal query, DA1, while no tab owns
+  the terminal ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)), as the coordinator tells it. What a bell or a notification means is decided by
+  the coordinator's fallback detector ([6.7](#67-fallback-bell-and-osc)), so a change in it never restarts the
+  process whose restart kills sessions.
 - **Exited sessions** stay in `list` with their exit code and signal, and their ring buffer stays readable,
   until the coordinator sends `forget`. A coordinator that was down when a session ended still learns how it
   ended.
@@ -496,7 +497,53 @@ is from another instance or older than the buffer, the server sends a single `re
   `hello.offset`) is replay, and there, and in every other viewer, the dashboard swallows those queries, so a
   new tab or a reconnect never types old answers into the agent. The tab that launched or resumed the run treats
   it as live from offset 0 and answers as owner, so the agent's startup queries get exactly one answer. A query
-  sent while no viewer is attached gets no answer (as in a terminal nobody watches).
+  sent while no viewer is attached gets no answer (as in a terminal nobody watches), except DA1, below.
+- **DA1 when no tab owns the terminal** (step 7b): the primary device attributes query (`CSI c`, `CSI 0 c`) is
+  the one many programs send at start and wait for, and a session can run with no tab open (launched from a tab
+  that was then closed, adopted after a coordinator restart). Programs also use DA1 as an end marker: crossterm
+  and Neovim send their real queries (`CSI ? u`, `OSC 11 ?`, …) and then DA1, and take whatever hasn't been
+  answered by the time DA1's answer arrives as unsupported. So DA1's answer must come after the others, as in a
+  real terminal, and exactly once. The rule:
+  - While a tab owns the terminal, that tab answers DA1, like every other query and in order with them.
+  - While no tab does, the session host answers it with xterm.js's own reply, `CSI ? 1 ; 2 c`, as soon as its VT
+    tracker reads it ([7](#7-reconnect-and-resync)). Nobody answers the other queries then, so order can't break.
+  - The terminal hub tells the host which, with the host's `da1` request, whenever the size owner comes or goes.
+  - Each query is answered once, by whoever saw it first. The hub keeps one offset per session: every DA1 that
+    ends at or below it has been dealt with. While the host answers, that is everything so far. A tab that owns
+    the terminal deals with what it is sent live, from its `hello.liveFrom`. When it stops owning (it closes, or
+    another tab takes the size), the offset moves to what it was sent, so the host, or the next owner, starts
+    after it: a query the tab answered is never answered again, however long after it closes.
+  - When a tab takes ownership and its live output starts above that offset, the queries in between were seen by
+    nobody (no tab owned the terminal, and the host was waiting): the host answers them then, once.
+  - A new session starts with the host not answering, for `LAUNCH_GRACE_MS` (1.5 s). The tab that launched it says
+    so (`launched=1` on its first connection) and is live from offset 0, so it answers the startup queries in
+    order. If no tab owns the terminal when the grace ends, the host answers the DA1 queries read so far, then
+    each as it comes; if one does, nothing changes. A tab that attaches during the grace without having launched
+    the run sees the startup queries as replay, so the host answers their DA1 when that tab takes ownership.
+  - Handover: the switch is one request to the host, sent when ownership changes, so a DA1 that arrives in the few
+    milliseconds between the owner tab's change and the host's can be answered twice or not at all. A program
+    that waits on DA1 at that moment is rare (it is at start, or when someone opens or closes the terminal).
+  - Compatibility: a host from before 7b refuses the `da1` request as unknown (the coordinator then leaves it
+    alone) and never answers DA1, so its tabs answer as before. A tab from before 7b answers DA1 only as owner,
+    which is when the host doesn't. Only DA1 is answered by the host: its answer doesn't depend on the screen or
+    on the viewer. DA2, DA3 and the cursor, mode and colour reports are only ever the owner tab's.
+- **Queries in flight at replay-start**: a query the agent sent before a viewer attached is replay to that viewer
+  and isn't answered by it. An agent still waiting on one when someone opens its terminal keeps waiting (most time
+  out and carry on). That is accepted: answering replayed queries would type a stale answer into the agent
+  whenever it isn't waiting, which is worse; and DA1, the one query that is common at start, was answered by the
+  host when it was sent, since no tab owned the terminal then. The boundary is the `hello.offset` of the attach,
+  and what counts is where a query ends: xterm.js acts on its final byte, so a query that starts before
+  `hello.offset` and ends after it is live, and the owner answers it once. On Windows, ConPTY answers DA1 itself
+  (`CSI ? 61 ; 6 ; 7 ; … c`, seen in CI) and doesn't pass it on, so neither the host nor a tab sees it; the rule
+  above applies where DA1 reaches the host (Linux, macOS). Whether ConPTY passes OSC 11 (the background colour query) on, so
+  that the owner tab still answers it there, is unknown: CI doesn't show it (the UI test runs only on Linux). So an agent that waits at startup
+  for its cursor position (`CSI 6 n`) with no tab open gets no answer until it asks again with a tab attached:
+  opening a tab later doesn't answer the query it already sent.
+- **Output can raise "Needs you"**: anything printed in a session's terminal (a `cat` of a file, the output of
+  `ssh`, a test that rings the bell) can raise a fallback inbox item with any text up to 200 characters
+  ([6.7](#67-fallback-bell-and-osc)). That is accepted: the item can't be answered or acted on from Hangar, it
+  only asks the person to look at the terminal, it is cleaned like all inbox text, and there is at most one per
+  session, at most one change a second.
 - **Other sequences in replay**: replaying a session's output (live or the last output of an ended session)
   re-runs its OSC sequences too. That is accepted: the title is not shown, an OSC 8 link still asks before it
   opens, OSC 52 (clipboard) is not loaded, and an ended session takes no input.
@@ -646,7 +693,10 @@ items** (one record per thing that wants a person, for the inbox and later the p
 | `unknown` | No hook seen (adopted session, unsupported version, hooks broken) | ? Status unknown |
 
 An agent without a start hook (`startHook: false` on its adapter: Codex, whose only hook is a finished turn) is
-`idle` once spawned, and its silence before the first turn is not reported as `hooks_silent`. Every new run
+`idle` once spawned, and its silence before the first turn is not reported as `hooks_silent`. A session whose hooks are
+silent shows "? Status unknown" only while nothing in the inbox says more: an open item (a wait, a fallback item
+included, a review or an error) is shown instead, with the silent hooks as a secondary warning
+(`statusUnknown`, `src/protocol/session.ts`). Every new run
 of the agent (each spawn: Resume; a coordinator restart that re-adopts a running agent is not one) starts afresh: the previous run's open `review` items are
 acknowledged and its waits superseded, since the process they came from is gone. An error it reported stays
 open, marked `earlierRun` and shown as "Previous run: …", until the user dismisses it, and doesn't make the
@@ -703,7 +753,10 @@ Rules:
   never shows a truncated command as the whole command.
 - A second open item with the same `agentRequestId` is refused: the first one wins, so a forged event can't
   shadow the item a decision (6.9) will be matched against.
-- A fallback signal within 2 s *after* a hook item is the same event seen twice and adds nothing.
+- A fallback signal within 2 s *after* a hook's wait (a `permission` or `question` item) is the same event seen
+  twice and adds nothing. Any other hook item (a finished turn's `review`, an `error`) is a different event: a
+  wait the agent signals just after it (Codex finishing a turn, then asking for approval) still raises an item. While a hook's wait is open, a fallback signal adds nothing at all: the session already says it needs the
+  person, with more than a bell can say.
 - Reserved kinds (`decide`, `connector-write`) can't be resolved through `POST /api/inbox/:id/resolve`.
   `expiresAt` is set only by the v0.2 remote flows; an expired item can't be resolved.
 - Attention priority: `needs-you` (open `permission`, `question` or the reserved kinds) → `review` → `error`
@@ -792,11 +845,18 @@ escape. A test reads the value back with a real TOML parser.
 - **Approval requests never reach `notify`.** Codex 0.180.0 does have lifecycle hooks (`PermissionRequest`,
   `Stop`, …), but they run as shell strings with JSON on stdin, which our argv-only rule excludes. Hooks from the
   user, the project or `-c` also run only once trusted by hash. So approval waits come from the terminal
-  instead. **Step 7b** sets `tui.notifications` to the approval and question events, with `tui.notification_method`
-  set explicitly (`auto` sends a bare BEL to an unrecognised terminal) and `tui.notification_condition="always"`.
-  The coordinator's fallback detector ([6.7](#67-fallback-bell-and-osc)) turns the resulting OSC 9 into an item.
-  Until 7b lands, the launcher says plainly that Hangar shows Codex's finished turns but not its approval
-  requests.
+  instead (step 7b). The adapter passes
+  `-c tui.notifications=["approval-requested","plan-mode-prompt","async-question"]` (the waits;
+  `codex-rs/tui/src/chatwidget/notifications.rs:29-99`), `-c tui.notification_method="osc9"` (`auto` sends a bare
+  BEL to a terminal it doesn't recognise, which Hangar's PTY is; `notifications/mod.rs:19-27`) and
+  `-c tui.notification_condition="always"` (the default, `unfocused`, needs focus reports that the PTY doesn't
+  send; `tui.rs:1284-1288`). The coordinator's fallback detector ([6.7](#67-fallback-bell-and-osc)) turns the
+  OSC 9, with its text ("Approval requested: npm test", "Codex wants to edit 2 files"), into a `question` item of
+  fallback confidence. It can't be answered from Hangar (Codex has no way in for that), so the person answers in
+  the terminal and the item stays until the turn ends (`agent-turn-complete` supersedes it, 6.1); the launcher
+  says so. `agent-turn-complete` is left out of the list: `notify` already reports finished turns, with the
+  thread ID. Codex coalesces notifications per redraw and skips them while an overlay is open in its TUI, so an
+  approval can, rarely, raise no item; the terminal still shows it.
 - `-c notify=…` replaces a user's own `notify`: arrays from config layers replace each other, they aren't merged.
   v0.1 doesn't chain to the user's notifier, and the launcher says so when the user's `config.toml`
   (`$CODEX_HOME/config.toml`, else `~/.codex/config.toml`) sets a top-level `notify`.
@@ -913,10 +973,33 @@ paths are absolute.
 
 ### 6.7 Fallback: bell and OSC
 
-The host scans PTY output with a small state machine (not regexes over text): BEL (`0x07`) outside any escape
-sequence, `OSC 9 ; <text> ST` and `OSC 777 ; notify ; <title> ; <body> ST`. These raise a
-`confidence: 'fallback'` `question` item (risk `unknown`) with the bounded text, unless a hook signal arrived in the last 2 s.
-We don't scrape screen contents for prompts.
+The coordinator (`src/coordinator/fallback.ts`, step 7b; the host only streams bytes) reads every running session's
+output with a small state machine, not regexes over text: BEL (`0x07`) outside any string, `OSC 9 ; <text>` and
+`OSC 777 ; notify ; <title> ; <body>`, each ended by BEL or ST. It follows xterm's parser where that matters: BEL
+rings inside CSI and escape sequences but not inside an OSC, DCS, SOS, PM or APC; CAN and SUB cancel; another ESC
+ends a string; C1 controls sent as UTF-8 act like their ESC forms, also inside an OSC (U+0085 ends one unread),
+as in xterm.js and the host's VT tracker. ConEmu's numeric OSC 9 commands (`9;4;…`
+progress and the like) and other OSC 777 commands aren't notifications, and an OSC longer than 4 KiB (a clipboard
+write) is skipped. A notification wrapped in tmux's passthrough (`ESC P tmux; … ESC \`, which an agent sends when
+it believes it runs in tmux, say because Hangar was started inside one) is unwrapped and read.
+
+- **Watched without viewers.** The terminal hub keeps a host subscription for every running session, from its
+  first byte for one just spawned, from where its output is for one adopted after a coordinator or host restart
+  (what it printed while no coordinator watched is not read). Each byte goes through the detector once, at its
+  offset: replays for a viewer aren't read again, and after a gap (output evicted while the hub fell behind) the
+  detector starts afresh.
+- **Items.** A notification raises a `confidence: 'fallback'` `question` item (risk `unknown`) titled with its
+  bounded, cleaned text; a bell raises "The agent rang the terminal bell". A hook item within 2 s supersedes it,
+  and a fallback signal within 2 s after a hook's wait is ignored, since it is the same event seen twice (6.1). There
+  is at most one open fallback item per session: a bell adds nothing to it, a notification replaces it (the
+  newest text wins), and a new prompt or a finished turn supersedes it like any wait.
+- **Bounded work.** A session passes on at most one signal a second: one that comes sooner is held and passed on
+  when the second is up, the latest replacing an earlier one (a notification's text over a bell). The detector's
+  work is linear in the bytes, with fixed buffers and at most one signal per read, so 50 000 forged
+  notifications in 1.4 MB cost what reading 1.4 MB costs (a test checks the event loop keeps running).
+- **Limits.** A fallback item is a hint: it can't carry a request to answer, and its text is whatever the agent
+  printed. We don't scrape screen contents for prompts. Any program in the session can ring the bell, so a bell
+  item may not be the agent's; it ends with the turn, or is dismissed.
 
 ### 6.8 Hook flow (sequence)
 
@@ -1275,7 +1358,9 @@ PTY module's `spawn-helper` must be executable; `doctor` checks it.
   explicit `cmd.exe` command line is passed to node-pty as one string, because node-pty re-quotes array arguments.
 - ConPTY passes OSC 9, OSC 777 and BEL through. It also injects an OSC 0 title at start, may emit a BEL ahead of
   the text it was written with, and answers a resize with `CSI 8;rows;cols t` and a full repaint. The fallback
-  detector must not rely on BEL's position relative to text.
+  detector must not rely on BEL's position relative to text. ConPTY answers DA1 and the cursor position report
+  itself, without passing the query on (seen in CI: `CSI 2;1 R` and `CSI ? 61;6;7;21;22;23;24;28;32;42 c` with no
+  tab attached), so the host's DA1 answer (5.4) never comes into play there.
 - `PATHEXT` and case-insensitive path comparison; drive-letter normalisation.
 - Process-tree termination: node-pty `kill()` then `taskkill /T /F /PID <pid>` as a last resort.
 - Named pipes instead of Unix sockets, authenticated by the host handshake secret (Node cannot set a pipe DACL); no file modes, so the token files are created in
@@ -1485,8 +1570,8 @@ Small PRs, each green on all three OSes, each merged by the maintainer:
     pinned versions ([6.4](#64-codex)–[6.6](#66-pi)), model choice in the launcher, each adapter's spend source
     ([6.12](#612-spend-as-reported-by-the-agent)), and stand-ins for all four agents (`scripts/stand-ins.mjs`).
   - **7b**: the fallback detector in the coordinator (BEL, OSC 9, OSC 777, moved out of the host), which also
-    gives Codex its approval waits through `tui.notifications`; DA1 answered by the host while no viewer is
-    attached; queries in flight at replay-start.
+    gives Codex its approval waits through `tui.notifications`; DA1 answered by the host while no tab owns the
+    terminal, in order with the owner's replies otherwise; queries in flight at replay-start ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)).
 - **8. Dashboard**: launcher, groups, inbox and Ready for review, command palette, accessibility pass.
 - **9. Packs**: crew-core loader and per-session apply (depends on hangar-crew PR #1).
 - **10. `doctor`**, packaging smoke test from a packed tarball.
@@ -1541,7 +1626,7 @@ Tracked here until each lands in the step named:
 
 | Follow-up | Step |
 |---|---|
-| Move fallback attention detection (BEL/OSC parsing and its meaning) out of the session host into the coordinator; the host only streams bytes. Keeps meaning out of the process whose restart kills sessions. | 3 / 7 |
+| Move fallback attention detection (BEL/OSC parsing and its meaning) out of the session host into the coordinator; the host only streams bytes. Keeps meaning out of the process whose restart kills sessions. | 7b (done: 6.7) |
 | Drop the tmux adopt backend from v0.1 (revisit after v0.1). | 3 |
 | Drop Codex chain-notify from v0.1; document that our `-c notify` overrides the user's own for Hangar sessions. | 7a (done: 6.4, and the launcher warns) |
 | Defer undoable project-level pack installs; v0.1 applies packs per session only and refuses agents that can't. | 9 |

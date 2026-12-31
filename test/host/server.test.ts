@@ -137,6 +137,32 @@ describe('sessions', () => {
     assert.equal(listed!.cols, 100);
   });
 
+  it('answers DA1 only while told to; on the switch, the queries read since an offset first, in order', async () => {
+    const c = await client();
+    const { hostId } = await c.spawn(spawnReq);
+    const proc = backend.processes[0]!;
+    proc.emit('start\x1b[c'); // ends at 8
+    proc.emit('\x1b[0c\x1b[>c\x1b[=c\x1b[1c'); // DA1 ends at 12; DA2, DA3 and CSI 1 c are not DA1
+    assert.deepEqual(proc.written, [], 'a new session: not answering');
+    assert.equal(await c.da1(hostId, true, 8, Number.MAX_SAFE_INTEGER), 24, 'the switch answers with the output offset');
+    assert.deepEqual(proc.written, ['\x1b[?1;2c'], 'the query read after offset 8 only');
+    proc.emit('\x1b[');
+    proc.emit('c');
+    assert.equal(proc.written.length, 2, 'then at once, also split across reads');
+    assert.equal(await c.da1(hostId, false, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER), 27);
+    proc.emit('\x1b[c');
+    assert.equal(proc.written.length, 2, 'not while a tab answers');
+    assert.equal(await c.da1(hostId, true, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER), 30);
+    assert.equal(proc.written.length, 2, 'and not the queries the tab had');
+    // Not answering, with a range: the queries in it are answered (a gap no tab saw), later ones kept for later.
+    await c.da1(hostId, false, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
+    proc.emit('\x1b[c\x1b[c'); // end at 33 and 36
+    assert.equal(await c.da1(hostId, false, 30, 33), 36);
+    assert.equal(proc.written.length, 3, 'the one in (30, 33]');
+    await c.da1(hostId, true, 33, Number.MAX_SAFE_INTEGER);
+    assert.equal(proc.written.length, 4, 'then the one kept, once');
+  });
+
   it('attaches with replay from an offset, then streams live output in order', async () => {
     const c = await client();
     const { hostId } = await c.spawn(spawnReq);

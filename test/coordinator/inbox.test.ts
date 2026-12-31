@@ -1,11 +1,21 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import { EventLog } from '../../src/coordinator/events.ts';
 import { InboxError, InboxManager } from '../../src/coordinator/inbox.ts';
 import type { SseEvent } from '../../src/protocol/events.ts';
+
+const temps: string[] = [];
+const temp = (prefix: string) => {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  temps.push(dir);
+  return dir;
+};
+after(() => {
+  for (const dir of temps) rmSync(dir, { recursive: true, force: true });
+});
 
 const S1 = 's_01JH0000000000000000000001';
 const S2 = 's_01JH0000000000000000000002';
@@ -21,7 +31,7 @@ function manager(state: string, lines: string[] = []): { inbox: InboxManager; ev
 
 describe('InboxManager', () => {
   it('applies signals, publishes inbox and attention events, and survives a restart (but not as running)', async () => {
-    const state = mkdtempSync(path.join(tmpdir(), 'ah-inbox-'));
+    const state = temp('ah-inbox-');
     const { inbox, events } = manager(state);
     assert.equal(inbox.attention(S1), 'unknown');
     inbox.apply(S1, [{ type: 'session-started' }, { type: 'prompt-submitted' }]);
@@ -42,7 +52,7 @@ describe('InboxManager', () => {
   });
 
   it('a session started again is unknown until its first hook; removing it drops its items', async () => {
-    const state = mkdtempSync(path.join(tmpdir(), 'ah-inbox-'));
+    const state = temp('ah-inbox-');
     const { inbox } = manager(state);
     inbox.apply(S1, [{ type: 'session-started' }, { type: 'turn-finished', title: 'Done' }, { type: 'error', title: 'Boom' }, { type: 'permission', title: 'May I?' }]);
     assert.equal(inbox.attention(S1), 'needs-you');
@@ -64,7 +74,7 @@ describe('InboxManager', () => {
   });
 
   it('a damaged inbox.json is reported and the inbox starts empty', () => {
-    const state = mkdtempSync(path.join(tmpdir(), 'ah-inbox-'));
+    const state = temp('ah-inbox-');
     writeFileSync(path.join(state, 'inbox.json'), '{not json');
     const lines: string[] = [];
     const { inbox } = manager(state, lines);

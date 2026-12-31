@@ -63,14 +63,19 @@ process.stdin.on('data', (data) => {
       line += ch;
       continue;
     }
-    // Terminal replies (CSI ... R, CSI ? ... c) are not words.
+    // Terminal replies (CSI ... R, CSI ? ... c, OSC 11 ; rgb:… ST) are not words.
     // eslint-disable-next-line no-control-regex -- removing terminal replies
-    const word = line.replace(/\x1b\[[0-9;?]*[Rc]/g, '').trim();
+    const word = line.replace(/\x1b\[[0-9;?]*[Rc]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '').trim();
     line = '';
     if (standIn !== undefined && ['prompt', 'permission', 'allow', 'idle', 'question', 'answer', 'stop', 'error'].includes(word)) standIn.word(word);
     else if (word === 'permission') notify('permission', { message: 'Fake agent needs your permission to use Bash' });
     else if (word === 'idle') notify('idle', { message: 'Fake agent is waiting for your input' });
     else if (word === 'prompt' || word === 'stop') notify(word, {});
+    else if (word === 'bell') process.stdout.write('\x07'); // the fallback detector's (section 6.7)
+    // Like a TUI probing its terminal: replies come back in this order, DA1 last as the end marker (5.4).
+    // 50 000 forged notifications (about 1.4 MB), then one more: the detector must keep up (6.7).
+    else if (word === 'notify-flood') process.stdout.write(`${'\x1b]9;forged\x07'.repeat(50_000)}\x1b]9;the last one\x07`);
+    else if (word === 'queries') process.stdout.write('\x1b[6n\x1b]11;?\x1b\\\x1b[c');
     else if (word === 'size') process.stdout.write(`size ${process.stdout.columns}x${process.stdout.rows}\r\n`);
     else if (word === 'fullscreen') {
       // Like a full-screen TUI: raw input, the alternate screen and bracketed paste, and a redraw on every resize.
@@ -117,13 +122,18 @@ async function makeStandIn(kind) {
     return { banner: describe(prefixed('--resume=')), word: (w) => map[w] && run(map[w][0], map[w][1], map[w][2] ?? {}) };
   }
   if (kind === 'codex') {
-    const c = args.flatMap((a, i) => (a === '-c' ? [args[i + 1] ?? ''] : [])).find((v) => v.startsWith('notify='));
+    const configs = args.flatMap((a, i) => (a === '-c' ? [args[i + 1] ?? ''] : []));
+    const c = configs.find((v) => v.startsWith('notify='));
     const argv = c === undefined ? undefined : JSON.parse(c.slice('notify='.length));
+    // As Codex does: an approval request is a desktop notification, here OSC 9 with its text, only when asked for.
+    const waits = configs.find((v) => v.startsWith('tui.notifications='));
+    const osc9 = waits !== undefined && JSON.parse(waits.slice('tui.notifications='.length)).includes('approval-requested') && configs.includes('tui.notification_method="osc9"') && configs.includes('tui.notification_condition="always"');
     const resumed = args[0] === 'resume' ? args[1] : undefined;
     const thread = resumed ?? randomUUID();
     return {
       banner: describe(resumed),
       word: (w) => {
+        if (w === 'permission' && osc9) process.stdout.write('\x1b]9;Approval requested: npm test\x07');
         if (w !== 'stop' || argv === undefined) return;
         const payload = { type: 'agent-turn-complete', 'thread-id': thread, 'turn-id': randomUUID(), cwd: process.cwd(), client: 'codex-tui', 'input-messages': ['(fake)'], 'last-assistant-message': 'Fake Codex finished.' };
         quiet(spawn(argv[0], [...argv.slice(1), JSON.stringify(payload)], { stdio: 'ignore' }));

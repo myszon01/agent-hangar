@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { HELP, run } from '../../src/cli/main.ts';
+import { defaultAdapters } from '../../src/coordinator/main.ts';
 
 const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
 
@@ -19,6 +20,13 @@ function capture(argv: string[]) {
 describe('agent-hangar CLI', () => {
   it('prints help with no arguments', () => {
     assert.deepEqual(capture([]), { code: 0, out: HELP, err: '' });
+  });
+
+  it('lists the agents this build supports, from the adapter registry', () => {
+    const labels = [...defaultAdapters().values()].map((a) => a.label);
+    assert.deepEqual(labels, ['Claude Code', 'Codex', 'OpenCode', 'pi']);
+    assert.match(HELP, /^Supported agents: Claude Code, Codex, OpenCode and pi\.$/m);
+    assert.doesNotMatch(HELP, /later steps/);
   });
 
   it('prints the package version', () => {

@@ -416,22 +416,25 @@ describe('dashboard (browser)', () => {
       await other.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
       await other.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
       await term.click();
+      // A TUI's probe with this tab owning the terminal: the tab answers all three, DA1 last, as a terminal does.
+      await page.keyboard.type('queries');
+      await page.keyboard.press('Enter');
+      await shows('got queries');
       await page.keyboard.type('probe');
       await page.keyboard.press('Enter');
       await shows('got probe');
       const sessions = path.join(dir.state, 'sessions');
       const inputs = readdirSync(sessions).flatMap((id) => readdirSync(path.join(sessions, id)).filter((f) => f.startsWith('input-')).map((f) => readFileSync(path.join(sessions, id, f), 'utf8')));
       const received = inputs.join('').split('\n').filter(Boolean).map((line) => JSON.parse(line) as string).join('');
-      // The agent's startup queries (ESC[6n, ESC[c) were answered once, by this tab, which launched it; nothing
-      // else (the reconnect after the restart, the second tab) answered again.
+      // The agent's startup queries (ESC[6n, ESC[c) were answered once, by this tab, which launched it, in order;
+      // nothing else (the host, the reconnect after the restart, the second tab) answered again. Then the probe's
+      // three, in order, DA1 last.
       /* eslint-disable no-control-regex -- terminal replies */
-      const replies = received.match(/\x1b\[[0-9;?]*[Rc]/g) ?? [];
-      assert.equal(replies.length, 2, `one answer to each startup query: ${JSON.stringify(received)}`);
-      assert.match(replies[0]!, /^\x1b\[\d+;\d+R$/);
-      assert.match(replies[1]!, /^\x1b\[\?[\d;]+c$/);
-      assert.equal(received.replace(/\x1b\[[0-9;?]*[Rc]/g, '').includes('\x1b'), false, `nothing else: ${JSON.stringify(received)}`);
+      const replies = (received.match(/\x1b\[[0-9;?]*[Rc]|\x1b\]11;[^\x07\x1b]*(\x07|\x1b\\)/g) ?? []).map((r) => (r.endsWith('R') ? 'CPR' : r.endsWith('c') ? r : 'OSC11'));
+      assert.deepEqual(replies, ['CPR', '\x1b[?1;2c', 'CPR', 'OSC11', '\x1b[?1;2c'], `each query answered once, in order: ${JSON.stringify(received)}`);
+      assert.equal(received.replace(/\x1b\[[0-9;?]*[Rc]|\x1b\]11;[^\x07\x1b]*(\x07|\x1b\\)/g, '').includes('\x1b'), false, `nothing else: ${JSON.stringify(received)}`);
       /* eslint-enable no-control-regex */
-      assert.match(received, /before[\r\n].*after[\r\n].*probe[\r\n]/s);
+      assert.match(received, /before[\r\n].*after[\r\n].*queries[\r\n].*probe[\r\n]/s);
       await other.close();
 
       // Stopped, the session keeps its last output: after a reload (a new sign-in), selecting it shows it.

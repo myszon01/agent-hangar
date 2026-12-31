@@ -9,7 +9,7 @@
  */
 
 /** JavaScript source for `function send(event, payload)`, bound to this session's notify command. */
-import { cleanText } from '../protocol/json.ts';
+import { clipText } from '../protocol/json.ts';
 
 export function notifySender(kind: string, notifyCommand: readonly string[]): string {
   return `import { spawn } from 'node:child_process';
@@ -55,8 +55,7 @@ export function payloadText(payload: unknown, key: string, maxChars = 300): stri
   const value = (payload as Record<string, unknown>)[key];
   if (typeof value !== 'string') return undefined;
   // Cut visibly: a message longer than the limit ends in "…", so it is never shown as the whole message.
-  const full = cleanText(value, maxChars + 1).trim();
-  const text = full.length > maxChars ? `${cleanText(full, maxChars - 1).trimEnd()}…` : full;
+  const text = clipText(value, maxChars);
   return text === '' ? undefined : text;
 }
 

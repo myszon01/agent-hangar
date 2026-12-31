@@ -1,16 +1,26 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import { serveStatic } from '../../src/coordinator/static.ts';
 import { raw } from './helpers.ts';
 
+const temps: string[] = [];
+const temp = (prefix: string) => {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  temps.push(dir);
+  return dir;
+};
+after(() => {
+  for (const dir of temps) rmSync(dir, { recursive: true, force: true });
+});
+
 describe('serveStatic', () => {
   it('serves index.html with a fresh nonce and the CSP, plain-named assets, and nothing else', async () => {
-    const root = mkdtempSync(path.join(tmpdir(), 'ah-web-'));
+    const root = temp('ah-web-');
     mkdirSync(path.join(root, 'assets'));
     writeFileSync(path.join(root, 'index.html'), '<meta name="csp-nonce" content="__CSP_NONCE__">');
     writeFileSync(path.join(root, 'assets', 'index-abc.js'), 'export {}');

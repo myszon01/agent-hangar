@@ -110,6 +110,15 @@ export interface SessionView {
   recreatedFromId: string | null;
 }
 
+/**
+ * Whether a running session's status shows as unknown: its hooks are silent and nothing in the inbox says more.
+ * An open item (one that needs the person, a turn to review, an error), a fallback item included, says what the
+ * session needs, so it wins; the silent hooks stay a secondary warning (section 6.1).
+ */
+export function statusUnknown(view: Pick<SessionView, 'hooksSilent' | 'attention'>): boolean {
+  return view.hooksSilent && view.attention !== 'needs-you' && view.attention !== 'review' && view.attention !== 'error';
+}
+
 export const SESSION_VIEW_FIELDS = [
   'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'colour', 'resumable', 'exitCode', 'exitSignal',
   'hooksSilent', 'createdAt', 'recreatedFromId',

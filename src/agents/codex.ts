@@ -6,8 +6,14 @@
  *   shell, appending one JSON payload as the last argument. Its only event is `agent-turn-complete`.
  *   `-c notify` replaces the user's own notify (arrays aren't merged), so the launcher warns when their
  *   config.toml sets one. Codex's lifecycle hooks are not used: they run shell strings and need trusting first.
- * - Approval requests never reach notify. They come from the terminal (tui.notifications as OSC 9) through the
- *   coordinator's fallback detector, in step 7b; until then the launcher says Hangar shows finished turns only.
+ * - Approval requests never reach notify. They come from the terminal: `-c tui.notifications=[...]` turns on
+ *   Codex's own desktop notifications for the waits (approval-requested, plan-mode-prompt, async-question;
+ *   chatwidget/notifications.rs:29-99), `-c tui.notification_method="osc9"` sends them as OSC 9 with their text
+ *   (the default, auto, sends a bare BEL to terminals it doesn't know; notifications/mod.rs:19-27), and
+ *   `-c tui.notification_condition="always"` sends them although Hangar's PTY reports no focus (tui.rs:1284-1288).
+ *   The coordinator's fallback detector (section 6.7) makes each one an inbox item, of fallback confidence: it
+ *   can't be answered from Hangar, and it stays until the turn ends. Finished turns stay with notify (its payload
+ *   carries the thread ID), so agent-turn-complete isn't asked for twice.
  * - Resume: `codex resume <thread-id>`; the ID is a UUID, checked again here.
  * - Model: `--model=<name>`.
  * - Spend: none. The notify payload has no tokens and no cost (legacy_notify.rs:16-30); token counts are only in
@@ -25,7 +31,10 @@ import { payloadText } from './script.ts';
 import { detectAgent, refuseUnsafeBatch } from './shim.ts';
 import { tomlStringArray } from './toml.ts';
 
-export const CODEX_APPROVALS_NOTE = 'Hangar shows when Codex finishes a turn. It doesn\'t show Codex\'s approval requests yet: those arrive with step 7b. Check the terminal when Codex is quiet.';
+export const CODEX_APPROVALS_NOTE = 'Hangar shows when Codex finishes a turn and when it asks for approval or a choice, from the notifications Codex prints to its terminal. Answer those in the terminal; the item stays until the turn ends.';
+
+/** Codex's notification types that mean it waits for the person (chatwidget/notifications.rs:29-99). */
+export const CODEX_WAIT_NOTIFICATIONS = ['approval-requested', 'plan-mode-prompt', 'async-question'] as const;
 
 /** The user's config.toml: $CODEX_HOME/config.toml, else ~/.codex/config.toml. */
 export function codexConfigPath(env: NodeJS.ProcessEnv): string {
@@ -84,6 +93,7 @@ export function codexAdapter(options: { platform?: NodeJS.Platform } = {}): Agen
         args.push('resume', input.resume.value.toLowerCase());
       }
       args.push('-c', `notify=${tomlStringArray([...input.notifyCommand, 'codex:turn-complete'])}`);
+      args.push('-c', `tui.notifications=${tomlStringArray([...CODEX_WAIT_NOTIFICATIONS])}`, '-c', 'tui.notification_method="osc9"', '-c', 'tui.notification_condition="always"');
       if (input.model !== undefined) args.push(`--model=${input.model}`);
       refuseUnsafeBatch('codex', 'Codex', input.install, args, platform);
       return { argv: [input.install.executable, ...(input.install.prefixArgs ?? []), ...args], env: {} };

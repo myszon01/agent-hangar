@@ -122,7 +122,7 @@ describe('sanitizeGroupModel', () => {
       revision: 2,
       groups: [
         { id: G1, name: 'Work', colour: 'blue', collapsed: true },
-        { id: G2, name: 'y'.repeat(60) },
+        { id: G2, name: `${'y'.repeat(59)}…` },
       ],
       collapsedBuckets: ['git:/a/.git'],
     });

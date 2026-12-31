@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { SESSION_VIEW_FIELDS, defaultSessionName, projectSessionView, type SessionRecord } from '../../src/protocol/session.ts';
+import { SESSION_VIEW_FIELDS, defaultSessionName, projectSessionView, statusUnknown, type SessionRecord } from '../../src/protocol/session.ts';
 
 const record: SessionRecord = {
   id: 's_01JH0000000000000000000000',
@@ -45,6 +45,14 @@ describe('projectSessionView', () => {
     assert.equal(view.colour, null);
     assert.equal(view.exitCode, null);
     assert.equal(view.recreatedFromId, null);
+  });
+});
+
+describe('statusUnknown', () => {
+  it('silent hooks make the status unknown, unless an open item says what the session needs', () => {
+    for (const attention of ['running', 'idle', 'unknown'] as const) assert.equal(statusUnknown({ hooksSilent: true, attention }), true, attention);
+    for (const attention of ['needs-you', 'review', 'error'] as const) assert.equal(statusUnknown({ hooksSilent: true, attention }), false, attention);
+    assert.equal(statusUnknown({ hooksSilent: false, attention: 'idle' }), false);
   });
 });
 

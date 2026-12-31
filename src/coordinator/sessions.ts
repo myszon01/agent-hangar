@@ -30,6 +30,7 @@ import { defaultSessionName, projectSessionView, type ConversationRef, type Sess
 import { STORAGE_LIMITS, fitSessionRecords, loadGroupsFile, loadSessionsFile, serializeStoredFile, type LoadResult } from '../protocol/storage.ts';
 import type { HookTokens } from './auth.ts';
 import type { EventLog } from './events.ts';
+import type { FallbackSignal } from './fallback.ts';
 import type { InboxManager } from './inbox.ts';
 import type { HookIngress } from '../protocol/events.ts';
 import { CURRENT_HOST_MAJOR, HostUnavailableError, recordRef, type ConnectedHost, type HostLink } from './hosts.ts';
@@ -197,6 +198,8 @@ export class SessionManager {
   #launching = 0;
   /** Sessions being resumed right now: adoption leaves them alone, and Stop, Resume and Remove refuse them. */
   readonly #resuming = new Set<string>();
+  /** Told when a session runs in the host (spawned, or adopted after a restart): the terminal hub watches it. */
+  readonly #runningListeners = new Set<(id: string, fromStart: boolean) => void>();
   #unknown: UnknownSession[] = [];
   readonly #warnings: RestoreWarning[] = [];
   #groups: GroupModel = EMPTY_GROUP_MODEL;
@@ -417,6 +420,8 @@ export class SessionManager {
     delete record.exit;
     this.#byHostId.set(info.hostId, record.id);
     this.#track(record.id);
+    // After the caller has registered the record, as for an early exit below.
+    setImmediate(() => this.#announceRunning(record.id, true));
     const early = this.#earlyExits.get(info.hostId);
     if (early !== undefined) {
       this.#earlyExits.delete(info.hostId);
@@ -774,7 +779,35 @@ export class SessionManager {
       .map((s) => ({ hostId: s.hostId, pid: s.pid, startedAt: s.startedAt, running: s.running }));
     if (this.#unknown.length > 0) this.#o.log(`the session host runs ${this.#unknown.length} session(s) with no record; they are listed as unknown and left running`);
     this.#persistSessions();
+    // Watched from where its output is now: what it printed before this coordinator started was handled then.
+    for (const id of referenced) this.#announceRunning(id, false);
     for (const id of referenced) await recordRef(this.#o.paths, host.info.versionId, `session:${id}`, this.#o.log);
+  }
+
+  /** `listener(id, fromStart)` for every session that starts running in the host, and every adopted one. */
+  onRunning(listener: (id: string, fromStart: boolean) => void): () => void {
+    this.#runningListeners.add(listener);
+    return () => this.#runningListeners.delete(listener);
+  }
+
+  #announceRunning(id: string, fromStart: boolean): void {
+    for (const listener of this.#runningListeners) {
+      try {
+        listener(id, fromStart);
+      } catch (error) {
+        this.#o.log(`could not watch session ${id}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  /**
+   * A terminal signal from the fallback detector (6.7), for a running session: a low-confidence item in the
+   * inbox, which a hook within 2 s supersedes.
+   */
+  fallback(id: string, signal: FallbackSignal): void {
+    const record = this.#records.get(id);
+    if (record?.status !== 'running') return;
+    this.#o.inbox.apply(id, [signal.kind === 'bell' ? { type: 'fallback', title: 'The agent rang the terminal bell', bare: true } : { type: 'fallback', title: signal.text }]);
   }
 
   // -------------------------------------------------------------------------------------------------------

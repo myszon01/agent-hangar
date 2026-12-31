@@ -36,6 +36,11 @@ export interface InboxDetail {
 const DETAIL_TEXT_KEYS = ['command', 'cwd', 'tool', 'text'] as const;
 
 /** Cuts each detail field to `max` characters, setting `truncated` if anything was cut. */
+/** An item a hook raised because the agent waits for the person. */
+function isHookWait(i: InboxItem): boolean {
+  return i.confidence === 'hook' && (i.kind === 'permission' || i.kind === 'question');
+}
+
 export function shortenInboxDetail(detail: InboxDetail | undefined, max: number): InboxDetail | undefined {
   if (detail === undefined) return undefined;
   const out: InboxDetail = {};
@@ -144,7 +149,11 @@ export type AttentionSignal =
   | ({ type: 'question' } & ItemSignalFields)
   | { type: 'turn-finished'; title?: string; text?: string }
   | { type: 'error'; title: string; text?: string }
-  | { type: 'fallback'; title: string };
+  /**
+   * A terminal signal from the fallback detector (6.7): a bell (`bare`, it says nothing) or a notification's
+   * text (OSC 9 / OSC 777).
+   */
+  | { type: 'fallback'; title: string; bare?: boolean };
 
 export interface SessionInboxState {
   lifecycle: LifecycleState;
@@ -327,8 +336,19 @@ export function applySignal(
       addItem('error', { title: signal.title, ...(signal.text !== undefined && { detail: { text: signal.text } }) }, 'hook');
       break;
     case 'fallback':
-      // A bell or OSC 9 right after a hook item is the same event seen twice (6.7): don't add a second item.
-      if (items.some((i) => i.confidence === 'hook' && ctx.now - Date.parse(i.createdAt) <= INBOX_LIMITS.fallbackSupersedeMs)) break;
+      // A bell or OSC 9 right after a hook's wait (a permission or a question) is the same event seen twice (6.7):
+      // don't add a second item. Any other hook item (a finished turn's review, an error) is another event: a wait
+      // the agent signals just after it still counts. While a hook's wait is open, the fallback adds nothing either:
+      // the session already says it needs the person, with more than a bell can say.
+      if (items.some((i) => isHookWait(i) && (isOpen(i) || ctx.now - Date.parse(i.createdAt) <= INBOX_LIMITS.fallbackSupersedeMs))) break;
+      {
+        const open = items.some((i) => isOpen(i) && i.confidence === 'fallback');
+        // A bell says nothing new while a fallback item is open; a notification replaces it (the newest text wins).
+        if (open && signal.bare === true) break;
+        items.forEach((item, i) => {
+          if (isOpen(item) && item.confidence === 'fallback') update(i, resolve(item, 'superseded', 'agent', LOCAL_OWNER, ctx.now));
+        });
+      }
       addItem('question', { title: signal.title }, 'fallback');
       break;
   }

@@ -396,16 +396,18 @@ export class CoordinatorServer {
     const protocols = (req.headers['sec-websocket-protocol'] ?? '').split(',').map((p) => p.trim());
     if (!protocols.includes(TERMINAL_SUBPROTOCOL)) return refuse(400, 'Bad Request');
     const offset = parseResumeOffset(url.searchParams.get('offset'));
-    if (offset === undefined || [...url.searchParams.keys()].some((k) => k !== 'offset')) return refuse(400, 'Bad Request');
+    // `launched=1`: the tab that launched or resumed the run, on its first connection (section 5.4).
+    const launched = url.searchParams.get('launched');
+    if (offset === undefined || (launched !== null && launched !== '1') || [...url.searchParams.keys()].some((k) => k !== 'offset' && k !== 'launched')) return refuse(400, 'Bad Request');
     if (this.#unauthenticated >= TERMINAL_WS_LIMITS.maxUnauthenticated) {
       this.#log('terminal: refused an upgrade, too many sockets waiting to authenticate');
       return refuse(503, 'Service Unavailable');
     }
     socket.setTimeout(0);
-    this.#wss.handleUpgrade(req, socket, head, (ws) => this.#authenticate(ws, id, offset.offset));
+    this.#wss.handleUpgrade(req, socket, head, (ws) => this.#authenticate(ws, id, offset.offset, launched === '1'));
   }
 
-  #authenticate(ws: WebSocket, id: string, offset: number | null): void {
+  #authenticate(ws: WebSocket, id: string, offset: number | null, launched: boolean): void {
     this.#unauthenticated++;
     let waiting = true;
     const done = () => {
@@ -426,7 +428,7 @@ export class CoordinatorServer {
       if (auth === undefined || !auth.ok || !this.#options.credentials.verify(auth.credential)) return ws.close(TERMINAL_CLOSE.policy, 'a dashboard credential is required');
       this.#sockets.set(ws, auth.credential);
       ws.on('close', () => this.#sockets.delete(ws));
-      this.#terminals!.open(id, ws, offset).catch((error: unknown) => {
+      this.#terminals!.open(id, ws, offset, launched).catch((error: unknown) => {
         this.#log(`terminal: ${error instanceof Error ? error.message : String(error)}`);
         ws.close(TERMINAL_CLOSE.restart, 'internal error');
       });

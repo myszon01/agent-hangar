@@ -19,6 +19,7 @@ import {
   type TailResult,
   parseChallenge,
   parseHostInfo,
+  isRecord,
   parseHostServerMessage,
   parseSessionInfoList,
   parseWelcome,
@@ -247,6 +248,21 @@ export class HostClient extends EventEmitter<HostClientEvents> {
 
   async resize(hostId: string, cols: number, rows: number): Promise<void> {
     await this.#request({ op: 'resize', hostId, cols, rows });
+  }
+
+  /**
+   * Tells the host whether it answers DA1 for a session (section 5.4). Resolves to the output offset at the
+   * switch, or undefined from a host that predates the request.
+   */
+  async da1(hostId: string, answer: boolean, fromOffset: number, toOffset: number): Promise<number | undefined> {
+    try {
+      const result = await this.#request({ op: 'da1', hostId, answer, fromOffset, toOffset });
+      const offset = isRecord(result) ? result['offset'] : undefined;
+      return typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0 ? offset : undefined;
+    } catch (error) {
+      if (error instanceof HostRequestError && error.code === 'bad_request') return undefined;
+      throw error;
+    }
   }
 
   /** Starts termination; the `exit` event reports the outcome. */

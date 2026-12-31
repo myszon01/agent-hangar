@@ -133,6 +133,19 @@ describe('applySignal', () => {
     assert.equal(openInbox(h.state.items).length, 1);
   });
 
+  it('one open fallback item per session: a bell adds nothing to it, a notification replaces it', () => {
+    const h = harness();
+    const first = h.apply({ type: 'fallback', title: 'The agent rang the terminal bell', bare: true }).created[0]!;
+    h.advance(10_000);
+    assert.equal(h.apply({ type: 'fallback', title: 'The agent rang the terminal bell', bare: true }).created.length, 0, 'another bell says nothing new');
+    const replaced = h.apply({ type: 'fallback', title: 'Approval requested: npm test' });
+    assert.deepEqual(replaced.updated.map((i) => [i.id, i.resolution?.outcome]), [[first.id, 'superseded']]);
+    assert.equal(replaced.created[0]!.title, 'Approval requested: npm test');
+    assert.deepEqual(openInbox(h.state.items).map((i) => i.title), ['Approval requested: npm test']);
+    h.apply({ type: 'turn-finished' });
+    assert.equal(openInbox(h.state.items).length, 0, 'a finished turn ends the wait it signalled');
+  });
+
   it('keeps an older fallback item', () => {
     const h = harness();
     h.apply({ type: 'fallback', title: 'Bell' });
@@ -226,6 +239,24 @@ describe('review fixes (PR #2)', () => {
     assert.equal(deriveSessionAttention(h.state.items, h.state.lifecycle), 'running');
     h.advance(INBOX_LIMITS.fallbackSupersedeMs + 1);
     assert.equal(h.apply({ type: 'fallback', title: 'Bell' }).created.length, 1, 'a later bell is a new event');
+  });
+
+  it('a fallback adds nothing while a hook\'s wait is open, however long after', () => {
+    const h = harness();
+    h.apply({ type: 'permission', title: 'p', agentRequestId: 'tu_1' });
+    h.advance(60_000);
+    assert.equal(h.apply({ type: 'fallback', title: 'The agent rang the terminal bell', bare: true }).created.length, 0);
+    h.apply({ type: 'tool-finished', agentRequestId: 'tu_1' });
+    h.advance(INBOX_LIMITS.fallbackSupersedeMs + 1);
+    assert.equal(h.apply({ type: 'fallback', title: 'Bell', bare: true }).created.length, 1, 'once it is answered, a bell counts');
+  });
+
+  it('only a hook\'s wait suppresses a fallback item; a review just before it does not', () => {
+    const h = harness();
+    h.apply({ type: 'turn-finished' });
+    h.advance(500);
+    const created = h.apply({ type: 'fallback', title: 'Approval requested: npm test' }).created;
+    assert.deepEqual(created.map((i) => [i.kind, i.confidence]), [['question', 'fallback']], 'a stop, then an approval request');
   });
 
   it('a new prompt resolves the review as accepted, the waiting items as superseded', () => {

@@ -96,8 +96,9 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
      * terminal, and only for live output: a replay re-runs the agent's old queries, and every tab would answer
      * them into the agent's input. Output the host already had when this tab attached is replay (except in the
      * tab that launched the run, where all of it is live, so startup queries get their one answer); in replay,
-     * and in a tab that doesn't own the size, xterm's automatic replies are swallowed. What the person types is
-     * never affected.
+     * and in a tab that doesn't own the size, xterm's automatic replies are swallowed. While no tab owns the
+     * terminal, the session host answers DA1 (section 5.4), and `hello.liveFrom` says where this tab's live output
+     * starts. What the person types is never affected.
      */
     let replaying = true;
     let owner = false;
@@ -124,7 +125,7 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
     const hooks = [
       term.parser.registerCsiHandler({ final: 'n' }, swallow), // DSR: cursor position, status
       term.parser.registerCsiHandler({ prefix: '?', final: 'n' }, swallow),
-      term.parser.registerCsiHandler({ final: 'c' }, swallow), // DA1
+      term.parser.registerCsiHandler({ final: 'c' }, swallow), // DA1 (the host answers it while no tab owns, 5.4)
       term.parser.registerCsiHandler({ prefix: '>', final: 'c' }, swallow), // DA2
       term.parser.registerCsiHandler({ prefix: '=', final: 'c' }, swallow), // DA3
       term.parser.registerCsiHandler({ intermediates: '$', final: 'p' }, swallow), // DECRQM
@@ -186,6 +187,7 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
       const url = new URL(`/api/sessions/${encodeURIComponent(sessionId)}/terminal`, location.href);
       url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
       if (offset !== null) url.searchParams.set('offset', String(offset));
+      if (launched) url.searchParams.set('launched', '1');
       const socket = new WebSocket(url, TERMINAL_SUBPROTOCOL);
       socket.binaryType = 'arraybuffer';
       ws = socket;
@@ -203,7 +205,8 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
           case 'hello':
             // What the host had before this attach is replay; what streams after it is live. A tab that launched
             // the run treats it all as live (its first connection only) and answers as owner until told otherwise.
-            liveFrom = message.readOnly === true ? Number.POSITIVE_INFINITY : launched ? 0 : message.offset;
+            // The coordinator says where live starts (5.4); one from before that rule doesn't, and the tab decides.
+            liveFrom = message.readOnly === true ? Number.POSITIVE_INFINITY : (message.liveFrom ?? (launched ? 0 : message.offset));
             owner = message.readOnly !== true && (message.sizeOwner === true || launched);
             launched = false;
             setStatus('live');
