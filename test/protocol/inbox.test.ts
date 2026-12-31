@@ -133,6 +133,19 @@ describe('applySignal', () => {
     assert.equal(openInbox(h.state.items).length, 1);
   });
 
+  it('one open fallback item per session: a bell adds nothing to it, a notification replaces it', () => {
+    const h = harness();
+    const first = h.apply({ type: 'fallback', title: 'The agent rang the terminal bell', bare: true }).created[0]!;
+    h.advance(10_000);
+    assert.equal(h.apply({ type: 'fallback', title: 'The agent rang the terminal bell', bare: true }).created.length, 0, 'another bell says nothing new');
+    const replaced = h.apply({ type: 'fallback', title: 'Approval requested: npm test' });
+    assert.deepEqual(replaced.updated.map((i) => [i.id, i.resolution?.outcome]), [[first.id, 'superseded']]);
+    assert.equal(replaced.created[0]!.title, 'Approval requested: npm test');
+    assert.deepEqual(openInbox(h.state.items).map((i) => i.title), ['Approval requested: npm test']);
+    h.apply({ type: 'turn-finished' });
+    assert.equal(openInbox(h.state.items).length, 0, 'a finished turn ends the wait it signalled');
+  });
+
   it('keeps an older fallback item', () => {
     const h = harness();
     h.apply({ type: 'fallback', title: 'Bell' });

@@ -8,8 +8,13 @@
  *
  * A viewer that falls far behind (its socket buffer passes VIEWER_BUFFER_LIMIT) is closed with 1013 and comes
  * back with its offset, rather than making the coordinator buffer without bound.
+ *
+ * Every running session is also watched with no viewer at all: its output goes through the fallback detector
+ * (section 6.7), each byte once, at its offset, so a bell or an OSC 9 notification reaches the inbox whether or
+ * not anyone has the terminal open.
  */
 import type { WebSocket } from 'ws';
+import { FallbackDetector, type FallbackSignal } from './fallback.ts';
 import type { HostClient } from '../host/client.ts';
 import { HOST_LIMITS, type OutputChunk } from '../protocol/host.ts';
 import {
@@ -53,7 +58,17 @@ interface Stream {
   start: { offset: number; preamble: string | undefined };
   /** A repaint nudge is under way (resized by a column, not yet back). */
   repainting: boolean;
+  /** Watched for fallback signals: stays attached with no viewers, until the session exits. */
+  watched: boolean;
+  /** Output up to here has been through the detector; undefined: from wherever the host is when attached. */
+  scanned: number | undefined;
+  detector: FallbackDetector;
+  /** When the last signal was passed on, to bound a program that rings in a loop. */
+  lastSignalAt: number;
 }
+
+/** Signals closer together than this, in one session, are one (a bell in a loop doesn't flood the inbox). */
+export const SIGNAL_MIN_INTERVAL_MS = 1000;
 
 /** How long the PTY stays one column off before it goes back, during a repaint nudge. */
 export const REPAINT_NUDGE_MS = 120;
@@ -61,6 +76,9 @@ export const REPAINT_NUDGE_MS = 120;
 export interface TerminalHubOptions {
   sessions: SessionManager;
   log: (line: string) => void;
+  /** A fallback signal in a running session's output; by default the session manager's inbox gets it. */
+  onSignal?: (sessionId: string, signal: FallbackSignal) => void;
+  now?: () => number;
 }
 
 export class TerminalHub {
@@ -68,8 +86,29 @@ export class TerminalHub {
   readonly #streams = new Map<string, Stream>();
   readonly #clients = new WeakSet<HostClient>();
 
+  readonly #onSignal: (sessionId: string, signal: FallbackSignal) => void;
+  readonly #now: () => number;
+
   constructor(options: TerminalHubOptions) {
     this.#o = options;
+    this.#onSignal = options.onSignal ?? ((id, signal) => options.sessions.fallback(id, signal));
+    this.#now = options.now ?? Date.now;
+    options.sessions.onRunning((id, fromStart) => void this.watch(id, fromStart));
+  }
+
+  /**
+   * Keeps session `id` attached while it runs, viewers or not, and runs its output through the fallback detector:
+   * from its first byte (`fromStart`, a session just spawned) or from where it is now (one adopted after a restart).
+   */
+  async watch(id: string, fromStart: boolean): Promise<void> {
+    const target = this.#o.sessions.terminalTarget(id);
+    if (target === undefined || !target.running) return;
+    this.#listen(target.host);
+    const stream = this.#stream(id, target.hostId, target.host.client);
+    if (stream.watched) return;
+    stream.watched = true;
+    stream.scanned = fromStart ? 0 : undefined;
+    await this.#reattach(stream, undefined);
   }
 
   get viewerCount(): number {
@@ -122,7 +161,7 @@ export class TerminalHub {
   #stream(sessionId: string, hostId: string, client: HostClient): Stream {
     let stream = this.#streams.get(hostId);
     if (stream === undefined || stream.client !== client) {
-      stream = { sessionId, hostId, client, viewers: new Set(), cols: 0, rows: 0, sizeOwner: undefined, chain: Promise.resolve(), attached: false, start: { offset: 0, preamble: undefined }, repainting: false };
+      stream = { sessionId, hostId, client, viewers: new Set(), cols: 0, rows: 0, sizeOwner: undefined, chain: Promise.resolve(), attached: false, start: { offset: 0, preamble: undefined }, repainting: false, watched: false, scanned: undefined, detector: new FallbackDetector(), lastSignalAt: Number.NEGATIVE_INFINITY };
       this.#streams.set(hostId, stream);
     }
     return stream;
@@ -134,7 +173,9 @@ export class TerminalHub {
     this.#clients.add(client);
     client.on('data', (chunk: OutputChunk) => {
       const stream = this.#streams.get(chunk.hostId);
-      if (stream?.client === client) for (const viewer of stream.viewers) this.#deliver(stream, viewer, chunk);
+      if (stream?.client !== client) return;
+      for (const viewer of stream.viewers) this.#deliver(stream, viewer, chunk);
+      if (stream.watched) this.#scan(stream, chunk);
     });
     client.on('exit', ({ hostId, exitCode, signal }: { hostId: string; exitCode: number; signal?: number }) => {
       const stream = this.#streams.get(hostId);
@@ -165,7 +206,7 @@ export class TerminalHub {
   /** (Re)attaches the stream from the earliest offset its viewers need; `fresh` is a viewer being added. */
   #reattach(stream: Stream, fresh: Viewer | undefined): Promise<void> {
     stream.chain = stream.chain.then(async () => {
-      if (!stream.viewers.size || this.#streams.get(stream.hostId) !== stream) return;
+      if ((!stream.viewers.size && !stream.watched) || this.#streams.get(stream.hostId) !== stream) return;
       try {
         if (stream.attached) await stream.client.detach(stream.hostId).catch(() => {});
         stream.attached = false;
@@ -173,13 +214,17 @@ export class TerminalHub {
         if (info !== undefined && stream.cols === 0) [stream.cols, stream.rows] = [info.cols, info.rows];
         // A viewer ahead of the stream (an offset it can't have got from this run) is replayed from the start.
         if (info !== undefined) for (const v of stream.viewers) if (v.pending !== undefined && v.sent > info.endOffset) v.sent = 0;
-        const from = Math.min(...[...stream.viewers].map((v) => v.sent));
+        // Watched from where the host is now: the end of what it has (an adopted session's old output was seen).
+        if (stream.watched && stream.scanned === undefined) stream.scanned = info?.endOffset ?? 0;
+        const from = Math.min(...[...stream.viewers].map((v) => v.sent), stream.watched ? (stream.scanned ?? 0) : Number.POSITIVE_INFINITY);
         const result = await stream.client.attach(stream.hostId, from);
         stream.attached = true;
         stream.start = { offset: result.startOffset, preamble: result.gap ? result.preamble : undefined };
         if (fresh !== undefined && stream.viewers.has(fresh)) this.#started(stream, fresh, result.startOffset, result.endOffset);
       } catch (error) {
         this.#o.log(`terminal: could not attach to session ${stream.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+        // Not watched until the session is announced again (a reconnect adopts it): nothing is attached now.
+        stream.watched = false;
         for (const viewer of stream.viewers) viewer.ws.close(TERMINAL_CLOSE.restart, 'could not attach to the session');
       }
     });
@@ -201,6 +246,30 @@ export class TerminalHub {
   }
 
   /** Output before `to` is gone for this viewer: it resets, takes the modes at `to`, and gets a repaint after. */
+  /** Runs the part of `chunk` the detector hasn't seen through it, and passes on what it finds. */
+  #scan(stream: Stream, chunk: OutputChunk): void {
+    const scanned = stream.scanned ?? chunk.offset;
+    const end = chunk.offset + chunk.data.length;
+    if (end <= scanned) return; // replayed for a viewer: already seen
+    let from = scanned;
+    if (chunk.offset > scanned) {
+      // Output the host no longer had (it was evicted while we were behind): whatever sequence was open is lost.
+      stream.detector.reset();
+      from = chunk.offset;
+    }
+    stream.scanned = end;
+    for (const signal of stream.detector.feed(chunk.data.subarray(from - chunk.offset))) {
+      const now = this.#now();
+      if (now - stream.lastSignalAt < SIGNAL_MIN_INTERVAL_MS && signal.kind === 'bell') continue;
+      stream.lastSignalAt = now;
+      try {
+        this.#onSignal(stream.sessionId, signal);
+      } catch (error) {
+        this.#o.log(`terminal: a fallback signal for session ${stream.sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
   #gap(stream: Stream, viewer: Viewer, to: number): void {
     const preamble = stream.start.offset === to ? stream.start.preamble : undefined;
     send(viewer.ws, { type: 'gap', from: viewer.sent, to, ...(preamble !== undefined && { preamble }) });
@@ -312,10 +381,10 @@ export class TerminalHub {
       const next = [...stream.viewers].reverse().find((v) => v.size !== undefined && v.pending === undefined);
       if (next !== undefined) this.#takeSize(stream, next);
     }
-    if (stream.viewers.size > 0) return;
+    if (stream.viewers.size > 0 || stream.watched) return;
     // The stream stays (until the session exits) so the next viewer's attach queues behind this detach.
     stream.chain = stream.chain.then(async () => {
-      if (stream.viewers.size > 0 || !stream.attached) return;
+      if (stream.viewers.size > 0 || stream.watched || !stream.attached) return;
       await stream.client.detach(stream.hostId).catch(() => {});
       stream.attached = false;
     });

@@ -144,7 +144,11 @@ export type AttentionSignal =
   | ({ type: 'question' } & ItemSignalFields)
   | { type: 'turn-finished'; title?: string; text?: string }
   | { type: 'error'; title: string; text?: string }
-  | { type: 'fallback'; title: string };
+  /**
+   * A terminal signal from the fallback detector (6.7): a bell (`bare`, it says nothing) or a notification's
+   * text (OSC 9 / OSC 777).
+   */
+  | { type: 'fallback'; title: string; bare?: boolean };
 
 export interface SessionInboxState {
   lifecycle: LifecycleState;
@@ -329,6 +333,14 @@ export function applySignal(
     case 'fallback':
       // A bell or OSC 9 right after a hook item is the same event seen twice (6.7): don't add a second item.
       if (items.some((i) => i.confidence === 'hook' && ctx.now - Date.parse(i.createdAt) <= INBOX_LIMITS.fallbackSupersedeMs)) break;
+      {
+        const open = items.some((i) => isOpen(i) && i.confidence === 'fallback');
+        // A bell says nothing new while a fallback item is open; a notification replaces it (the newest text wins).
+        if (open && signal.bare === true) break;
+        items.forEach((item, i) => {
+          if (isOpen(item) && item.confidence === 'fallback') update(i, resolve(item, 'superseded', 'agent', LOCAL_OWNER, ctx.now));
+        });
+      }
       addItem('question', { title: signal.title }, 'fallback');
       break;
   }
