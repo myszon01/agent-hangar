@@ -87,6 +87,8 @@ export interface CoordinatorServerOptions {
   webRoot?: string | null;
   /** Per-session hook tokens, for the hook challenge. */
   hookTokens?: HookTokens;
+  /** Limits challenge answers (dashboard and hook); tests give it a fixed clock. */
+  challengeRate?: ChallengeRate;
   /** The attention inbox; without it the inbox routes answer 503. */
   inbox?: InboxManager;
   /** The session registry; without it the session and group routes answer 503. */
@@ -178,11 +180,12 @@ export class CoordinatorServer {
   /** Authenticated terminal sockets and the credential each used, so a revoke closes them. */
   readonly #sockets = new Map<WebSocket, string>();
   #unauthenticated = 0;
-  readonly #challengeRate = new ChallengeRate();
+  readonly #challengeRate: ChallengeRate;
   readonly #credentialCheck: ReturnType<typeof setInterval>;
 
   constructor(options: CoordinatorServerOptions) {
     this.#options = options;
+    this.#challengeRate = options.challengeRate ?? new ChallengeRate();
     this.#limits = { ...SERVER_LIMITS, ...options.timings };
     this.#webRoot = options.webRoot === undefined ? defaultWebRoot() : options.webRoot ?? undefined;
     this.#challenges = new ControlChallenges(options.controlSecret, options.now);

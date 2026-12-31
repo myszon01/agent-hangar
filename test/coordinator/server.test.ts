@@ -5,7 +5,7 @@ import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, afterEach, beforeEach, describe, it } from 'node:test';
-import { CredentialStore, LaunchCodes, controlProof } from '../../src/coordinator/auth.ts';
+import { ChallengeRate, CredentialStore, LaunchCodes, controlProof } from '../../src/coordinator/auth.ts';
 import { EventLog } from '../../src/coordinator/events.ts';
 import { CoordinatorServer } from '../../src/coordinator/server.ts';
 import { HTTP_LIMITS, spaProofInput } from '../../src/protocol/http.ts';
@@ -37,6 +37,8 @@ beforeEach(async () => {
     controlSecret: control,
     removeLauncher: (name) => removed.push(name),
     state: () => ({ hello: 'state', eventsSeq: events.seq }),
+    // A small limit on a clock that only the test moves: the rate-limit test is deterministic on every runner.
+    challengeRate: new ChallengeRate(20, () => clock),
   });
   port = await server.listen('127.0.0.1', 0);
 });
@@ -221,13 +223,12 @@ describe('coordinator HTTP: launch codes and credentials', () => {
     assert.notEqual(a.proof, expected);
     assert.equal((await ask({ id, nonce }, {})).status, 403, 'only from the dashboard origin');
     assert.equal((await ask({ id: 'x', nonce })).status, 400);
-    // The limit counts per second: a burst sent at once can't straddle two windows evenly enough to stay under it.
-    let limited = false;
-    for (let round = 0; round < 3 && !limited; round++) {
-      const statuses = await Promise.all(Array.from({ length: 250 }, () => ask({ id, nonce }).then((r) => r.status)));
-      limited = statuses.includes(429);
-    }
-    assert.ok(limited, 'rate limited');
+    // 20 answers a second here (100 in use), on the test's clock.
+    const statuses: number[] = [];
+    for (let i = 0; i < 25; i++) statuses.push((await ask({ id, nonce })).status);
+    assert.ok(statuses.includes(429), 'rate limited');
+    clock += 1000;
+    assert.equal((await ask({ id, nonce })).status, 200, 'and answered again the next second');
   });
 
   it('a credential opens the dashboard routes', async () => {
