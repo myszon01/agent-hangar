@@ -113,7 +113,16 @@ const sessionOf = (res: { body: Record<string, unknown> }) => res.body['session'
 const statusOf = async (h: Harness, id: string) => sessionOf(await h.api('GET', `/api/sessions/${id}`)).status;
 const startedFiles = (paths: Paths, id: string) => {
   const dir = path.join(paths.state, 'sessions', id);
-  return existsSync(dir) ? readdirSync(dir).filter((f) => f.startsWith('started-')).map((f) => JSON.parse(readFileSync(path.join(dir, f), 'utf8')) as { args: string[]; cwd: string; sessionId: string; secretSeen: string[] }) : [];
+  type Started = { args: string[]; cwd: string; sessionId: string; secretSeen: string[] };
+  // A file the fake agent is still writing (seen on Windows) doesn't count yet: callers poll until it does.
+  const parse = (f: string): Started[] => {
+    try {
+      return [JSON.parse(readFileSync(path.join(dir, f), 'utf8')) as Started];
+    } catch {
+      return [];
+    }
+  };
+  return existsSync(dir) ? readdirSync(dir).filter((f) => f.startsWith('started-')).flatMap(parse) : [];
 };
 
 describe('sessions: launch, stop, resume, remove', () => {
@@ -898,7 +907,10 @@ describe('sessions: terminal WebSocket', () => {
       const gap = b.messages.find((m) => m['type'] === 'gap');
       assert.ok(gap !== undefined, 'a gap');
       assert.equal(gap['from'], 0);
-      assert.equal(gap['preamble'], '\x1b[?1049h\x1b[?2004h', 'the alternate screen and bracketed paste, switched on before the gap');
+      // The alternate screen and bracketed paste, switched on before the gap (in this order; Windows' ConPTY also
+      // switches on focus reporting, which is in force too and so belongs in the preamble).
+      // eslint-disable-next-line no-control-regex -- matching escape sequences
+      assert.match(String(gap['preamble']), /^\x1b\[\?1049h(\x1b\[\?1004h)?\x1b\[\?2004h$/, 'the modes switched on before the gap');
       // The replay starts at a checkpoint: not inside a character (no replacement character from a cut UTF-8
       // sequence) and not inside an escape sequence (no leftover parameters such as "2m" at the start).
       const replayed = b.output();
