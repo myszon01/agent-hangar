@@ -17,6 +17,7 @@ import { installVersion, packageCopyFiles, readRefs } from '../../src/platform/v
 import { defaultHostConnector } from '../../src/coordinator/hosts.ts';
 import { startCoordinator, type RunningCoordinator } from '../../src/coordinator/main.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
+import { bucketId, bucketKeyFor } from '../../src/protocol/groups.ts';
 import { fakeAdapters, type FakeAgentControl } from './fake-adapter.ts';
 import { raw } from './helpers.ts';
 
@@ -119,7 +120,8 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal(view.cwd, work);
       assert.equal(view.resumable, false);
       assert.deepEqual(Object.keys(view).sort(), ['attention', 'colour', 'createdAt', 'cwd', 'exitCode', 'groupId', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status'].sort());
-      assert.equal(view.groupId, `auto:dir:${work.replace(/\\/g, '/')}`);
+      // The automatic bucket of a cwd outside any repository (case-folded on Windows, whose paths compare that way).
+      assert.equal(view.groupId, bucketId(bucketKeyFor({ cwd: work, platform: process.platform })));
 
       const started = await eventually(() => startedFiles(h.paths, view.id)[0]);
       assert.equal(started.cwd, work);

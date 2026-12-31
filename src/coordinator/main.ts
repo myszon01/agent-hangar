@@ -187,11 +187,12 @@ export async function startCoordinator(paths: HangarPaths, options: CoordinatorO
   };
 }
 
-/** Runs the coordinator until SIGINT or SIGTERM. Returns the exit code. */
+/** Runs the coordinator until SIGINT, SIGTERM or `agent-hangar stop`. Returns the exit code. */
 export async function runCoordinator(paths: HangarPaths, options: CoordinatorOptions & { onReady?: (c: RunningCoordinator) => void | Promise<void> }): Promise<number> {
   const coordinator = await startCoordinator(paths, options);
-  await options.onReady?.(coordinator);
-  await new Promise<void>((resolve) => {
+  // The signal handlers go in before onReady announces the coordinator, so a signal sent as soon as the
+  // "running at" line appears still stops it cleanly.
+  const stopped = new Promise<void>((resolve) => {
     const stop = (signal: NodeJS.Signals) => {
       options.log(`${signal}: stopping`);
       resolve();
@@ -203,6 +204,8 @@ export async function runCoordinator(paths: HangarPaths, options: CoordinatorOpt
       resolve();
     });
   });
+  await options.onReady?.(coordinator);
+  await stopped;
   await coordinator.close();
   return 0;
 }
