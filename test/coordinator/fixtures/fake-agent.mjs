@@ -1,4 +1,5 @@
-// A stand-in agent for the coordinator's session tests: records how it was started, then waits for input.
+// A stand-in agent for the coordinator's session tests: records how it was started (in the test's temporary
+// session directory, hook token included, so tests can replay a hook late), then waits for input.
 // `--exit <n>` exits with that code after a moment, like an agent that quits or crashes on its own.
 // `--notify <json argv>` makes it report like Claude Code: `session-start` at once (with a UUID session_id),
 // then one hook per line typed into its terminal: `prompt`, `permission`, `idle` or `stop`.
@@ -20,7 +21,7 @@ const dir = option('--dir');
 if (dir !== undefined) {
   writeFileSync(
     path.join(dir, `started-${process.pid}.json`),
-    JSON.stringify({ args, cwd: process.cwd(), sessionId: process.env.AGENT_HANGAR_SESSION_ID ?? null, secretSeen: Object.keys(process.env).filter((k) => k.startsWith('AGENT_HANGAR_') && !ALLOWED.includes(k)), hooks: process.env.AGENT_HANGAR_HOOK_TOKEN !== undefined }),
+    JSON.stringify({ args, cwd: process.cwd(), sessionId: process.env.AGENT_HANGAR_SESSION_ID ?? null, secretSeen: Object.keys(process.env).filter((k) => k.startsWith('AGENT_HANGAR_') && !ALLOWED.includes(k)), hooks: process.env.AGENT_HANGAR_HOOK_TOKEN !== undefined, hookToken: process.env.AGENT_HANGAR_HOOK_TOKEN ?? null }),
   );
 }
 const conversation = option('--resume') ?? randomUUID();

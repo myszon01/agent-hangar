@@ -407,6 +407,8 @@ export class SessionManager {
     if (!this.#o.hookTokens.check(id, token)) return false;
     const record = this.#records.get(id);
     if (record === undefined || record.kind !== ingress.agent) return false;
+    // Only a live agent reports. After an exit the token is revoked too; this covers a hook still in flight.
+    if (record.status !== 'running' && record.status !== 'starting') return false;
     const adapter = this.#o.adapters.get(record.kind);
     const result = adapter?.parseHook?.(ingress.event, ingress.payload);
     if (result === undefined) return true;
@@ -571,6 +573,7 @@ export class SessionManager {
     const signalName = signal !== undefined && signal !== 0 ? SIGNAL_NAMES.get(signal) : undefined;
     record.status = stopRequested || (exitCode === 0 && signalName === undefined) ? 'exited' : 'crashed';
     record.exit = { code: exitCode, ...(signalName !== undefined && { signal: signalName }) };
+    this.#o.hookTokens.revoke(record.id);
     const live = this.#live.get(record.id);
     this.#live.delete(record.id);
     live?.onExit?.();
@@ -601,14 +604,20 @@ export class SessionManager {
     host.client.on('exit', ({ hostId, exitCode, signal }) => this.onExit(hostId, exitCode, signal));
     const snapshot = [...this.#records.values()]
       .filter((r) => !this.#resuming.has(r.id))
-      .map((record) => ({ record, target: record.hostTarget }));
+      .map((record) => ({ record, target: record.hostTarget, exit: record.exit }));
     const listed = await host.client.list();
     const byHostId = new Map(listed.map((s) => [s.hostId, s]));
     const claimed = new Set<string>();
     const referenced: string[] = [];
-    for (const { record, target } of snapshot) {
+    for (const { record, target, exit } of snapshot) {
       // Removed, resumed or relaunched since the snapshot: what the list says about it is out of date.
       if (this.#records.get(record.id) !== record || record.hostTarget !== target || this.#resuming.has(record.id)) continue;
+      // Its exit was recorded while the list was on its way (it can arrive in the same socket read as the
+      // reply, and is handled first): the list's "running" is older than that.
+      if (record.exit !== exit && target !== undefined) {
+        claimed.add(target.hostId);
+        continue;
+      }
       if (target === undefined || target.hostMajor !== CURRENT_HOST_MAJOR) continue;
       const info = byHostId.get(target.hostId);
       if (info === undefined) {
@@ -623,6 +632,16 @@ export class SessionManager {
       }
       claimed.add(target.hostId);
       this.#byHostId.set(target.hostId, record.id);
+      // An exit that came before this list's reply, for a host ID nothing had claimed yet (after a restart).
+      const early = this.#earlyExits.get(target.hostId);
+      if (early !== undefined) {
+        this.#earlyExits.delete(target.hostId);
+        if (record.status === 'running' || record.status === 'lost' || record.status === 'starting') {
+          this.#recordExit(record, early.exitCode, early.signal, this.#live.get(record.id)?.stopRequested === true);
+        }
+        this.#forget(target.hostId, host);
+        continue;
+      }
       if (info.running) {
         if (record.status !== 'running') {
           record.status = 'running';

@@ -135,10 +135,10 @@ export class TerminalHub {
       try {
         if (stream.attached) await stream.client.detach(stream.hostId).catch(() => {});
         stream.attached = false;
-        if (stream.cols === 0) {
-          const info = (await stream.client.list()).find((s) => s.hostId === stream.hostId);
-          if (info !== undefined) [stream.cols, stream.rows] = [info.cols, info.rows];
-        }
+        const info = (await stream.client.list()).find((s) => s.hostId === stream.hostId);
+        if (info !== undefined && stream.cols === 0) [stream.cols, stream.rows] = [info.cols, info.rows];
+        // A viewer ahead of the stream (an offset it can't have got from this run) is replayed from the start.
+        if (info !== undefined) for (const v of stream.viewers) if (v.pending !== undefined && v.sent > info.endOffset) v.sent = 0;
         const from = Math.min(...[...stream.viewers].map((v) => v.sent));
         const result = await stream.client.attach(stream.hostId, from);
         stream.attached = true;
@@ -156,7 +156,7 @@ export class TerminalHub {
     const pending = viewer.pending ?? [];
     viewer.pending = undefined;
     send(viewer.ws, { type: 'hello', offset: endOffset, cols: stream.cols, rows: stream.rows, readOnly: false, sizeOwner: stream.sizeOwner === viewer });
-    // A viewer ahead of the stream (an offset from an earlier run of the session) starts again from the start.
+    // Still ahead (output can't shrink, so only if the list above failed): start again from what the ring holds.
     if (viewer.sent > endOffset) viewer.sent = startOffset;
     if (startOffset > viewer.sent) {
       send(viewer.ws, { type: 'gap', from: viewer.sent, to: startOffset });
@@ -200,7 +200,7 @@ export class TerminalHub {
   #sendOutput(stream: Stream, viewer: Viewer, data: Uint8Array): void {
     if (data.length === 0) return;
     if (viewer.ws.bufferedAmount > VIEWER_BUFFER_LIMIT) {
-      stream.viewers.delete(viewer);
+      this.#leave(stream, viewer);
       viewer.ws.close(TERMINAL_CLOSE.tryAgain, 'this viewer fell behind; reconnect with your offset');
       return;
     }

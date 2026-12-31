@@ -421,6 +421,42 @@ describe('sessions: adoption, lost hosts and stopping the coordinator', () => {
     }
   });
 
+  it('an exit that reaches the coordinator before adoption\'s list reply is not overwritten by that list', async () => {
+    const paths = fresh();
+    const first = await harness(paths);
+    const s = sessionOf(await first.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+    await first.close();
+
+    // The host's list says "running"; the agent then exits and that exit is handled before adoption reads the
+    // list, as when both arrive in one socket read.
+    const second = await harness(paths, {
+      wrap: (connect) => async (o) => {
+        const host = await connect(o);
+        const list = host.client.list.bind(host.client);
+        let once = true;
+        host.client.list = async () => {
+          const result = await list();
+          if (once && result.length > 0) {
+            once = false;
+            const exited = new Promise<void>((r) => host.client.once('exit', () => r()));
+            await host.client.kill(result[0]!.hostId);
+            await exited;
+          }
+          return result;
+        };
+        return host;
+      },
+    });
+    try {
+      await eventually(async () => (await statusOf(second, s.id)) !== 'running' && (await statusOf(second, s.id)) !== 'lost');
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(await statusOf(second, s.id), 'crashed', 'killed, not stopped from Hangar');
+      assert.equal((await second.api('DELETE', `/api/sessions/${s.id}`)).status, 200, 'and it can be removed');
+    } finally {
+      await second.close();
+    }
+  });
+
   it('sessions are lost when the host goes away, and the next launch starts a new host', async () => {
     const h = await harness();
     try {
@@ -667,6 +703,35 @@ describe('sessions: hooks and the inbox', () => {
     }
   });
 
+  it('a hook token stops working when its session exits', async () => {
+    const h = await harness();
+    try {
+      h.control.hooks = true;
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(async () => sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
+      const token = (startedFiles(h.paths, s.id)[0] as unknown as { hookToken: string }).hookToken;
+      const post = () =>
+        raw(h.coordinator.port, {
+          method: 'POST',
+          path: `/api/hooks/${s.id}`,
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ v: 1, agent: 'claude', event: 'permission', payload: { message: 'late' } }),
+        });
+      assert.equal((await post()).status, 204, 'valid while it runs');
+      await eventually(async () => ((await h.api('GET', '/api/inbox')).body['inbox'] as unknown[]).length === 1);
+      await h.api('POST', `/api/inbox/${(((await h.api('GET', '/api/inbox')).body['inbox'] as { id: string }[])[0]!).id}/resolve`, { outcome: 'dismissed' });
+      await h.api('POST', `/api/sessions/${s.id}/stop`, {});
+      await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+      assert.equal((await post()).status, 401, 'refused after the exit');
+      assert.equal(((await h.api('GET', '/api/inbox')).body['inbox'] as unknown[]).length, 0, 'and it created nothing');
+      await h.coordinator.sessions.flush();
+      await new Promise((r) => setTimeout(r, 100));
+      assert.ok(!readFileSync(path.join(h.paths.state, 'tokens', 'hooks.json'), 'utf8').includes(s.id), 'revoked on disk');
+    } finally {
+      await h.close();
+    }
+  });
+
   it('a session that sends no hook soon after it starts is reported as possibly broken', async () => {
     const lines: string[] = [];
     const h = await harness(fresh(), { hookSilenceMs: 300, log: (l) => lines.push(l) });
@@ -766,6 +831,22 @@ describe('sessions: terminal WebSocket', () => {
       assert.equal((await c.closed).code, 1008);
       b.ws.close();
       await b.closed;
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a viewer whose offset is ahead of the stream is replayed from the start', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      const first = await viewer(h, s.id);
+      await eventually(() => first.output().includes('fake agent ready'));
+      first.ws.close();
+      const ahead = await viewer(h, s.id, { offset: 1_000_000 });
+      await eventually(() => ahead.output().includes('fake agent ready'));
+      assert.equal(ahead.messages.find((m) => m['type'] === 'replay-start')!['from'], 0);
+      ahead.ws.close();
     } finally {
       await h.close();
     }

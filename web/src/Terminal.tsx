@@ -96,6 +96,11 @@ export function Terminal({ sessionId }: { sessionId: string }) {
             if (offset === null) offset = 0;
             sendSize();
             break;
+          case 'replay-start':
+            // The server replays from before what this screen holds (it couldn't use our offset): start clean.
+            if (offset !== null && message.from < offset) term.reset();
+            offset = message.from;
+            break;
           case 'gap':
             term.write(`\r\n\x1b[2m[${message.to - message.from} bytes of earlier output are no longer available]\x1b[0m\r\n`);
             offset = message.to;

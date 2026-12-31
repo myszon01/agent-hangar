@@ -57,12 +57,14 @@ export const SERVER_LIMITS = {
   requestTimeoutMs: 30_000,
   /** A terminal socket must authenticate this soon after the upgrade. */
   terminalAuthMs: 5_000,
+  /** How often open terminal sockets' credentials are re-checked for expiry. */
+  credentialCheckMs: 60_000,
 } as const;
 
 /** Section 5.4. */
 export const TERMINAL_WS_LIMITS = { maxPayloadBytes: 64 * 1024, maxUnauthenticated: 16 } as const;
 
-export type ServerTimings = Partial<Record<'heartbeatMs' | 'maxConnections' | 'idleTimeoutMs' | 'headersTimeoutMs' | 'requestTimeoutMs' | 'terminalAuthMs', number>>;
+export type ServerTimings = Partial<Record<'heartbeatMs' | 'maxConnections' | 'idleTimeoutMs' | 'headersTimeoutMs' | 'requestTimeoutMs' | 'terminalAuthMs' | 'credentialCheckMs', number>>;
 
 export interface CoordinatorServerOptions {
   version: string;
@@ -173,6 +175,7 @@ export class CoordinatorServer {
   /** Authenticated terminal sockets and the credential each used, so a revoke closes them. */
   readonly #sockets = new Map<WebSocket, string>();
   #unauthenticated = 0;
+  readonly #credentialCheck: ReturnType<typeof setInterval>;
 
   constructor(options: CoordinatorServerOptions) {
     this.#options = options;
@@ -206,6 +209,9 @@ export class CoordinatorServer {
       socket.setTimeout(this.#limits.idleTimeoutMs, () => socket.destroy());
     });
     this.#server.on('upgrade', (req, socket: Socket, head: Buffer) => this.#upgrade(req, socket, head));
+    // Credentials also expire (idle, absolute): terminal sockets are re-checked, as event streams are on heartbeat.
+    this.#credentialCheck = setInterval(() => this.#recheckStreams(), this.#limits.credentialCheckMs);
+    this.#credentialCheck.unref();
   }
 
   get port(): number {
@@ -228,6 +234,7 @@ export class CoordinatorServer {
   }
 
   async close(): Promise<void> {
+    clearInterval(this.#credentialCheck);
     this.#terminals?.closeAll();
     for (const ws of this.#wss.clients) ws.terminate();
     for (const res of this.#streams.keys()) res.end();

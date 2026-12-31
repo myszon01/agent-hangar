@@ -152,6 +152,8 @@ collect this for you, comes in step 10.)
 - Only Claude Code. Others arrive in step 7.
 - You answer permission prompts in the terminal, not in the Inbox (deciding from Hangar is planned for v0.2).
 - Not yet: renaming sessions or moving them between groups in the UI, the command palette, settings and themes.
+- If you restart Hangar and it comes up on a different port (for example with `--port`), sessions that kept
+  running stop reporting to the inbox until you stop and resume them.
 - On Windows, Claude Code's hooks have been tested only with recorded payloads, not with a live login. If the
   session stays **Unknown** on Windows, that is the likely cause; please report it. Paths containing `$` or a
   backtick are refused for now.
