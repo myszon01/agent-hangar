@@ -1,0 +1,142 @@
+/**
+ * Starting the coordinator (docs/architecture.md, section 4.1). This slice (step 4a) brings up the HTTP server,
+ * authentication, discovery and the event log; the session registry, launch and adoption come in step 4b.
+ *
+ * 1. Settings: defaults → `config/settings.json` → flags.
+ * 2. The control secret (`tokens/control`) and the persisted credential hashes are loaded.
+ * 3. Leftover launcher pages are swept.
+ * 4. It binds the configured loopback address and port (4317), falling back to an OS-chosen port if taken.
+ * 5. It writes `coordinator.json`, and removes it again on close if it is still ours.
+ */
+import { randomBytes } from 'node:crypto';
+import path from 'node:path';
+import { readFileBounded } from '../platform/files.ts';
+import { ensurePrivateDir } from '../platform/ipc.ts';
+import type { HangarPaths } from '../platform/paths.ts';
+import { loadOrCreateSecret } from '../platform/secret.ts';
+import { DISCOVERY_SCHEMA_VERSION, HTTP_API_VERSION, HTTP_CAPABILITIES } from '../protocol/http.ts';
+import { resolveSettings, type Settings, type SettingsLayer } from '../protocol/settings.ts';
+import { STORAGE_LIMITS, loadSettingsFile } from '../protocol/storage.ts';
+import { CredentialStore, LaunchCodes } from './auth.ts';
+import { removeDiscovery, writeDiscovery } from './discovery.ts';
+import { EventLog } from './events.ts';
+import { removeLauncherPage, sweepLauncherPages } from './launcher.ts';
+import { CoordinatorServer } from './server.ts';
+
+export interface CoordinatorOptions {
+  version: string;
+  log: (line: string) => void;
+  /** CLI flags, the last settings layer. */
+  flags?: SettingsLayer;
+  dev?: boolean;
+}
+
+export interface RunningCoordinator {
+  instanceId: string;
+  host: Settings['bind']['host'];
+  port: number;
+  settings: Settings;
+  close(): Promise<void>;
+}
+
+function readUserSettings(paths: HangarPaths, log: (line: string) => void): unknown {
+  const file = path.join(paths.config, 'settings.json');
+  const read = readFileBounded(file, STORAGE_LIMITS.maxFileBytes);
+  if (!read.ok) {
+    if (read.reason !== 'missing') log(`ignoring ${file}: ${read.reason}`);
+    return {};
+  }
+  const loaded = loadSettingsFile(read.text);
+  if (!loaded.ok) {
+    log(`ignoring ${file}: ${loaded.reason}`);
+    return {};
+  }
+  return loaded.value;
+}
+
+export async function startCoordinator(paths: HangarPaths, options: CoordinatorOptions): Promise<RunningCoordinator> {
+  const log = options.log;
+  ensurePrivateDir(paths.state);
+  ensurePrivateDir(paths.runtime);
+  const settings = resolveSettings(readUserSettings(paths, log), options.flags ?? {});
+  const instanceId = randomBytes(9).toString('base64url');
+  const controlSecret = loadOrCreateSecret(paths, 'control');
+  const credentials = new CredentialStore(path.join(paths.state, 'tokens', 'credentials.json'));
+  credentials.load();
+  const swept = sweepLauncherPages(paths.runtime);
+  if (swept > 0) log(`removed ${swept} leftover launcher page(s)`);
+
+  const events = new EventLog(instanceId);
+  const codes = new LaunchCodes();
+  const server = new CoordinatorServer({
+    version: options.version,
+    events,
+    codes,
+    credentials,
+    controlSecret,
+    removeLauncher: (name) => removeLauncherPage(paths.runtime, name),
+    state: () => ({
+      api: HTTP_API_VERSION,
+      instanceId,
+      capabilities: [...HTTP_CAPABILITIES],
+      settings: { terminal: { ...settings.terminal }, maxSessions: settings.maxSessions },
+      eventsSeq: events.seq,
+    }),
+    ...(options.dev === true && { dev: true }),
+    log,
+  });
+
+  let port: number;
+  try {
+    port = await server.listen(settings.bind.host, settings.bind.port);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE' || settings.bind.port === 0) throw error;
+    port = await server.listen(settings.bind.host, 0);
+    log(`port ${settings.bind.port} is taken; listening on ${port} instead (the dashboard address changes)`);
+  }
+
+  await writeDiscovery(paths, {
+    schemaVersion: DISCOVERY_SCHEMA_VERSION,
+    instanceId,
+    pid: process.pid,
+    host: settings.bind.host,
+    port,
+    protocol: HTTP_API_VERSION,
+    version: options.version,
+    startedAt: new Date().toISOString(),
+  });
+  log(`listening on ${settings.bind.host === '::1' ? '[::1]' : settings.bind.host}:${port} (instance ${instanceId}, pid ${process.pid})`);
+
+  let closed = false;
+  return {
+    instanceId,
+    host: settings.bind.host,
+    port,
+    settings,
+    async close() {
+      if (closed) return;
+      closed = true;
+      codes.clear();
+      await server.close();
+      await credentials.flush();
+      removeDiscovery(paths, instanceId);
+      log('stopped');
+    },
+  };
+}
+
+/** Runs the coordinator until SIGINT or SIGTERM. Returns the exit code. */
+export async function runCoordinator(paths: HangarPaths, options: CoordinatorOptions & { onReady?: (c: RunningCoordinator) => void | Promise<void> }): Promise<number> {
+  const coordinator = await startCoordinator(paths, options);
+  await options.onReady?.(coordinator);
+  await new Promise<void>((resolve) => {
+    const stop = (signal: NodeJS.Signals) => {
+      options.log(`${signal}: stopping`);
+      resolve();
+    };
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+  });
+  await coordinator.close();
+  return 0;
+}

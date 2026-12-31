@@ -1191,8 +1191,13 @@ Small PRs, each green on all three OSes, each merged by the Founder:
     down once drained). The coordinator side (talking to the previous major's endpoint, deciding when to drain,
     keeping refs current) lands with the coordinator in step 4; there is no previous major to talk to before
     `host.v2` exists.
-- **4. Coordinator core**: HTTP server, auth (launch code, credential exchange, Host/Origin checks), discovery, launch/stop/close with
-  a fake agent, persistence, adoption.
+- **4. Coordinator core**, in two PRs:
+  - **4a**: the lock and collection follow-ups from 3b's review (`src/platform/lock.ts`, `src/platform/log.ts`),
+    then the HTTP server with the Host and Origin checks, auth (control secret, launch codes, credential
+    exchange, persisted credential hashes), discovery (`coordinator.json`), launcher pages, the SSE event log, and
+    `agent-hangar start` / `open` (`src/coordinator/`, `src/cli/dashboard.ts`).
+  - **4b**: the session registry, launch/stop/close with a fake agent, persistence (`sessions.json`,
+    `groups.json`), connecting to the host and adoption, and the coordinator side of upgrades.
 - **5. Claude Code end to end** (pulled forward): adapter, `notify`, hook ingress and inbox for one agent, with a
   terminal WS and a minimal SPA, so the whole path is proven early.
 - **6. Reconnect and resync**: offsets, replay per the spike's choice, gap handling, SSE resume/reset.
@@ -1213,7 +1218,9 @@ Tracked here until each lands in the step named:
 | Defer undoable project-level pack installs; v0.1 applies packs per session only and refuses agents that can't. | 9 |
 | Host handshake: the challenge-response of [5.1](#51-host-protocol-v1-coordinator--session-host) is used on every platform (resolved; required on Windows because Node can't set a pipe DACL). | 3 |
 | Hook liveness: no `SessionStart` (or the agent's first event) within N seconds of launch → `unknown` with "hooks may be broken". | 5 |
-| API capability negotiation for a cached, offline PWA: `/api` reports `HTTP_API_VERSION` and capabilities; the client checks before use. | 4 |
+| API capability negotiation for a cached, offline PWA: `/api` reports `HTTP_API_VERSION` and capabilities; the client checks before use. | Done in 4a (`GET /api/health` and `/api/state` report `protocol` and `capabilities`); the client check lands with the SPA in 5 |
+| The CLI notices when the browser never exchanges the launch code (a confined Snap or Flatpak browser, [5.6](#56-dashboard-authentication)) and suggests `open --print`. 4a always prints that hint instead. | 5 |
+| `agent-hangar stop` and `stop --logout` (revokes every credential; `CredentialStore.revokeAll` exists). | 4b |
 | A version field in the hook-ingress body and in SSE events. | Done in 2 (`src/protocol/events.ts`); used in 5 |
 | A push outbox (queued notifications with retry) for the v0.2 phone app. | v0.2 |
 | A fake agent that emits hooks like a real one, for end-to-end tests. | 4 / 5 |
