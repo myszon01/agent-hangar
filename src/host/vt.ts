@@ -58,8 +58,9 @@ export class VtTracker {
   #state: ParserState = STATE.ground;
   /** Continuation bytes still expected for the current UTF-8 character. */
   #utf8 = 0;
-  /** The code point being decoded. */
+  /** The code point being decoded, and its length in bytes. */
   #codePoint = 0;
+  #length = 0;
   /** Parameters of the CSI being read, as text (digits, `;`, `?`, ...). */
   #params = '';
   #altScreen = false;
@@ -115,15 +116,21 @@ export class VtTracker {
     if (this.#utf8 > 0) {
       if ((b & 0xc0) === 0x80) {
         this.#codePoint = (this.#codePoint << 6) | (b & 0x3f);
-        if (--this.#utf8 === 0) this.#char(this.#codePoint);
+        if (--this.#utf8 === 0) {
+          // xterm.js drops what isn't valid UTF-8: overlong forms (so C2 9B is the only way to send U+009B),
+          // surrogates and anything past U+10FFFF. A dropped character is not acted on.
+          const c = this.#codePoint;
+          const min = this.#length === 2 ? 0x80 : this.#length === 3 ? 0x800 : 0x10000;
+          if (c >= min && c <= 0x10ffff && (c < 0xd800 || c > 0xdfff)) this.#char(c);
+        }
         return;
       }
       this.#utf8 = 0; // malformed: drop what was started, and take this byte afresh
     }
     if (b < 0x80) this.#char(b);
-    else if (b >= 0xc2 && b <= 0xdf) [this.#utf8, this.#codePoint] = [1, b & 0x1f];
-    else if (b >= 0xe0 && b <= 0xef) [this.#utf8, this.#codePoint] = [2, b & 0x0f];
-    else if (b >= 0xf0 && b <= 0xf4) [this.#utf8, this.#codePoint] = [3, b & 0x07];
+    else if (b >= 0xc2 && b <= 0xdf) [this.#utf8, this.#length, this.#codePoint] = [1, 2, b & 0x1f];
+    else if (b >= 0xe0 && b <= 0xef) [this.#utf8, this.#length, this.#codePoint] = [2, 3, b & 0x0f];
+    else if (b >= 0xf0 && b <= 0xf4) [this.#utf8, this.#length, this.#codePoint] = [3, 4, b & 0x07];
     // Anything else (a lone 0x80-0xBF, 0xC0, 0xC1, 0xF5-0xFF) can't start a character: xterm drops it, and so do we.
   }
 

@@ -77,6 +77,15 @@ describe('VtTracker (replay checkpoints, section 7)', () => {
     raw.feed(new Uint8Array([0x9b, ...bytes('?1049h')]));
     assert.equal(raw.modes().altScreen, false);
 
+    // Overlong forms, surrogates and code points past U+10FFFF are dropped, as xterm.js drops them: an overlong
+    // CSI (E0 82 9B, F0 80 82 9B) switches nothing on.
+    for (const probe of [[0xe0, 0x82, 0x9b, ...bytes('?1000h')], [0xf0, 0x80, 0x82, 0x9b, ...bytes('?1049h')], [0xed, 0xa0, 0x80, 0x1b, ...bytes('[?2004h')], [0xf4, 0x90, 0x80, 0x80]]) {
+      const vt = new VtTracker();
+      vt.feed(new Uint8Array(probe));
+      const expected = probe[0] === 0xed ? [2004] : []; // after a dropped surrogate, the ESC sequence still counts
+      assert.deepEqual(vt.modes(), { altScreen: false, set: expected }, probe.map((x) => x.toString(16)).join(' '));
+    }
+
     // No checkpoint inside a C1 string, whatever the split.
     const c1 = new VtTracker();
     const data = bytes(filler(CHECKPOINT_EVERY_BYTES - 3) + '\u009d0;' + filler(200) + '\u009c' + filler(10));
