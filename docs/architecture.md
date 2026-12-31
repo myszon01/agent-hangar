@@ -954,6 +954,16 @@ The rule: **never replay human keystrokes**. Output can be replayed; input canno
   they survive a coordinator restart.
 - **Host restart** (crash or upgrade): processes die with it (the PTY master closes). Metadata remains;
   sessions show as exited and resumable where a conversation reference exists.
+- **Last output**: when a session ends, before the coordinator lets the host forget it, it asks the host for the
+  last 64 KiB (`tail`, starting at a checkpoint, with the modes as a preamble) and writes
+  `sessions/<id>/last-output.json`. A viewer of an ended session gets it read-only (from its offset if it has
+  part of it) and then `exit`; the file is size-bounded and validated when read, and ignored if it is from an
+  earlier run.
+
+Built in step 6: everything above. The terminal and the event stream share the backoff (`reconnectDelay` in
+`web/src/api.ts`); both also retry at once on the browser's `online` event and, for terminals, when the tab
+becomes visible. The coordinator restart has a browser test (`test/ui/dashboard.ui.ts`), the gap and the
+repaint a coordinator test with a 64 KiB ring.
 
 ## 8. Persistence and configuration
 
@@ -1338,7 +1348,7 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | The "git clean" check in the launcher | 8 (read-only `git status --porcelain` in the cwd, with a time limit) |
 | Snooze on inbox items | 8 |
 | "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint in 8 |
-| Last output and **Open full log** for a crashed session | Last output: 6 (kept by the coordinator at exit, so it survives a reload; step 5 shows it only while the terminal is open). Full log: 8 |
+| Last output and **Open full log** for a crashed session | Last output: done in 6 (the last 64 KiB, kept by the coordinator at exit, so it survives a reload and a coordinator restart; not when the host itself died). Full log: 8 |
 | The crash tip | 8 |
 | Focus toggle (hide the sidebar and inbox) | 8 |
 | Terminal footer: "Typing on" (who has the size) and `cols×rows` | 8 (the `size` message carries both) |
@@ -1349,7 +1359,7 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Ctrl+N for New session | 8 (accessibility pass: every shortcut is listed and avoids keys the terminal needs) |
 | "1 new ↑" in the inbox when items arrive above the fold | 8 |
 | Install from a git URL (`npm install -g git+https://…#<sha>`) fails in npm's git-dependency prepare step (ENOTDIR), leaving a dangling global link (client acceptance B). Unsupported until then; try-it says so. Look at `prepack` and `files` first | 10 (packaging) |
-| A "Lost connection to Hangar" banner | Done in 5 (a minimal one when the event stream drops; reconnecting with resync is 6) |
+| A "Lost connection to Hangar" banner | Done in 5; reconnecting with resync (backoff, `Last-Event-ID`, terminals reattach at their offset, input dropped while disconnected) done in 6 |
 | **Restart fresh** for a crashed session (a new conversation in the same folder, [4.3](#43-close-stop-resume)) | 8 (Resume is in 5) |
 | **Hide from sidebar** (a running session too: it keeps running, only the sidebar row goes; section 4.3) | 8 |
 | The crash screen's reassurance line ("The worktree and conversation are safe…", with the last step saved) | 8, with Restart fresh; worded only from what Hangar knows (its folder and the stored conversation), never from the agent's own output |

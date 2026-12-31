@@ -228,10 +228,35 @@ code {
   padding: 2px 10px;
 }
 
+.terminal-frame {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  position: relative;
+}
+
 .terminal {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   padding: 4px 8px;
+}
+
+/* Over the terminal while it reconnects: the screen may be out of date and typing goes nowhere (section 7). */
+.terminal-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #e8e8ee;
+  font-size: 14px;
+  text-align: center;
+  padding: 16px;
+  pointer-events: none;
 }
 
 .item {

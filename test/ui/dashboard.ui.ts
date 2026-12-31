@@ -102,13 +102,13 @@ async function watch(page: Page): Promise<{ violations: () => Promise<string[]>;
 }
 
 /** A coordinator of its own (state under `dir`), for tests that stop and restart one. */
-async function ownCoordinator(dir: { state: string; runtime: string; config: string }): Promise<RunningCoordinator> {
+async function ownCoordinator(dir: { state: string; runtime: string; config: string }, port = 0): Promise<RunningCoordinator> {
   const fake = fakeAdapters();
   const connect = defaultHostConnector(dir, { version: '0.0.0', log: () => {}, distRoot: SRC });
   return startCoordinator(dir, {
     version: '0.0.0',
     log: () => {},
-    flags: { bind: { port: 0 } },
+    flags: { bind: { port } },
     adapters: fake.adapters,
     hostConnector: async (o) => {
       const host = await connect(o);
@@ -324,6 +324,58 @@ describe('dashboard (browser)', () => {
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got again'));
     await context.close();
+  });
+
+  it('reconnects through a coordinator restart: input typed meanwhile is dropped and said so, the terminal reattaches, and an ended session keeps its last output', async () => {
+    const dir = { state: path.join(root, 's3'), runtime: path.join(root, 'r3'), config: path.join(root, 'c3') };
+    const first = await ownCoordinator(dir);
+    const port = first.port;
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+    await page.getByRole('button', { name: 'New session' }).click();
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByRole('button', { name: 'Start session' }).click();
+    await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    const term = page.locator('[data-testid="terminal"]');
+    const shows = (text: string) => page.waitForFunction((t) => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes(t), text);
+    await term.click();
+    await page.keyboard.type('before');
+    await page.keyboard.press('Enter');
+    await shows('got before');
+
+    // The coordinator stops (the session keeps running in the host): the pane says so, and typing goes nowhere.
+    await first.close();
+    const overlay = page.getByRole('alert').filter({ hasText: 'Reconnecting… What you type now is not sent.' });
+    await overlay.waitFor();
+    await page.keyboard.type('lost');
+    await page.keyboard.press('Enter');
+    await overlay.filter({ hasText: 'Some keystrokes were not sent' }).waitFor();
+
+    // It comes back on the same port: the tab (its credential still in memory) reattaches by itself.
+    const second = await ownCoordinator(dir, port);
+    try {
+      await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor({ timeout: 20_000 });
+      assert.equal(await overlay.count(), 0, 'the overlay is gone');
+      await page.getByText('Lost connection to Hangar').waitFor({ state: 'detached' });
+      await term.click();
+      await page.keyboard.type('after');
+      await page.keyboard.press('Enter');
+      await shows('got after');
+      assert.ok(!(await terminalText(page)).includes('got lost'), 'keystrokes typed while disconnected never reach the agent');
+      assert.equal((await terminalText(page)).split('got before').length, 2, 'the output before the restart is not repeated');
+
+      // Stopped, the session keeps its last output: after a reload (a new sign-in), selecting it shows it.
+      await page.getByRole('button', { name: 'Stop' }).click();
+      await page.getByText(/This session has ended/).waitFor();
+      await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+      await page.locator('.sidebar').getByRole('button').filter({ hasText: path.basename(work) }).first().click();
+      await shows('got after');
+      await page.getByRole('status').filter({ hasText: /Exited/ }).waitFor();
+    } finally {
+      await context.close();
+      await second.close();
+    }
   });
 
   it('an open tab never sends its credential to a squatter on the old port after Hangar restarts elsewhere', async () => {

@@ -122,11 +122,23 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    in"**: run `agent-hangar open` again (or paste an `agent-hangar open --print` link into that tab). The selection
    is kept per browser and address: if `agent-hangar open` opens a different browser (or profile) than the one you
    used, or Hangar is on another port, you see **Select a session** and pick it again.
-7. **Stop it**: select the session and click **Stop**. It shows **■ Exited**, and its last output stays on screen
-   until you select another session. (After a reload or for a crashed session there is no saved output yet: see
-   section 7.) Click **Resume** to continue the same Claude Code conversation, or **Close & remove** and then
+7. **Stop it**: select the session and click **Stop**. It shows **■ Exited**, with "This session has ended… Its
+   last output, as Hangar kept it, is below." Hangar keeps the last 64 KiB of output when a session ends (in
+   `sessions/<id>/last-output.json`, see section 5), so it is still there after a reload or after selecting
+   another session and coming back, and for a session that crashed. You can't type into it. Click **Resume** to continue the same Claude Code conversation, or **Close & remove** and then
    **Remove** to remove it with its inbox items.
-8. **Stop Hangar**: press Ctrl+C in the first terminal (or close it), or run `agent-hangar stop`. An open
+8. **Restart Hangar under a running session** (reconnect): start a new session, click its terminal and type a
+   few characters. In the first terminal press Ctrl+C (or run `agent-hangar stop` in another). You should see:
+   - the banner **Lost connection to Hangar**, and over the terminal **Reconnecting… What you type now is not
+     sent.** Type something: the overlay adds "Some keystrokes were not sent; type them again once connected".
+     Hangar never sends keystrokes later; check the agent didn't get them;
+   - run `agent-hangar start` again within a minute: within about 10 seconds the banner and the overlay go away,
+     the status says **Connected**, and the terminal carries on where it was, without repeating its earlier
+     output. Typing works again. Don't reload the tab for this step: a reload signs it out (step 6).
+
+   The session kept running while Hangar was stopped. The tab retries quickly at first, then every 10 seconds at
+   most; when the computer comes back online or the tab is shown again, it tries at once.
+9. **Stop Hangar**: press Ctrl+C in the first terminal (or close it), or run `agent-hangar stop`. An open
    dashboard tab then says **Lost connection to Hangar**. It reconnects by itself if Hangar comes back at the same
    address and you haven't reloaded it. After a reload, or if Hangar restarted on another port, run
    `agent-hangar open`. A tab never sends its sign-in to a program that can't prove it is Hangar; if its sign-in no
@@ -140,14 +152,15 @@ Hangar writes only into its own folders:
 | | macOS | Linux | Windows |
 |---|---|---|---|
 | State, logs, tokens | `~/Library/Application Support/agent-hangar` | `~/.local/state/agent-hangar` | `%LOCALAPPDATA%\agent-hangar` |
-| Settings (not used yet) | same folder | `~/.config/agent-hangar` | `%APPDATA%\agent-hangar` |
+| Settings (`settings.json`, optional) | same folder | `~/.config/agent-hangar` | `%APPDATA%\agent-hangar` |
 | Runtime (sockets, launch pages) | inside the state folder | `$XDG_RUNTIME_DIR/agent-hangar`, or `run` in the state folder when `XDG_RUNTIME_DIR` is unset | inside the state folder |
 
 The state folder also holds `versions/`: a copy of the program (including its terminal library) for
 each version you have run, so an upgrade never breaks a running session. Old copies are removed once nothing uses
 them.
 
-Each Claude Code session gets its own settings file inside the state folder, passed with `--settings`. Hangar
+Each Claude Code session gets its own folder, `sessions/<id>`, inside the state folder: a settings file passed
+to Claude Code with `--settings`, and, once the session ends, `last-output.json` with its last output. Hangar
 does **not** change your `~/.claude` settings or your project. The only files in the trial folder are the ones
 Claude Code made.
 
@@ -184,12 +197,25 @@ collect this for you, comes in step 10.)
 - Only Claude Code. Others arrive in step 7.
 - You answer permission prompts in the terminal, not in the Inbox (deciding from Hangar is planned for v0.2).
 - Not yet: renaming sessions or moving them between groups in the UI, the command palette, settings and themes.
-- No saved history after a session ends: you see its last output only if its terminal was open when it ended
-  (a full log and **Open full log** come in step 8).
+- After a session ends you see its last 64 KiB of output; a full log and **Open full log** come in step 8. If the
+  session host itself stopped (a crash, or the computer restarted), the session shows as lost and its output is
+  gone.
+- Each running session keeps the last 2 MiB of output for a tab that reconnects or reloads. Past that, the tab
+  shows "[Earlier output is no longer available]" and Hangar asks the program to redraw its screen.
 - Every command has `--help`. `agent-hangar status` and `doctor` aren't in this build (step 10).
 - On Windows, Claude Code's hooks have been tested only with recorded payloads, not with a live login. If the
   session shows **Status unknown: no Hangar hooks heard from this agent** on Windows, that is the likely cause; please report it. Paths containing `$` or a
   backtick are refused for now.
+
+## Optional: what a reconnecting tab sees once old output is gone
+
+To try this without filling 2 MiB, make the buffer small: put `{"ringBufferBytes": 65536}` in `settings.json` in
+the settings folder (section 5; create the folder if it doesn't exist), stop every session and the session host
+(section 5, uninstall steps 1 and 2), then `agent-hangar start`. In a session run something full-screen that
+prints, for example `ls -lR ~ | less` in a shell tab of Claude Code (`!ls -lR ~ | less`), or ask Claude Code for
+a long answer. Scroll well past 64 KiB, then reload the tab and run `agent-hangar open`. You should see "[Earlier
+output is no longer available]" briefly, then the program's screen redrawn as it was (`less` redraws its page;
+Claude Code redraws its prompt). Delete `settings.json` afterwards (it takes effect on the next host start).
 
 ## Optional: recording real hook payloads
 

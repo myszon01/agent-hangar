@@ -16,7 +16,7 @@ import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
 import { PREAMBLE_PATTERN, TERMINAL_CLOSE, TERMINAL_LIMITS, chunkInput, decodeOutputFrame, type TerminalServerMessage } from '../../src/protocol/terminal.ts';
 import { TERMINAL_SUBPROTOCOL } from '../../src/protocol/version.ts';
-import { currentCredential, ensureServer, resetServerCheck } from './api.ts';
+import { currentCredential, ensureServer, reconnectDelay, resetServerCheck } from './api.ts';
 
 type Status = 'connecting' | 'live' | 'exited' | 'closed' | 'reconnecting' | 'signed-out';
 
@@ -51,6 +51,8 @@ export function Terminal({ sessionId }: { sessionId: string }) {
   const host = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<Status>('connecting');
   const [exit, setExit] = useState<string | undefined>();
+  /** Keystrokes typed while not connected were dropped (never queued: section 7); shown until connected again. */
+  const [dropped, setDropped] = useState(false);
 
   useEffect(() => {
     const element = host.current;
@@ -76,6 +78,14 @@ export function Terminal({ sessionId }: { sessionId: string }) {
     let offset: number | null = null;
     let disposed = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    /** Reconnect attempts since the last hello. */
+    let attempts = 0;
+    /** True between hello and the socket closing: only then do keystrokes go anywhere. */
+    let live = false;
+    const again = () => {
+      clearTimeout(retry);
+      retry = setTimeout(() => void connect(), reconnectDelay(attempts++));
+    };
 
     const send = (message: unknown) => {
       if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
@@ -89,19 +99,25 @@ export function Terminal({ sessionId }: { sessionId: string }) {
       send({ type: 'resize', cols, rows });
     };
 
+    let inFlight = false;
     const connect = async () => {
+      // One attempt at a time (a backoff timer and an "online" event can both fire).
+      if (inFlight || disposed || ws?.readyState === WebSocket.CONNECTING || ws?.readyState === WebSocket.OPEN) return;
+      inFlight = true;
       // The credential goes in the first frame: only to a server that has just proven it is Hangar.
       try {
         await ensureServer();
       } catch {
+        inFlight = false;
         // Signed out (the credential was refused, or an impostor answered): nothing to reconnect with.
         if (!disposed && currentCredential() === undefined) return setStatus((s) => (s === 'exited' ? s : 'signed-out'));
         if (!disposed) {
           setStatus((s) => (s === 'exited' ? s : 'reconnecting'));
-          retry = setTimeout(() => void connect(), 2000);
+          again();
         }
         return;
       }
+      inFlight = false;
       if (disposed) return;
       const url = new URL(`/api/sessions/${encodeURIComponent(sessionId)}/terminal`, location.href);
       url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -122,6 +138,9 @@ export function Terminal({ sessionId }: { sessionId: string }) {
         switch (message.type) {
           case 'hello':
             setStatus('live');
+            live = true;
+            attempts = 0;
+            setDropped(false);
             if (offset === null) offset = 0;
             sendSize();
             // Once more after layout settles (the pane may have just been mounted).
@@ -154,18 +173,31 @@ export function Terminal({ sessionId }: { sessionId: string }) {
       };
       socket.onclose = (event) => {
         if (disposed || ws !== socket) return;
-        const again = event.code === TERMINAL_CLOSE.restart || event.code === TERMINAL_CLOSE.tryAgain || event.code === 1006;
-        setStatus((s) => (s === 'exited' ? s : again ? 'reconnecting' : 'closed'));
-        if (again) {
+        live = false;
+        const retryable = event.code === TERMINAL_CLOSE.restart || event.code === TERMINAL_CLOSE.tryAgain || event.code === 1006;
+        setStatus((s) => (s === 'exited' ? s : retryable ? 'reconnecting' : 'closed'));
+        if (retryable) {
           resetServerCheck();
-          retry = setTimeout(() => void connect(), 1000);
+          again();
         }
       };
     };
 
     const input = term.onData((data) => {
+      // Never replay keystrokes (section 7): typed while disconnected, they are dropped, and the pane says so.
+      if (!live || ws?.readyState !== WebSocket.OPEN) return setDropped(true);
       for (const chunk of chunkInput(data)) send({ type: 'input', data: chunk });
     });
+    // Back online, or the tab is shown again: try now rather than wait out the backoff.
+    const soon = () => {
+      if (!live && retry !== undefined && !disposed) {
+        attempts = 0;
+        clearTimeout(retry);
+        retry = setTimeout(() => void connect(), 0);
+      }
+    };
+    window.addEventListener('online', soon);
+    document.addEventListener('visibilitychange', soon);
     const observer = new ResizeObserver(() => sendSize());
     observer.observe(element);
     // Measure again when the font has loaded (a fallback font's cells are a different width) and when the window
@@ -181,6 +213,8 @@ export function Terminal({ sessionId }: { sessionId: string }) {
       clearTimeout(retry);
       observer.disconnect();
       window.removeEventListener('resize', onWindowResize);
+      window.removeEventListener('online', soon);
+      document.removeEventListener('visibilitychange', soon);
       input.dispose();
       ws?.close();
       term.dispose();
@@ -198,7 +232,15 @@ export function Terminal({ sessionId }: { sessionId: string }) {
         {status === 'signed-out' && 'Signed out'}
         {status === 'exited' && `Exited (${exit ?? ''})`}
       </div>
-      <div className="terminal" ref={host} data-testid="terminal" />
+      <div className="terminal-frame">
+        <div className="terminal" ref={host} data-testid="terminal" />
+        {status === 'reconnecting' && (
+          <div className="terminal-overlay" role="alert">
+            Reconnecting… What you type now is not sent.
+            {dropped && <span className="note warn"> Some keystrokes were not sent; type them again once connected.</span>}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

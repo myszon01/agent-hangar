@@ -171,23 +171,39 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
  * Follows `GET /api/events` (read with fetch, so the credential is a header) and calls `onEvent` for each event
  * type. Reconnects after a second, until the returned function is called.
  */
+/**
+ * Delay before reconnect attempt `n` (0-based): 250 ms doubling to 10 s, each with ±25% jitter so tabs that lost the
+ * same coordinator don't all come back at once (section 7).
+ */
+export function reconnectDelay(n: number, random: () => number = Math.random): number {
+  const base = Math.min(10_000, 250 * 2 ** Math.min(n, 6));
+  return Math.round(base * (0.75 + random() * 0.5));
+}
+
 export function followEvents(onEvent: (type: string) => void, onSignedOut: () => void): () => void {
   // Event types: the server's, plus `connected`, `disconnected` and `impostor` (a server that failed the check).
   let stopped = false;
   let controller: AbortController | undefined;
+  /** The last event's id: sent back on reconnect, so the server sends only what was missed (or `reset`). */
+  let lastEventId: string | undefined;
+  let attempts = 0;
   const run = async () => {
     while (!stopped) {
       controller = new AbortController();
       try {
         if (credential === undefined) return impostorSeen ? onEvent('impostor') : onSignedOut();
         await ensureServer();
-        const res = await fetch('/api/events', { headers: { Authorization: `Bearer ${credential}`, Accept: 'text/event-stream' }, signal: controller.signal });
+        const res = await fetch('/api/events', {
+          headers: { Authorization: `Bearer ${credential}`, Accept: 'text/event-stream', ...(lastEventId !== undefined && { 'Last-Event-ID': lastEventId }) },
+          signal: controller.signal,
+        });
         if (res.status === 401) {
           forget();
           return onSignedOut();
         }
         if (!res.ok || res.body === null) throw new Error(`events: ${res.status}`);
         onEvent('connected');
+        attempts = 0;
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
         let buffer = '';
         for (;;) {
@@ -199,6 +215,8 @@ export function followEvents(onEvent: (type: string) => void, onSignedOut: () =>
             const block = buffer.slice(0, end);
             buffer = buffer.slice(end + 2);
             const type = /^event: (.+)$/m.exec(block)?.[1];
+            const id = /^id: ([A-Za-z0-9_-]{1,64}:[0-9]{1,16})$/m.exec(block)?.[1];
+            if (id !== undefined) lastEventId = id;
             if (type !== undefined) onEvent(type);
           }
         }
@@ -215,7 +233,7 @@ export function followEvents(onEvent: (type: string) => void, onSignedOut: () =>
       // request, and say so until it is back.
       resetServerCheck();
       if (!stopped) onEvent('disconnected');
-      if (!stopped) await new Promise((r) => setTimeout(r, 1000));
+      if (!stopped) await new Promise((r) => setTimeout(r, reconnectDelay(attempts++)));
     }
   };
   void run();
