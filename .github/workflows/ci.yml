@@ -18,7 +18,8 @@ concurrency:
 # What runs when (docs/architecture.md §13, "CI"). The repository is private, so macOS minutes bill at 10x and
 # Windows at 2x, rounded up per job:
 # - pull_request: ubuntu on Node 24 and 26, plus ui. Windows and macOS on Node 24 only when the PR touches a
-#   platform-sensitive path (scripts/ci-changes.mjs) or has the `full-ci` label. Docs only (docs/**, *.md):
+#   platform-sensitive path (scripts/ci-changes.mjs) or has the `full-ci` label. Adding the label doesn't start
+#   a run (no `labeled` trigger, so other labels cost nothing): add it, then push or Re-run all jobs. Docs only (docs/**, *.md):
 #   neither test nor ui; ci-ok still passes.
 # - push to main and workflow_dispatch: the full matrix, 3 OS x Node 24 and 26, plus ui.
 jobs:

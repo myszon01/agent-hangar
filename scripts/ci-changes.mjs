@@ -7,17 +7,27 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-/** Paths whose behaviour differs between operating systems: a change here runs the Windows and macOS jobs. */
-const PLATFORM_SENSITIVE = [
+/**
+ * Paths whose behaviour differs between operating systems: a change here runs the Windows and macOS jobs. A
+ * source file outside these that branches on the platform, or sets a file mode, fails
+ * test/scripts/ci-changes.test.ts until it is listed.
+ */
+export const PLATFORM_SENSITIVE = [
   /^src\/(host|platform|agents|cli)\//,
-  /^src\/coordinator\/terminal[^/]*$/,
   /^test\/(host|platform|agents|cli)\//,
-  /^test\/coordinator\/terminal[^/]*$/,
+  // Coordinator and protocol files with platform branches: file modes, signals, IPC endpoints, Windows paths.
+  /^src\/coordinator\/(terminal[^/]*|launcher|main|sessions|hosts)\.ts$/,
+  /^test\/coordinator\/(terminal[^/]*|launcher|main|sessions|hosts)\.test\.ts$/,
+  /^src\/protocol\/groups\.ts$/,
+  /^test\/protocol\/groups\.test\.ts$/,
   /^test\/coordinator\/fixtures\//,
   /^scripts\//,
   /^\.github\/workflows\//,
   /^(package|package-lock|npm-shrinkwrap)\.json$/,
 ];
+
+/** Whether a change to `file` runs the Windows and macOS jobs. */
+export const isPlatformSensitive = (file) => PLATFORM_SENSITIVE.some((re) => re.test(file));
 
 const isDoc = (file) => file.startsWith('docs/') || file.endsWith('.md');
 
@@ -34,7 +44,7 @@ export function classify(files, options = {}) {
   const changed = files.map((f) => f.trim()).filter((f) => f !== '');
   // Nothing listed (an empty diff, or a diff we couldn't read) is not "docs only": run the tests.
   if (changed.length > 0 && changed.every(isDoc)) return { run: false, matrix: { include: ubuntu } };
-  const other = changed.length === 0 || changed.some((f) => PLATFORM_SENSITIVE.some((re) => re.test(f)));
+  const other = changed.length === 0 || changed.some(isPlatformSensitive);
   return { run: true, matrix: { include: other ? [...ubuntu, { os: 'windows-latest', node: 24 }, { os: 'macos-latest', node: 24 }] : ubuntu } };
 }
 

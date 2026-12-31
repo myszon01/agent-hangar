@@ -1285,12 +1285,16 @@ only `protocol` and `platform`; `host` doesn't import `coordinator` or `agents`;
   | Pull request touching a platform-sensitive path, or labelled `full-ci` | as above, plus `windows-latest` and `macos-latest` on Node 24 | yes |
   | Push to `main`, `workflow_dispatch` | `ubuntu-latest`, `macos-latest` and `windows-latest` on Node 24 and 26 | yes |
 
-  Platform-sensitive paths: `src/host/**`, `src/platform/**`, `src/agents/**`, `src/cli/**`,
-  `src/coordinator/terminal*`, their tests, `test/coordinator/fixtures/**` (the stand-in agents), `scripts/**`,
-  `.github/workflows/**`, `package.json`, `package-lock.json` and `npm-shrinkwrap.json`. A first `changes` job
-  decides, from `git diff` of the PR's merge commit against its base, with `scripts/ci-changes.mjs`
-  (tested in `test/scripts`). It reads the PR's labels when it runs, so to get the full PR matrix add `full-ci`
-  and then push or use **Re-run all jobs**. Anything the PR matrix skipped still runs after merge, on `main`.
+  Platform-sensitive paths: `src/host/**`, `src/platform/**`, `src/agents/**`, `src/cli/**`, the coordinator
+  files with platform branches (`terminal*`, `launcher`, `main`, `sessions`, `hosts`), `src/protocol/groups.ts`,
+  their tests, `test/coordinator/fixtures/**` (the stand-in agents), `scripts/**`, `.github/workflows/**`,
+  `package.json`, `package-lock.json` and `npm-shrinkwrap.json`. A first `changes` job decides, from `git diff`
+  of the PR's merge commit against its base, with `scripts/ci-changes.mjs`. Its test (`test/scripts`) scans
+  `src/**` and fails when a file with platform code (`process.platform`, `'win32'`, a named pipe or a file mode)
+  isn't on the list, so a new one gets listed in the same PR.
+  **Adding the `full-ci` label does not start CI by itself** (the workflow doesn't run on `labeled`, so other
+  labels cost nothing): add it, then push or use **Re-run all jobs**. The `changes` job reads the labels when it
+  runs. Anything the PR matrix skipped still runs after merge, on `main`.
   The `ui` job uploads the `npm pack` tarball as the `agent-hangar-tarball` artifact, kept 7 days.
 
   Billed minutes per push, from job times at step 7a (a test job takes about 2 min on ubuntu, 3 on Windows and
