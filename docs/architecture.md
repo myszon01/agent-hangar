@@ -535,7 +535,8 @@ is from another instance or older than the buffer, the server sends a single `re
   and what counts is where a query ends: xterm.js acts on its final byte, so a query that starts before
   `hello.offset` and ends after it is live, and the owner answers it once. On Windows, ConPTY answers DA1 itself
   (`CSI ? 61 ; 6 ; 7 ; … c`, seen in CI) and doesn't pass it on, so neither the host nor a tab sees it; the rule
-  above applies where DA1 reaches the host (Linux, macOS). So an agent that waits at startup
+  above applies where DA1 reaches the host (Linux, macOS). Whether ConPTY passes OSC 11 (the background colour query) on, so
+  that the owner tab still answers it there, is unknown: CI doesn't show it (the UI test runs only on Linux). So an agent that waits at startup
   for its cursor position (`CSI 6 n`) with no tab open gets no answer until it asks again with a tab attached:
   opening a tab later doesn't answer the query it already sent.
 - **Output can raise "Needs you"**: anything printed in a session's terminal (a `cat` of a file, the output of
