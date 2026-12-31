@@ -35,7 +35,7 @@ export const SESSION_LIMITS = { maxNameChars: 80, maxPathChars: 4096, maxModelCh
  * `provider/model`). Never starts with `-`, so it can't be read as another flag; no spaces, quotes or shell
  * characters. The adapter decides whether its agent takes one at all.
  */
-export const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,127}$/;
+export const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+=[\]-]{0,127}$/;
 
 export function isModelName(value: unknown): value is string {
   return typeof value === 'string' && MODEL_PATTERN.test(value);
@@ -70,6 +70,11 @@ export interface SessionRecord {
   colour?: SessionColour;
   /** The model asked for at launch, passed again on resume; the agent's default when absent. */
   model?: string;
+  /**
+   * Spend as the agent reported it (US dollars, never estimated by Hangar): `usd` over every run of the session,
+   * `earlierRunsUsd` the part from runs before the current one. Absent until the agent reports any.
+   */
+  spend?: { usd: number; earlierRunsUsd: number };
   status: SessionStatus;
   createdAt: string;
   recreatedFromId?: string;

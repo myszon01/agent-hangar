@@ -99,6 +99,10 @@ export function sanitizeSessionRecord(raw: unknown): SessionRecord | undefined {
   if (isSessionId(raw.recreatedFromId)) record.recreatedFromId = raw.recreatedFromId;
   if (raw.hooksSilent === true) record.hooksSilent = true;
   if (isModelName(raw.model)) record.model = raw.model;
+  const dollars = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1e9;
+  if (isRecord(raw.spend) && dollars(raw.spend.usd) && dollars(raw.spend.earlierRunsUsd) && raw.spend.earlierRunsUsd <= raw.spend.usd) {
+    record.spend = { usd: raw.spend.usd, earlierRunsUsd: raw.spend.earlierRunsUsd };
+  }
   const major = isRecord(raw.hostTarget) ? raw.hostTarget.hostMajor : undefined;
   if (isRecord(raw.hostTarget) && raw.hostTarget.backend === 'pty' && isHostId(raw.hostTarget.hostId) && typeof major === 'number' && Number.isInteger(major) && major >= 1 && major <= 99) {
     record.hostTarget = { backend: 'pty', hostId: raw.hostTarget.hostId, hostMajor: major };

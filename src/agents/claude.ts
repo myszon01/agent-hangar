@@ -93,6 +93,9 @@ export function claudeAdapter(options: { platform?: NodeJS.Platform } = {}): Age
   return {
     kind: 'claude',
     label: 'Claude Code',
+    // Verified at 2.1.358: no hook payload carries cost; the status line's input does, but Claude keeps one
+    // status line, so adding Hangar's would replace the user's (section 6.3).
+    spend: { reported: false, source: 'Claude Code\'s hooks don\'t report spend; its status line does, but Hangar would have to replace yours to read it.' },
     model: { placeholder: 'sonnet, opus, or a model ID', note: 'Passed as --model; empty uses your Claude Code default.', supported: true },
     async detect(env) {
       return detectAgent('claude', env, platform);

@@ -376,7 +376,7 @@ export class SessionManager {
     mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
     let spec: LaunchSpec;
     try {
-      spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, notifyCommand: this.#notifyCommand(host.info.versionId), ...(resume !== undefined && { resume }), ...(record.model !== undefined && { model: record.model }) });
+      spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, notifyCommand: this.#notifyCommand(host.info.versionId), ...(resume !== undefined && { resume }), ...(record.model !== undefined && { model: record.model }), env: this.#env() });
     } catch (error) {
       if (error instanceof LaunchRefusedError) throw new SessionError(resume !== undefined ? 'not_resumable' : 'launch_refused', error.message);
       throw error;
@@ -397,6 +397,8 @@ export class SessionManager {
     // Before the spawn: the new agent's first hook may arrive before the host answers.
     this.#o.inbox.restarted(record.id);
     delete record.hooksSilent;
+    // A new run of the agent reports its spend from zero again.
+    if (record.spend !== undefined) record.spend = { usd: record.spend.usd, earlierRunsUsd: record.spend.usd };
     let info: HostSessionInfo;
     try {
       info = await host.client.spawn({ argv: spec.argv, cwd: record.cwd, env, cols, rows });
@@ -465,6 +467,14 @@ export class SessionManager {
     const result = adapter?.parseHook?.(ingress.event, ingress.payload);
     if (result === undefined) return true;
     if (result.conversation !== undefined) this.setConversationRef(id, result.conversation);
+    if (result.spendUsd !== undefined) {
+      // The agent reports this run's spend; earlier runs of the session (before a resume) are added (6.12).
+      const spent = (record.spend?.earlierRunsUsd ?? 0) + result.spendUsd;
+      if (spent !== record.spend?.usd) {
+        record.spend = { usd: spent, earlierRunsUsd: record.spend?.earlierRunsUsd ?? 0 };
+        this.#persistSessions();
+      }
+    }
     this.#o.inbox.apply(id, result.signals);
     return true;
   }

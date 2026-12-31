@@ -21,6 +21,7 @@ export function fakeAdapters(): { adapters: AgentAdapters; control: FakeAgentCon
     kind: 'claude',
     label: 'Claude Code',
     model: { placeholder: 'sonnet', note: 'fake', supported: true },
+    spend: { reported: false, source: 'fake' },
     detect: async () => (control.installed ? { executable: process.execPath, version: 'fake' } : undefined),
     buildLaunch: ({ install, sessionDir, resume, notifyCommand, model }) => ({
       argv: [

@@ -29,6 +29,8 @@ export interface LaunchInput {
   resume?: ConversationRef;
   /** The model asked for (shape-checked in src/protocol); passed with the agent's own flag. */
   model?: string;
+  /** The environment the agent inherits (read-only), e.g. to find the agent's own config or session folders. */
+  env?: NodeJS.ProcessEnv;
 }
 
 /** An argument array and environment additions: never a shell string. */
@@ -41,6 +43,11 @@ export interface LaunchSpec {
 export interface HookResult {
   signals: AttentionSignal[];
   conversation?: ConversationRef;
+  /**
+   * Spend as the agent reports it, in US dollars, for this run of the agent (since this launch or resume),
+   * cumulative. Never an estimate by Hangar (Founder decision 2026-12-31); absent when the event carries none.
+   */
+  spendUsd?: number;
 }
 
 /** A launch the adapter refuses (an unsafe path, an invalid conversation reference); the message is for the user. */
@@ -58,11 +65,22 @@ export interface ModelHint {
   supported: boolean;
 }
 
+/**
+ * Where the agent reports spend, for the spend cap (Founder decision 2026-12-31): always shown as "as reported by
+ * <agent>", never estimated. `reported` false disables the cap's field, with `source` as the reason.
+ */
+export interface SpendSource {
+  reported: boolean;
+  /** One sentence: where the figure comes from, or why there is none. */
+  source: string;
+}
+
 export interface AgentAdapter {
   kind: AgentKind;
   /** The agent's name as people know it. */
   label: string;
   model: ModelHint;
+  spend: SpendSource;
   detect(env: NodeJS.ProcessEnv): Promise<AgentInstall | undefined>;
   /** Writes any hook config into `sessionDir`. Throws LaunchRefusedError if the launch can't be made safely. */
   buildLaunch(input: LaunchInput): LaunchSpec;
