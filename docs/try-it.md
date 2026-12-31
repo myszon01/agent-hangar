@@ -129,8 +129,8 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
 8. **Stop Hangar**: press Ctrl+C in the first terminal (or close it), or run `agent-hangar stop`. An open
    dashboard tab then says **Lost connection to Hangar**. It reconnects by itself if Hangar comes back at the same
    address and you haven't reloaded it. After a reload, or if Hangar restarted on another port, run
-   `agent-hangar open`. A tab never sends its sign-in to a program that can't prove it is Hangar, and says so if one
-   answers in Hangar's place (it signs out). When Hangar starts on another port, it signs out every tab of the old
+   `agent-hangar open`. A tab never sends its sign-in to a program that can't prove it is Hangar; if its sign-in no
+   longer works (Hangar restarted elsewhere, or something else answers), it says so and signs out. When Hangar starts on another port, it signs out every tab of the old
    one. Sessions you didn't stop keep running in the background, and `agent-hangar start` picks them up again.
 
 ## 5. What Hangar writes, and how to remove everything

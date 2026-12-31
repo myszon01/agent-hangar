@@ -363,7 +363,8 @@ describe('dashboard (browser)', () => {
     const second = await ownCoordinator(dir);
     try {
       assert.notEqual(second.port, oldPort);
-      await page.getByRole('alert').filter({ hasText: 'Something other than Hangar is answering' }).waitFor({ timeout: 15_000 });
+      await page.getByRole('alert').filter({ hasText: "This tab's sign-in no longer works here" }).waitFor({ timeout: 15_000 });
+      assert.equal(await page.getByRole('status').filter({ hasText: 'Reconnecting' }).count(), 0, 'no terminal strip promises a reconnect');
       // A user action while the impostor answers sends nothing either.
       await page.getByRole('button', { name: 'New session' }).click();
       await page.getByLabel(/^Folder/).fill(work);

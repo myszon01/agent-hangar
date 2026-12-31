@@ -18,7 +18,7 @@ import { TERMINAL_CLOSE, TERMINAL_LIMITS, chunkInput, decodeOutputFrame, type Te
 import { TERMINAL_SUBPROTOCOL } from '../../src/protocol/version.ts';
 import { currentCredential, ensureServer, resetServerCheck } from './api.ts';
 
-type Status = 'connecting' | 'live' | 'exited' | 'closed' | 'reconnecting';
+type Status = 'connecting' | 'live' | 'exited' | 'closed' | 'reconnecting' | 'signed-out';
 
 /** xterm.js injects <style> elements; the page's CSP allows them only with this nonce. */
 function withStyleNonce<T>(fn: () => T): T {
@@ -94,6 +94,8 @@ export function Terminal({ sessionId }: { sessionId: string }) {
       try {
         await ensureServer();
       } catch {
+        // Signed out (the credential was refused, or an impostor answered): nothing to reconnect with.
+        if (!disposed && currentCredential() === undefined) return setStatus((s) => (s === 'exited' ? s : 'signed-out'));
         if (!disposed) {
           setStatus((s) => (s === 'exited' ? s : 'reconnecting'));
           retry = setTimeout(() => void connect(), 2000);
@@ -189,6 +191,7 @@ export function Terminal({ sessionId }: { sessionId: string }) {
         {status === 'connecting' && 'Connecting…'}
         {status === 'reconnecting' && 'Reconnecting…'}
         {status === 'closed' && 'Disconnected'}
+        {status === 'signed-out' && 'Signed out'}
         {status === 'exited' && `Exited (${exit ?? ''})`}
       </div>
       <div className="terminal" ref={host} data-testid="terminal" />

@@ -199,8 +199,8 @@ export function App() {
         )}
         {connection === 'impostor' && (
           <div className="error" role="alert">
-            Something other than Hangar is answering at {location.host}, so this tab sent it nothing and has signed out. Hangar has probably moved to
-            another address: run <code>agent-hangar open</code>.
+            This tab&apos;s sign-in no longer works here (Hangar restarted, or something else is answering at {location.host}), so it has signed
+            out and sent nothing. Run <code>agent-hangar open</code>.
           </div>
         )}
         {error !== undefined && (
