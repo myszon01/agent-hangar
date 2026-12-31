@@ -15,7 +15,9 @@ describe('cleanText', () => {
   it('removes control, bidi and lone surrogate characters', () => {
     assert.equal(cleanText('a\u0000b\u001b[31mc\u009bd', 100), 'ab[31mcd');
     assert.equal(cleanText('x\u202ey\u2066z', 100), 'xyz');
-    assert.equal(cleanText('a\u200bb\u200cc\u200dd\u2060e\ufefff\u200eg\u200fh\u061ci', 100), 'abcdefghi', 'zero-width characters and bidi marks');
+    assert.equal(cleanText('a\u200bb\u2060c\ufeffd\u200ee\u200ff\u061cg', 100), 'abcdefg', 'zero-width space, word joiner, BOM and bidi marks');
+    assert.equal(cleanText('\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645', 100), '\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645', 'a Persian word keeps its ZWNJ');
+    assert.equal(cleanText('\u{1F469}\u200d\u{1F4BB}', 100), '\u{1F469}\u200d\u{1F4BB}', 'a ZWJ emoji sequence survives');
     assert.equal(cleanText('a\ud800b\udc00c', 100), 'abc');
     assert.equal(cleanText('line1\nline2\tx', 100), 'line1line2x');
     assert.equal(cleanText('line1\nline2\tx', 100, { multiline: true }), 'line1\nline2\tx');
