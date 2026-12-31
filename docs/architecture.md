@@ -527,8 +527,9 @@ is from another instance or older than the buffer, the server sends a single `re
   whenever it isn't waiting, which is worse; and DA1, the one query that is common at start, was answered by the
   host when it was sent, since no tab owned the terminal then. The boundary is the `hello.offset` of the attach,
   and what counts is where a query ends: xterm.js acts on its final byte, so a query that starts before
-  `hello.offset` and ends after it is live, and the owner answers it once. On Windows, ConPTY answers or forwards
-  DA1 as it did before 7b; whatever reaches the host follows the rule above. So an agent that waits at startup
+  `hello.offset` and ends after it is live, and the owner answers it once. On Windows, ConPTY answers DA1 itself
+  (`CSI ? 61 ; 6 ; 7 ; … c`, seen in CI) and doesn't pass it on, so neither the host nor a tab sees it; the rule
+  above applies where DA1 reaches the host (Linux, macOS). So an agent that waits at startup
   for its cursor position (`CSI 6 n`) with no tab open gets no answer until it asks again with a tab attached:
   opening a tab later doesn't answer the query it already sent.
 - **Output can raise "Needs you"**: anything printed in a session's terminal (a `cat` of a file, the output of
@@ -1349,7 +1350,9 @@ PTY module's `spawn-helper` must be executable; `doctor` checks it.
   explicit `cmd.exe` command line is passed to node-pty as one string, because node-pty re-quotes array arguments.
 - ConPTY passes OSC 9, OSC 777 and BEL through. It also injects an OSC 0 title at start, may emit a BEL ahead of
   the text it was written with, and answers a resize with `CSI 8;rows;cols t` and a full repaint. The fallback
-  detector must not rely on BEL's position relative to text.
+  detector must not rely on BEL's position relative to text. ConPTY answers DA1 and the cursor position report
+  itself, without passing the query on (seen in CI: `CSI 2;1 R` and `CSI ? 61;6;7;21;22;23;24;28;32;42 c` with no
+  tab attached), so the host's DA1 answer (5.4) never comes into play there.
 - `PATHEXT` and case-insensitive path comparison; drive-letter normalisation.
 - Process-tree termination: node-pty `kill()` then `taskkill /T /F /PID <pid>` as a last resort.
 - Named pipes instead of Unix sockets, authenticated by the host handshake secret (Node cannot set a pipe DACL); no file modes, so the token files are created in

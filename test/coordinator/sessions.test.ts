@@ -802,13 +802,24 @@ describe('sessions: hooks and the inbox', () => {
       await new Promise((r) => setTimeout(r, 1000));
       await type('later');
       await eventually(() => lines().endsWith('later|'));
-      assert.equal(lines(), 'early|\x1b[?1;2clater|', 'not during the grace, then once');
+      // On Windows, ConPTY answers DA1 (and the cursor report) itself and never passes DA1 on (section 10): the
+      // host sees none, so adds none. There, each batch of queries still gets exactly one DA1 answer, ConPTY's.
+      /* eslint-disable no-control-regex -- terminal replies */
+      const conpty = process.platform === 'win32';
+      const da1s = () => lines().match(/\x1b\[\?[\d;]*c/g) ?? [];
+      const words = () => lines().replace(/\x1b\[[\d;?]*[Rc]/g, '');
+      /* eslint-enable no-control-regex */
+      if (conpty) assert.deepEqual([da1s().length, words()], [1, 'early|later|'], `ConPTY's one answer: ${JSON.stringify(lines())}`);
+      else assert.equal(lines(), 'early|\x1b[?1;2clater|', 'not during the grace, then once');
       // A TUI's probe (CSI 6 n, OSC 11 ?, then DA1 as the end marker): DA1 alone is answered, at once.
       await type('queries');
       await new Promise((r) => setTimeout(r, 300));
       await type('done');
       await eventually(() => lines().endsWith('done|'));
-      assert.equal(lines(), 'early|\x1b[?1;2clater|queries|\x1b[?1;2cdone|', 'no other answer, nothing twice');
+      if (conpty) {
+        assert.deepEqual([da1s().length, words()], [2, 'early|later|queries|done|'], `one DA1 answer per batch: ${JSON.stringify(lines())}`);
+        assert.ok(!lines().includes('\x1b[?1;2c'), 'none from the host');
+      } else assert.equal(lines(), 'early|\x1b[?1;2clater|queries|\x1b[?1;2cdone|', 'no other answer, nothing twice');
     } finally {
       await h.close();
     }
