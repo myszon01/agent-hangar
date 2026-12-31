@@ -115,9 +115,13 @@ describe('coordinator HTTP: every request', () => {
     }
   });
 
-  it('unknown routes are 404, and dashboard routes need a credential', async () => {
+  it('unknown routes are 404, the page is public, and dashboard routes need a credential', async () => {
     assert.equal((await raw(port, { path: '/api/nope' })).status, 404);
-    assert.equal((await raw(port, { path: '/' })).status, 404);
+    assert.equal((await raw(port, { path: '/nope' })).status, 404);
+    // The dashboard page needs no credential: it holds none, and it signs in with a launch code.
+    const page = await raw(port, { path: '/' });
+    if (page.status === 200) assert.match(String(page.headers['content-security-policy']), /^default-src 'self'; script-src 'self';/);
+    else assert.equal(page.status, 404, 'without a build there is no dashboard');
     assert.equal((await raw(port, { path: '/api/state' })).status, 401);
     assert.equal((await raw(port, { path: '/api/state', headers: { Authorization: `Bearer ${'A'.repeat(43)}` } })).status, 401);
     assert.equal((await raw(port, { path: '/api/events' })).status, 401);

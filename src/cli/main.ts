@@ -25,8 +25,8 @@ Commands:
   --version   Print the version
   --help      Print this help
 
-The dashboard itself, agent support and notify are not built yet.
-See docs/architecture.md.
+This build supports Claude Code; Codex, OpenCode and pi come in later steps.
+To try it, see docs/try-it.md.
 `;
 
 function readVersion(): string {

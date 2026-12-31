@@ -35,6 +35,7 @@ import { parseJsonStrict } from '../protocol/json.ts';
 import { TERMINAL_SUBPROTOCOL } from '../protocol/version.ts';
 import { CREDENTIAL_PATTERN, TERMINAL_CLOSE, parseResumeOffset, parseTerminalAuthFrame } from '../protocol/terminal.ts';
 import { TerminalHub } from './terminal.ts';
+import { defaultWebRoot, serveStatic } from './static.ts';
 import { ControlChallenges, type CredentialStore, type LaunchCodes } from './auth.ts';
 import type { EventLog } from './events.ts';
 import { InboxError, type InboxManager } from './inbox.ts';
@@ -79,6 +80,8 @@ export interface CoordinatorServerOptions {
   /** Shorter limits, for tests. */
   timings?: ServerTimings;
   now?: () => number;
+  /** The built dashboard; default dist/web; null serves none. */
+  webRoot?: string | null;
   /** The attention inbox; without it the inbox routes answer 503. */
   inbox?: InboxManager;
   /** The session registry; without it the session and group routes answer 503. */
@@ -165,6 +168,7 @@ export class CoordinatorServer {
   #port = 0;
   #origins: string[] = [];
   readonly #wss: WebSocketServer;
+  readonly #webRoot: string | undefined;
   readonly #terminals: TerminalHub | undefined;
   /** Authenticated terminal sockets and the credential each used, so a revoke closes them. */
   readonly #sockets = new Map<WebSocket, string>();
@@ -173,6 +177,7 @@ export class CoordinatorServer {
   constructor(options: CoordinatorServerOptions) {
     this.#options = options;
     this.#limits = { ...SERVER_LIMITS, ...options.timings };
+    this.#webRoot = options.webRoot === undefined ? defaultWebRoot() : options.webRoot ?? undefined;
     this.#challenges = new ControlChallenges(options.controlSecret, options.now);
     options.credentials.onRevoke(() => this.#recheckStreams());
     // maxPayload refuses an oversized message while it is still arriving (the ws default is 100 MiB).
@@ -246,7 +251,10 @@ export class CoordinatorServer {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const method = req.method ?? 'GET';
     if (method === 'OPTIONS') throw new HttpError(405, 'method_not_allowed', 'cross-origin requests are not supported');
-    if (!url.pathname.startsWith('/api/')) throw new HttpError(404, 'not_found', 'the dashboard is not built yet');
+    if (!url.pathname.startsWith('/api/')) {
+      if ((method === 'GET' || method === 'HEAD') && serveStatic(this.#webRoot, url.pathname, res)) return;
+      throw new HttpError(404, 'not_found', this.#webRoot === undefined ? 'the dashboard is not built (npm run build)' : 'not found');
+    }
 
     const route = `${method} ${url.pathname}`;
     switch (route) {

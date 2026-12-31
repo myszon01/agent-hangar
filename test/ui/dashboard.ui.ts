@@ -1,0 +1,153 @@
+/**
+ * The dashboard end to end in a real browser (docs/architecture.md, section 14, step 5): the launcher page's
+ * code, the exchange, a session from the launcher, its terminal, the agent's hooks reaching the inbox, Ready for
+ * review, a reload (sessionStorage and replay), and the CSP. Runs against the built SPA (npm run build).
+ *
+ * Run with `npm run test:ui`. It needs Chromium: AGENT_HANGAR_CHROMIUM names a binary, otherwise the one
+ * `npx playwright-core install chromium` installed.
+ */
+import assert from 'node:assert/strict';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { chromium, type Browser, type Page } from 'playwright-core';
+import { findCoordinator, openDashboard } from '../../src/cli/dashboard.ts';
+import { defaultHostConnector } from '../../src/coordinator/hosts.ts';
+import { startCoordinator, type RunningCoordinator } from '../../src/coordinator/main.ts';
+import { fakeAdapters, type FakeAgentControl } from '../coordinator/fake-adapter.ts';
+
+const SRC = fileURLToPath(new URL('../../src', import.meta.url));
+const WEB = fileURLToPath(new URL('../../dist/web', import.meta.url));
+const root = mkdtempSync(path.join(tmpdir(), 'ah-ui-'));
+const paths = { state: path.join(root, 'state'), runtime: path.join(root, 'run'), config: path.join(root, 'config') };
+const work = realpathSync.native(mkdtempSync(path.join(root, 'cwd-')));
+const hostPids = new Set<number>();
+
+let browser: Browser;
+let coordinator: RunningCoordinator;
+let control: FakeAgentControl;
+
+before(async () => {
+  assert.ok(existsSync(path.join(WEB, 'index.html')), 'build the dashboard first: npm run build');
+  const fake = fakeAdapters();
+  control = fake.control;
+  control.hooks = true;
+  const connect = defaultHostConnector(paths, { version: '0.0.0', log: () => {}, distRoot: SRC });
+  coordinator = await startCoordinator(paths, {
+    version: '0.0.0',
+    log: () => {},
+    flags: { bind: { port: 0 } },
+    adapters: fake.adapters,
+    hostConnector: async (o) => {
+      const host = await connect(o);
+      hostPids.add(host.info.pid);
+      return host;
+    },
+  });
+  const executablePath = process.env['AGENT_HANGAR_CHROMIUM'];
+  browser = await chromium.launch(executablePath !== undefined && executablePath !== '' ? { executablePath } : {});
+});
+
+after(async () => {
+  await browser?.close();
+  await coordinator?.close();
+  for (const pid of hostPids) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // Gone already.
+    }
+  }
+  const unlock = (dir: string) => {
+    chmodSync(dir, 0o755);
+    for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) unlock(path.join(dir, e.name));
+  };
+  unlock(root);
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+});
+
+/** Records CSP violations and page errors from the first script on. */
+async function watch(page: Page): Promise<{ violations: () => Promise<string[]>; errors: string[] }> {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+  await page.addInitScript(() => {
+    const w = window as unknown as { __violations: string[] };
+    w.__violations = [];
+    document.addEventListener('securitypolicyviolation', (e: SecurityPolicyViolationEvent) => w.__violations.push(`${e.violatedDirective}: ${e.blockedURI || e.sample}`));
+  });
+  return { violations: () => page.evaluate(() => (window as unknown as { __violations: string[] }).__violations), errors };
+}
+
+const terminalText = (page: Page) => page.locator('[data-testid="terminal"] .xterm-rows').innerText();
+
+describe('dashboard (browser)', () => {
+  it('signs in with a launch code, runs a session end to end and stays inside its CSP', async () => {
+    const found = await findCoordinator(paths);
+    const link = await openDashboard(paths, found!, { print: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const { violations, errors } = await watch(page);
+
+    const response = await page.goto(link.codeUrl!);
+    const csp = response?.headers()['content-security-policy'] ?? '';
+    assert.match(csp, /script-src 'self';/);
+    assert.match(csp, /style-src 'self' 'nonce-[A-Za-z0-9+/=]+'/);
+    assert.ok(!csp.includes('unsafe-inline') && !csp.includes('unsafe-eval'));
+
+    // Signed in; the spent code is gone from the address bar.
+    await page.getByRole('button', { name: 'New session' }).waitFor();
+    assert.equal(new URL(page.url()).hash, '');
+
+    await page.getByRole('button', { name: 'New session' }).click();
+    await page.getByLabel('Folder (absolute path)').fill(work);
+    await page.getByLabel('Name (optional)').fill('ui-test');
+    await page.getByRole('button', { name: 'Start' }).click();
+    await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+
+    // xterm.js's own <style> elements carry the page's nonce, so the CSP lets them apply.
+    const styles = await page.evaluate(() => [...document.querySelectorAll('style')].map((s) => s.nonce !== ''));
+    assert.ok(styles.length >= 2 && styles.every(Boolean), `xterm.js styles have the nonce: ${JSON.stringify(styles)}`);
+
+    // The agent's hooks reach the inbox: a permission request, then a finished turn for review.
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.type('permission');
+    await page.keyboard.press('Enter');
+    const inbox = page.getByRole('complementary', { name: 'Inbox' });
+    await inbox.getByText('Fake agent needs your permission to use Bash').waitFor();
+    await page.getByRole('navigation').or(page.getByRole('complementary', { name: 'Sessions' })).getByText('Needs you').waitFor();
+    await page.keyboard.type('stop');
+    await page.keyboard.press('Enter');
+    await inbox.getByRole('button', { name: 'Done' }).waitFor();
+    assert.equal(await inbox.getByText('Fake agent needs your permission to use Bash').count(), 0, 'the turn ended, so the permission is superseded');
+    await inbox.getByRole('button', { name: 'Done' }).click();
+    await inbox.getByText('No finished turns.').waitFor();
+    assert.match(await terminalText(page), /got permission[\s\S]*got stop/);
+    if (process.env['AGENT_HANGAR_SCREENSHOT'] !== undefined) await page.screenshot({ path: process.env['AGENT_HANGAR_SCREENSHOT'] });
+
+    // A reload keeps the credential (this tab's sessionStorage) and replays the terminal.
+    await page.reload();
+    await page.getByRole('button', { name: /ui-test/ }).click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got stop'));
+
+    // A second tab of the dashboard gets the credential from this one (BroadcastChannel), not from a URL.
+    const second = await context.newPage();
+    await second.goto(new URL('/', link.codeUrl!).href);
+    await second.getByRole('button', { name: /ui-test/ }).waitFor();
+    await second.close();
+
+    // A different browser profile has no credential.
+    const stranger = await (await browser.newContext()).newPage();
+    await stranger.goto(new URL('/', link.codeUrl!).href);
+    await stranger.getByText('This tab is not signed in').waitFor();
+
+    assert.deepEqual(await violations(), [], 'no CSP violations');
+    assert.deepEqual(errors, [], 'no page errors');
+    await context.close();
+  });
+});

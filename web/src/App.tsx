@@ -1,0 +1,243 @@
+/**
+ * The v0.1 dashboard, minimal (step 5): sessions by project group with their attention, a launcher, the
+ * terminal, the inbox and Ready for review. State comes from GET /api/state, refreshed on every event (2.5).
+ * Status is always written out, never colour only; amber is used only for "needs you".
+ */
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { InboxItem } from '../../src/protocol/inbox.ts';
+import type { SessionView } from '../../src/protocol/session.ts';
+import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
+import { Terminal } from './Terminal.tsx';
+
+const ATTENTION_LABEL: Record<SessionView['attention'], string> = {
+  'needs-you': 'Needs you',
+  review: 'Ready for review',
+  error: 'Error',
+  running: 'Working',
+  idle: 'Idle',
+  unknown: 'Unknown',
+};
+
+const STATUS_LABEL: Record<SessionView['status'], string> = {
+  starting: 'Starting',
+  running: 'Running',
+  exited: 'Exited',
+  crashed: 'Crashed',
+  lost: 'Lost',
+};
+
+function statusText(session: SessionView): string {
+  return session.status === 'running' ? ATTENTION_LABEL[session.attention] : STATUS_LABEL[session.status];
+}
+
+type Phase = 'signing-in' | 'signed-out' | 'ready';
+
+export function App() {
+  const [phase, setPhase] = useState<Phase>('signing-in');
+  const [state, setState] = useState<DashboardState | undefined>();
+  const [selected, setSelected] = useState<string | undefined>();
+  const [error, setError] = useState<string | undefined>();
+  const [launching, setLaunching] = useState(false);
+
+  const refresh = useCallback(async () => {
+    try {
+      setState(await api<DashboardState>('GET', '/api/state'));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) setPhase('signed-out');
+    }
+  }, []);
+
+  useEffect(() => {
+    void signIn().then((ok) => setPhase(ok ? 'ready' : 'signed-out'));
+  }, []);
+
+  useEffect(() => {
+    if (phase !== 'ready') return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = followEvents(
+      () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => void refresh(), 50);
+      },
+      () => setPhase('signed-out'),
+    );
+    void refresh();
+    return () => {
+      clearTimeout(timer);
+      stop();
+    };
+  }, [phase, refresh]);
+
+  const run = useCallback(
+    async (fn: () => Promise<unknown>) => {
+      setError(undefined);
+      try {
+        await fn();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+      await refresh();
+    },
+    [refresh],
+  );
+
+  const sessions = useMemo(() => new Map((state?.sessions ?? []).map((s) => [s.id, s])), [state]);
+  const current = selected === undefined ? undefined : sessions.get(selected);
+
+  const select = (id: string) => {
+    setSelected(id);
+    // Looking at a session accepts its finished turn (6.1).
+    if (sessions.get(id)?.attention === 'review') void run(() => api('POST', `/api/sessions/${id}/acknowledge`, {}));
+  };
+
+  if (phase === 'signing-in') return <main className="center">Signing in…</main>;
+  if (phase === 'signed-out') {
+    return (
+      <main className="center">
+        <h1>Agent Hangar</h1>
+        <p>
+          This tab is not signed in. Run <code>agent-hangar open</code> in a terminal to open the dashboard.
+        </p>
+      </main>
+    );
+  }
+
+  return (
+    <div className="app">
+      <aside className="sidebar" aria-label="Sessions">
+        <div className="sidebar-head">
+          <h1>Agent Hangar</h1>
+          <button type="button" onClick={() => setLaunching(true)}>
+            New session
+          </button>
+        </div>
+        {state?.host.connected === false && <p className="note">The session host is not running yet; it starts with the first session.</p>}
+        {(state?.warnings ?? []).map((w) => (
+          <p className="note" key={w.file}>
+            {w.file} could not be restored ({w.reason}){w.backup !== undefined && `; a copy is at ${w.backup}`}.
+          </p>
+        ))}
+        {(state?.sidebar ?? []).map((group) => (
+          <section key={group.id} className="group" aria-label={group.name}>
+            <h2>{group.name}</h2>
+            <ul>
+              {group.sessionIds.map((id) => {
+                const s = sessions.get(id);
+                if (s === undefined) return null;
+                return (
+                  <li key={id}>
+                    <button type="button" className={`session${id === selected ? ' selected' : ''}`} aria-current={id === selected} onClick={() => select(id)}>
+                      <span className="session-name">{s.name}</span>
+                      <span className={`badge attention-${s.status === 'running' ? s.attention : s.status}`}>{statusText(s)}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        ))}
+        {state?.sessions.length === 0 && <p className="note">No sessions yet.</p>}
+      </aside>
+
+      <main className="main">
+        {error !== undefined && (
+          <div className="error" role="alert">
+            {error} <button type="button" onClick={() => setError(undefined)}>Dismiss</button>
+          </div>
+        )}
+        {launching && <Launcher onCancel={() => setLaunching(false)} onLaunch={(body) => run(async () => {
+          const res = await api<{ session: SessionView }>('POST', '/api/sessions', body);
+          setLaunching(false);
+          setSelected(res.session.id);
+        })} />}
+        {current === undefined ? (
+          <div className="center">
+            <p>{state?.sessions.length ? 'Select a session.' : 'Start a session with New session.'}</p>
+          </div>
+        ) : (
+          <>
+            <header className="session-head">
+              <div>
+                <h2>{current.name}</h2>
+                <p className="cwd">{current.cwd}</p>
+              </div>
+              <span className="badge">{statusText(current)}</span>
+              {current.status === 'running' && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/stop`, {}))}>Stop</button>}
+              {current.resumable && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/resume`, {}))}>Resume</button>}
+              {current.status !== 'running' && current.status !== 'starting' && (
+                <button type="button" onClick={() => void run(async () => {
+                  await api('DELETE', `/api/sessions/${current.id}`);
+                  setSelected(undefined);
+                })}>Close &amp; remove</button>
+              )}
+            </header>
+            {current.status === 'running' || current.status === 'starting' ? <Terminal key={current.id} sessionId={current.id} /> : <div className="center">This session is not running{current.exitCode !== null && ` (exit code ${current.exitCode})`}.</div>}
+          </>
+        )}
+      </main>
+
+      <aside className="inbox" aria-label="Inbox">
+        <h2>Inbox</h2>
+        <ItemList items={state?.inbox ?? []} sessions={sessions} empty="Nothing needs you." onOpen={select} onResolve={(item) => run(() => api('POST', `/api/inbox/${item.id}/resolve`, { outcome: 'dismissed' }))} action="Dismiss" />
+        <h2>Ready for review</h2>
+        <ItemList items={state?.review ?? []} sessions={sessions} empty="No finished turns." onOpen={select} onResolve={(item) => run(() => api('POST', `/api/inbox/${item.id}/resolve`, { outcome: 'accepted' }))} action="Done" />
+      </aside>
+    </div>
+  );
+}
+
+function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView>; empty: string; action: string; onOpen: (id: string) => void; onResolve: (item: InboxItem) => void }) {
+  if (props.items.length === 0) return <p className="note">{props.empty}</p>;
+  return (
+    <ul className="items">
+      {props.items.map((item) => (
+        <li key={item.id} className={`item item-${item.kind}`}>
+          <button type="button" className="item-open" onClick={() => props.onOpen(item.sessionId)}>
+            <span className="item-title">{item.title}</span>
+            <span className="item-session">{props.sessions.get(item.sessionId)?.name ?? 'removed session'}</span>
+          </button>
+          <button type="button" onClick={() => props.onResolve(item)}>
+            {props.action}
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Launcher(props: { onCancel: () => void; onLaunch: (body: { kind: 'claude'; cwd: string; name?: string }) => void }) {
+  const [cwd, setCwd] = useState('');
+  const [name, setName] = useState('');
+  return (
+    <form
+      className="launcher"
+      aria-label="New session"
+      onSubmit={(e) => {
+        e.preventDefault();
+        props.onLaunch({ kind: 'claude', cwd: cwd.trim(), ...(name.trim() !== '' && { name: name.trim() }) });
+      }}
+    >
+      <h2>New session</h2>
+      <label>
+        Agent
+        <select value="claude" disabled>
+          <option value="claude">Claude Code</option>
+        </select>
+      </label>
+      <label>
+        Folder (absolute path)
+        <input value={cwd} onChange={(e) => setCwd(e.target.value)} required autoFocus spellCheck={false} placeholder="/home/you/project" />
+      </label>
+      <label>
+        Name (optional)
+        <input value={name} onChange={(e) => setName(e.target.value)} />
+      </label>
+      <div className="row">
+        <button type="submit">Start</button>
+        <button type="button" onClick={props.onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
