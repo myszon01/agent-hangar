@@ -4,6 +4,7 @@
  * Status is always written out, never colour only; amber is used only for "needs you".
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { nextLaunchToken } from './launch-token.ts';
 import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { AgentInfo } from '../../src/protocol/api.ts';
 import { MODEL_RULE, isAgentKind, isModelName, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
@@ -55,7 +56,19 @@ export function crashTip(session: Pick<SessionView, 'exitCode' | 'exitSignal'>):
 }
 
 /** What an ended session's run did, and what can be done now (the mocks' state cards). */
-function StateCard({ session, noResumeReason, onRun }: { session: SessionView; noResumeReason: string | undefined; onRun: (action: 'resume' | 'restart') => void }) {
+function StateCard({ session, noResumeReason, onRun }: { session: SessionView; noResumeReason: string | undefined; onRun: (action: 'resume' | 'restart') => Promise<void> }) {
+  // One start at a time: a double-click sends one request (the ref, before React re-renders), and the buttons say so.
+  const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false);
+  const start = (action: 'resume' | 'restart') => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    void onRun(action).finally(() => {
+      inFlight.current = false;
+      setBusy(false);
+    });
+  };
   const [log, setLog] = useState<{ text: string; bytes: number; fromStart: boolean; limitBytes: number } | null | 'loading'>();
   const crashed = session.status === 'crashed';
   const lost = session.status === 'lost';
@@ -81,8 +94,8 @@ function StateCard({ session, noResumeReason, onRun }: { session: SessionView; n
           : (noResumeReason ?? "Nothing to resume: the agent hadn't reported a conversation.")}
       </p>
       <div className="actions">
-        {session.resumable && <button type="button" className="primary" onClick={() => onRun('resume')}>Resume</button>}
-        <button type="button" className={session.resumable ? undefined : 'primary'} onClick={() => onRun('restart')}>Restart fresh</button>
+        {session.resumable && <button type="button" className="primary" disabled={busy} onClick={() => start('resume')}>Resume</button>}
+        <button type="button" className={session.resumable ? undefined : 'primary'} disabled={busy} onClick={() => start('restart')}>Restart fresh</button>
         {!lost && <button type="button" onClick={() => void openLog()} aria-expanded={log !== undefined}>Open full log</button>}
       </div>
       {tip !== undefined && <p className="note">Tip from Hangar: {tip}</p>}
@@ -386,9 +399,11 @@ export function App() {
               <StateCard
                 session={current}
                 noResumeReason={agents?.find((a) => a.kind === current.kind)?.noResumeReason}
-                onRun={(action) => void run(async () => {
+                onRun={(action) => run(async () => {
                   const started = api<{ launchToken?: string }>('POST', `/api/sessions/${current.id}/${action}`, {});
-                  launchedHere.current.set(current.id, started.then((r) => r.launchToken, () => undefined));
+                  // A failed start (a second click, a 409) never replaces a token still on its way for this tab.
+                  const before = launchedHere.current.get(current.id);
+                  launchedHere.current.set(current.id, nextLaunchToken(before, started));
                   await started;
                 })}
               />

@@ -282,8 +282,21 @@ describe('dashboard (browser)', () => {
       await page.keyboard.press('Escape');
       await log.waitFor({ state: 'detached' });
 
-      await card.getByRole('button', { name: 'Restart fresh' }).click();
+      // A double-click starts one run, and this tab keeps its launch token: its terminal sends it.
+      const restarts: string[] = [];
+      page.on('request', (r) => {
+        if (r.method() === 'POST' && r.url().endsWith('/restart')) restarts.push(r.url());
+      });
+      const sentLaunch = new Promise<boolean>((resolve) => {
+        page.on('websocket', (ws) => ws.on('framesent', (f) => {
+          const text = typeof f.payload === 'string' ? f.payload : '';
+          if (text.includes('"type":"auth"')) resolve(/"launch":"[A-Za-z0-9_-]{43}"/.test(text));
+        }));
+      });
+      await card.getByRole('button', { name: 'Restart fresh' }).dblclick();
       await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      assert.equal(await sentLaunch, true, 'the terminal sent the launch token');
+      assert.equal(restarts.length, 1, 'one start for a double-click');
       await page.getByTestId('terminal-footer').filter({ hasText: /^Typing on here/ }).waitFor();
       await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
       assert.equal(await card.count(), 0, 'running again: no card');

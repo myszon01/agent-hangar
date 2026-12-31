@@ -266,6 +266,37 @@ describe('sessions: launch, stop, resume, remove', () => {
     }
   });
 
+  it('the full log is never served while a run is starting or running, not even the previous run\'s', async () => {
+    const h = await harness();
+    try {
+      h.control.extra = ['--exit', '3'];
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(async () => (await statusOf(h, s.id)) === 'crashed');
+      await eventually(async () => (await h.api('GET', `/api/sessions/${s.id}/log`)).body['log'] !== null);
+      h.control.extra = [];
+      // Polling all through the restart: a log served between two reads that both say the new run is up is wrong.
+      let polling = true;
+      const seen: string[] = [];
+      const up = (status: unknown) => status === 'running' || status === 'starting';
+      const poll = (async () => {
+        while (polling) {
+          const before = await statusOf(h, s.id);
+          const log = (await h.api('GET', `/api/sessions/${s.id}/log`)).body['log'];
+          const after = await statusOf(h, s.id);
+          if (log !== null && up(before) && up(after)) seen.push(`log while ${before}/${after}`);
+        }
+      })();
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/restart`, {})).status, 200);
+      await eventually(async () => (await statusOf(h, s.id)) === 'running');
+      await new Promise((r) => setTimeout(r, 1000));
+      polling = false;
+      await poll;
+      assert.deepEqual(seen, []);
+    } finally {
+      await h.close();
+    }
+  });
+
   it('an exit that reaches the coordinator before the spawn reply is applied once the spawn claims it', async () => {
     // The host can send the spawn reply and an immediate exit in one socket read; the exit is then handled before
     // the spawn's await resumes. Holding the reply until after the agent has exited makes that order certain.
