@@ -522,10 +522,10 @@ describe('dashboard (browser)', () => {
     }
   });
 
-  it('groups: three quick Alt+↓ on a row move it three groups down, with focus on it and three announcements', async () => {
+  it('groups: quick Alt+↓ presses on a row (key repeat speed) each move it a group, with focus on it and an announcement each', async () => {
     const dir = realpathSync.native(mkdtempSync(path.join(root, 'quick-')));
     const s = await coordinator.sessions.launch({ kind: 'claude', cwd: dir, name: 'quick-one', cols: 80, rows: 24 });
-    const ids = ['g_01JH00000000000000000QK001', 'g_01JH00000000000000000QK002', 'g_01JH00000000000000000QK003', 'g_01JH00000000000000000QK004'];
+    const ids = ['g_01JH00000000000000000QK001', 'g_01JH00000000000000000QK002', 'g_01JH00000000000000000QK003', 'g_01JH00000000000000000QK004', 'g_01JH00000000000000000QK005', 'g_01JH00000000000000000QK006'];
     coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: ids.map((id, i) => ({ id, name: `Q${i + 1}` })), collapsedBuckets: [] });
     coordinator.sessions.patch(s.id, { groupId: ids[0]! });
     const context = await browser.newContext();
@@ -547,14 +547,30 @@ describe('dashboard (browser)', () => {
         const status = document.querySelector('.sidebar [role="status"]')!;
         new MutationObserver(() => (window as unknown as { __said: (t: string) => void }).__said(status.textContent ?? '')).observe(status, { childList: true, characterData: true, subtree: true });
       });
-      await page.keyboard.press('Alt+ArrowDown');
-      await page.keyboard.press('Alt+ArrowDown');
-      await page.keyboard.press('Alt+ArrowDown');
-      await inGroup('Q4').waitFor();
-      await page.waitForFunction(() => document.activeElement?.closest('[data-group]')?.getAttribute('aria-label') === 'Q4');
-      assert.equal(coordinator.sessions.views().find((v) => v.id === s.id)?.groupId, ids[3]);
-      await new Promise((r) => setTimeout(r, 300));
-      assert.deepEqual(announced.map((t) => t.trim()).filter((t) => t !== ''), ['Moved quick-one to Q2.', 'Moved quick-one to Q3.', 'Moved quick-one to Q4.']);
+      // Five presses with nothing between them, then five back; each burst is pressed while the moves of the one
+      // before may still be on their way.
+      const burst = async (key: string, to: string, expected: string[]) => {
+        announced.length = 0;
+        for (let i = 0; i < 5; i++) await page.keyboard.press(key, { delay: 0 });
+        await inGroup(to).waitFor();
+        await page.waitForFunction((name) => document.activeElement?.closest('[data-group]')?.getAttribute('aria-label') === name, to);
+        await new Promise((r) => setTimeout(r, 400));
+        assert.deepEqual(announced.map((t) => t.trim()).filter((t) => t !== ''), expected);
+      };
+      await burst('Alt+ArrowDown', 'Q6', ['Q2', 'Q3', 'Q4', 'Q5', 'Q6'].map((g) => `Moved quick-one to ${g}.`));
+      assert.equal(coordinator.sessions.views().find((v) => v.id === s.id)?.groupId, ids[5]);
+      await page.unroute('**/api/state');
+      await burst('Alt+ArrowUp', 'Q1', ['Q5', 'Q4', 'Q3', 'Q2', 'Q1'].map((g) => `Moved quick-one to ${g}.`));
+      assert.equal(coordinator.sessions.views().find((v) => v.id === s.id)?.groupId, ids[0]);
+      // Five keydowns in the same tick, as a stuck key's repeat can deliver them: each still moves one group.
+      announced.length = 0;
+      await page.evaluate(() => {
+        for (let i = 0; i < 5; i++) document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await inGroup('Q6').waitFor();
+      await page.waitForFunction(() => document.activeElement?.closest('[data-group]')?.getAttribute('aria-label') === 'Q6');
+      await new Promise((r) => setTimeout(r, 400));
+      assert.deepEqual(announced.map((t) => t.trim()).filter((t) => t !== ''), ['Q2', 'Q3', 'Q4', 'Q5', 'Q6'].map((g) => `Moved quick-one to ${g}.`));
     } finally {
       await context.close();
       await coordinator.sessions.stop(s.id).catch(() => {});

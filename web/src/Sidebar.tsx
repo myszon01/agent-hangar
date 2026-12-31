@@ -248,41 +248,87 @@ export function Sidebar(props: {
     return step;
   };
 
-  // Session moves run one at a time too, each from where this tab last put the session: three quick Alt+↓
-  // presses are three steps, even before the list has refreshed after the first.
+  // Session moves run one at a time too. Each one's target is worked out when it is asked for, from where this
+  // tab has already sent the session (`sent`), and recorded there at once: five Alt+↓ at key-repeat speed are
+  // five steps, even before the list or the coordinator has caught up with the first.
   const moves = useRef<Promise<unknown>>(Promise.resolve());
-  const placed = useRef(new Map<string, string>());
-  for (const [id, groupId] of placed.current) if (sessions.get(id)?.groupId === groupId) placed.current.delete(id);
-  const groupOf = (s: SessionView) => placed.current.get(s.id) ?? s.groupId;
+  const sent = useRef(new Map<string, { groupId: string; inFlight: number }>());
+  for (const [id, p] of sent.current) if (p.inFlight === 0 && sessions.get(id)?.groupId === p.groupId) sent.current.delete(id);
   const current = useRef(sessions);
   current.current = sessions;
+  const groupOf = (s: SessionView) => sent.current.get(s.id)?.groupId ?? s.groupId;
+  // The row a keyboard move is following: it is re-created in each group it passes through, and a key pressed
+  // in between (focus briefly on the page) still moves it.
+  const keyRow = useRef<string | undefined>(undefined);
 
-  /** Moves a session to `groupId`, or (a function) to where it says from the session's current group; `name` is
-   * for a group made just now, which this render's list doesn't have yet. */
-  const moveSession = (id: string, to: string | ((s: SessionView, from: string) => string | undefined), name?: string): Promise<void> => {
+  /** Moves a session to `groupId`; `name` is for a group made just now, which this render's list doesn't have yet. */
+  const moveSession = (id: string, groupId: string, name?: string): Promise<void> => {
+    const s = current.current.get(id);
+    if (s === undefined || groupId === groupOf(s)) return Promise.resolve();
+    const entry = sent.current.get(id) ?? { groupId, inFlight: 0 };
+    entry.groupId = groupId;
+    entry.inFlight++;
+    sent.current.set(id, entry);
+    const where = name ?? nameOf(groupId);
     const step = moves.current.then(async () => {
-      const s = current.current.get(id);
-      if (s === undefined) return;
-      const from = groupOf(s);
-      const groupId = typeof to === 'string' ? to : to(s, from);
-      if (groupId === undefined || groupId === from) return;
       setNote(undefined);
-      refocus.current = `[data-group="${CSS.escape(groupId)}"] [data-session="${CSS.escape(id)}"]`;
-      const where = name ?? nameOf(groupId);
       let moved = false;
       try {
         await api('PATCH', `/api/sessions/${id}`, { groupId: groupId === s.bucketId ? null : groupId });
-        placed.current.set(id, groupId);
         moved = true;
       } catch (e) {
+        // What the coordinator has is right again; later steps already queued go from where they were sent.
+        if (entry.groupId === groupId) sent.current.delete(id);
         setNote(e instanceof ApiError && e.code === 'unknown_group' ? `${where} no longer exists; the list now shows the current groups.` : e instanceof Error ? e.message : String(e));
+      } finally {
+        entry.inFlight--;
       }
+      if (keyRow.current !== id) refocus.current = `[data-group="${CSS.escape(groupId)}"] [data-session="${CSS.escape(id)}"]`;
       await props.onChanged();
       if (moved) say(`Moved ${s.name} to ${where}.`);
     });
     moves.current = step.catch(() => {});
     return step;
   };
+
+  /** Alt+↑/↓ on a row: the next group up or down from where the session has been sent. */
+  const keyMove = (id: string, up: boolean) => {
+    const s = current.current.get(id);
+    if (s === undefined) return;
+    const from = groupOf(s);
+    const target = stepMoveTarget({ id: s.id, bucketKey: s.bucketId.slice(5), ...(from !== s.bucketId && { groupId: from }), createdAt: s.createdAt }, latest.current, up ? -1 : 1);
+    if (target === undefined) return say(`${s.name} is already in the ${up ? 'first' : 'last'} group it can go to.`);
+    keyRow.current = id;
+    void moveSession(id, target).then(() => {
+      if (sent.current.get(id)?.inFlight === 0 || !sent.current.has(id)) {
+        refocus.current = `[data-session="${CSS.escape(id)}"]`;
+        keyRow.current = undefined;
+      }
+    });
+  };
+  const keyMoveRef = useRef(keyMove);
+  keyMoveRef.current = keyMove;
+  useEffect(() => {
+    // On the document, so a press is never lost while the row is being re-created in its next group.
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+      const active = document.activeElement;
+      const row = active instanceof HTMLElement && root.current?.contains(active) ? active.closest<HTMLElement>('[data-session]') : null;
+      const id = row !== null ? row.dataset['session'] : active === document.body || active === null ? keyRow.current : undefined;
+      if (id === undefined) return;
+      e.preventDefault();
+      keyMoveRef.current(id, e.key === 'ArrowUp');
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
+  // While a keyboard move is under way, focus stays on the row wherever the list shows it now.
+  useEffect(() => {
+    const id = keyRow.current;
+    if (id === undefined) return;
+    const el = root.current?.querySelector<HTMLElement>(`[data-session="${CSS.escape(id)}"]`);
+    if (el !== null && el !== undefined && document.activeElement !== el && (document.activeElement === document.body || root.current?.contains(document.activeElement))) el.focus();
+  });
 
   const create = async (name: string) => {
     const moving = creating?.moving;
@@ -589,16 +635,6 @@ export function Sidebar(props: {
                         }}
                         title="Alt+↑/↓ moves it to the group above or below (from the terminal, Shift+F6 comes back here)"
                         onClick={() => props.onSelect(s.id)}
-                        onKeyDown={(e) => {
-                          if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
-                          e.preventDefault();
-                          const up = e.key === 'ArrowUp';
-                          void moveSession(s.id, (current, from) => {
-                            const target = stepMoveTarget({ id: current.id, bucketKey: current.bucketId.slice(5), ...(from !== current.bucketId && { groupId: from }), createdAt: current.createdAt }, latest.current, up ? -1 : 1);
-                            if (target === undefined) say(`${current.name} is already in the ${up ? 'first' : 'last'} group it can go to.`);
-                            return target;
-                          });
-                        }}
                       >
                         <span className={`session-name${[...s.name].length <= 8 ? ' short' : ''}`}>{s.name}</span>
                         <span className="agent-tag">{AGENT_TAG[s.kind]}</span>

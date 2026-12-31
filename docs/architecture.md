@@ -129,8 +129,10 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   the moved row. Edits from one tab run one at a time on the model the last one saved, so only another window's
   change makes one stale: the tab then says so (until the person acts), drops the edits still queued behind
   it, shows the current groups and leaves them as they are; a name being saved reopens with what was typed.
-  Session moves also run one at a time, each from where the last one put the session, so three quick Alt+↓
-  presses move it three groups even before the list has caught up.
+  Session moves also run one at a time; each one's target is worked out when the key is pressed, from where the
+  tab has already sent the session, so Alt+↓ at key-repeat speed moves one group per press even before the list
+  or the coordinator has caught up. The keys are handled on the page, so a press while the row is being
+  re-created in its next group still counts.
   After a refusal, edits are refused until the tab shows the reloaded groups, so nothing pressed meanwhile is
   saved on groups the person hasn't seen. In the 260px sidebar a name keeps its first 8 or so characters (all
   of a short one); the summary or status is cut first, its icon leading and its full text in the tooltip.
