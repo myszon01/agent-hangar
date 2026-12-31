@@ -108,7 +108,7 @@ describe('dashboard (browser)', () => {
     const found = await findCoordinator(paths);
     const link = await openDashboard(paths, found!, { print: true });
     const context = await browser.newContext();
-    const page = await context.newPage();
+    let page = await context.newPage();
     const { violations, errors } = await watch(page);
 
     const response = await page.goto(link.codeUrl!);
@@ -163,6 +163,17 @@ describe('dashboard (browser)', () => {
     await second.getByRole('button', { name: /ui-test/ }).waitFor();
     await second.close();
 
+    // try-it step 6: every tab closed, then a sign-in link (`agent-hangar open`) in a new tab of the same browser
+    // shows the same session, still selected.
+    const firstViolations = await violations();
+    await page.close();
+    const reopened = await context.newPage();
+    const watched = await watch(reopened);
+    await reopened.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
+    await reopened.locator('.session-head').getByText('ui-test').waitFor();
+    await reopened.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got stop'));
+    page = reopened;
+
     // The keyboard is never trapped: F6 leaves the terminal for the session's buttons.
     await page.locator('[data-testid="terminal"]').click();
     await page.keyboard.press('F6');
@@ -186,8 +197,8 @@ describe('dashboard (browser)', () => {
     await page.getByRole('group', { name: 'Confirm removal' }).getByRole('button', { name: 'Keep' }).click();
     await page.getByRole('button', { name: /ui-test/ }).waitFor();
 
-    assert.deepEqual(await violations(), [], 'no CSP violations');
-    assert.deepEqual(errors, [], 'no page errors');
+    assert.deepEqual([...firstViolations, ...(await watched.violations())], [], 'no CSP violations');
+    assert.deepEqual([...errors, ...watched.errors], [], 'no page errors');
     await context.close();
   });
 

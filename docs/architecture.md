@@ -1343,7 +1343,7 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Install from a git URL (`npm install -g git+https://…#<sha>`) fails in npm's git-dependency prepare step (ENOTDIR), leaving a dangling global link (client acceptance B). Unsupported until then; try-it says so. Look at `prepack` and `files` first | 10 (packaging) |
 | A "Lost connection to Hangar" banner | Done in 5 (a minimal one when the event stream drops; reconnecting with resync is 6) |
 | **Restart fresh** for a crashed session (a new conversation in the same folder, [4.3](#43-close-stop-resume)) | 8 (Resume is in 5) |
-| **Hide from sidebar** for ended sessions | 8 |
+| **Hide from sidebar** (a running session too: it keeps running, only the sidebar row goes; section 4.3) | 8 |
 | The crash screen's reassurance line ("The worktree and conversation are safe…", with the last step saved) | 8, with Restart fresh; worded only from what Hangar knows (its folder and the stored conversation), never from the agent's own output |
 
 ### Follow-ups from the design review (2026-12-30)

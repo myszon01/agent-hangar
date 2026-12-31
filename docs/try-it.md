@@ -117,7 +117,9 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
 5. **Deny one**: ask `Delete hello.txt`. When the permission prompt appears, choose no in the terminal. You should
    see the Inbox item appear, then clear when the turn ends.
 6. **Close and reopen the tab**: close the dashboard tab, then run `agent-hangar open` in a second terminal. You
-   should see the same session, still running and still selected, with its terminal history replayed. (Closing
+   should see the same session, still running and still selected, with its terminal history replayed. The selection
+   is kept per browser and address: if `agent-hangar open` opens a different browser (or profile) than the one you
+   used, or Hangar is on another port, you see **Select a session** and pick it again. (Closing
    every dashboard tab signs you out on purpose: `agent-hangar open` signs you back in. With
    `agent-hangar open --print`, paste the link into any tab, including one that says it is not signed in.)
 7. **Stop it**: select the session and click **Stop**. It shows **■ Exited**, and its last output stays on screen
