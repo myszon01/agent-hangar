@@ -731,6 +731,32 @@ describe('sessions: hooks and the inbox', () => {
     }
   });
 
+  it('a bell in a session nobody watches is a fallback item: one at a time, and gone with the next prompt', async () => {
+    const h = await harness();
+    try {
+      h.control.hooks = true;
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(async () => sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention === 'idle');
+      await h.coordinator.sessions.flush();
+      const host = h.coordinator.hosts.current!;
+      const type = (word: string) => host.client.write(hostIdOf(h.paths, s.id), `${word}\r`);
+      const open = async () => (await h.api('GET', '/api/inbox')).body['inbox'] as Item[];
+      await type('bell');
+      const [item] = await eventually(async () => ((await open()).length === 1 ? open() : undefined));
+      assert.deepEqual([item!.kind, item!.title, item!.confidence], ['question', 'The agent rang the terminal bell', 'fallback']);
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'needs-you');
+      await new Promise((r) => setTimeout(r, 1100));
+      await type('bell');
+      await type('size');
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual((await open()).map((i) => i.id), [item!.id], 'a second bell adds nothing');
+      await type('prompt');
+      await eventually(async () => (await open()).length === 0);
+    } finally {
+      await h.close();
+    }
+  });
+
   it('the hook route takes only the session\'s own token, never a browser request, and only valid bodies', async () => {
     const h = await harness();
     try {
@@ -1231,8 +1257,8 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
   const kinds: { kind: string; model: string; waits: string[]; answer?: string; spends: boolean; skip?: boolean }[] = [
     // Claude Code's hook commands run through a POSIX shell (Git Bash on Windows, not on every machine).
     { kind: 'claude', model: 'opus', waits: ['permission', 'idle'], spends: false, skip: process.platform === 'win32' },
-    // Codex: finished turns only until step 7b.
-    { kind: 'codex', model: 'gpt-5-codex', waits: [], spends: false },
+    // Codex: an approval request comes from its terminal (OSC 9, section 6.7), answered there: it lasts the turn.
+    { kind: 'codex', model: 'gpt-5-codex', waits: ['permission'], answer: 'stop', spends: false },
     { kind: 'opencode', model: 'anthropic/claude-sonnet-4-5', waits: ['permission'], answer: 'allow', spends: true },
     { kind: 'pi', model: 'anthropic/claude-sonnet-4-5:high', waits: ['question'], answer: 'answer', spends: true },
   ];
@@ -1296,11 +1322,18 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
         for (const wait of k.waits) {
           await type(wait);
           const items = await eventually(async () => ((await inbox()).inbox.length === 1 ? (await inbox()).inbox : undefined));
+          if (k.kind === 'codex') {
+            // Seen with no viewer attached: the coordinator watches every running session's output.
+            assert.deepEqual([items[0]!.kind, items[0]!.title], ['question', 'Approval requested: npm test']);
+            assert.equal(await attention(), 'needs-you');
+            break; // answered in the terminal; the turn's end ('stop', below) resolves it
+          }
           assert.equal(items[0]!.kind, wait === 'idle' ? 'question' : wait);
           await type(k.answer ?? 'prompt');
           await eventually(async () => (await inbox()).inbox.length === 0 && (await attention()) === 'running');
         }
         await type('stop');
+        if (k.kind === 'codex') await eventually(async () => (await inbox()).inbox.length === 0);
         const review = await eventually(async () => ((await inbox()).review.length === 1 ? (await inbox()).review : undefined));
         if (k.kind === 'codex') assert.equal(review[0]!.detail?.text, 'Fake Codex finished.', 'the last message is on the review item');
         if (k.kind === 'opencode' || k.kind === 'pi') {

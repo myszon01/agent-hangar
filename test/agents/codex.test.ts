@@ -13,11 +13,12 @@ const UUID = '0194a3b2-7c1d-7e2f-8a3b-4c5d6e7f8091';
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/codex-0.180.0-notify.json', import.meta.url), 'utf8')) as { payload: Record<string, unknown> };
 
 describe('Codex adapter (@openai/codex 0.180.0, section 6.4)', () => {
-  it('launches with -c notify=<TOML argv>, `resume <uuid>` and --model=<name>', () => {
+  it('launches with -c notify=<TOML argv>, its wait notifications as OSC 9, `resume <uuid>` and --model=<name>', () => {
+    const tui = ['-c', 'tui.notifications=["approval-requested","plan-mode-prompt","async-question"]', '-c', 'tui.notification_method="osc9"', '-c', 'tui.notification_condition="always"'];
     const adapter = codexAdapter({ platform: 'linux' });
     const base = { install: { executable: '/usr/bin/codex' }, sessionId: 's_x', cwd: root, sessionDir: root, notifyCommand: ['/opt/node', '/copy/notify.js'] };
-    assert.deepEqual(adapter.buildLaunch(base).argv, ['/usr/bin/codex', '-c', 'notify=["/opt/node","/copy/notify.js","codex:turn-complete"]']);
-    assert.deepEqual(adapter.buildLaunch({ ...base, resume: { kind: 'codex', value: UUID.toUpperCase() }, model: 'gpt-5-codex' }).argv.slice(1), ['resume', UUID, '-c', 'notify=["/opt/node","/copy/notify.js","codex:turn-complete"]', '--model=gpt-5-codex']);
+    assert.deepEqual(adapter.buildLaunch(base).argv, ['/usr/bin/codex', '-c', 'notify=["/opt/node","/copy/notify.js","codex:turn-complete"]', ...tui]);
+    assert.deepEqual(adapter.buildLaunch({ ...base, resume: { kind: 'codex', value: UUID.toUpperCase() }, model: 'gpt-5-codex' }).argv.slice(1), ['resume', UUID, '-c', 'notify=["/opt/node","/copy/notify.js","codex:turn-complete"]', ...tui, '--model=gpt-5-codex']);
     for (const value of ['--last', 'not-a-uuid', `${UUID} x`]) assert.throws(() => adapter.buildLaunch({ ...base, resume: { kind: 'codex', value } }), LaunchRefusedError, value);
     assert.throws(() => adapter.buildLaunch({ ...base, notifyCommand: ['/opt/no\nde'] }), LaunchRefusedError, 'TOML can\'t hold a newline');
     // An unresolved .cmd goes through cmd.exe, which would misread the quotes in the notify array.
@@ -31,6 +32,12 @@ describe('Codex adapter (@openai/codex 0.180.0, section 6.4)', () => {
     writeFileSync(file, `${value}\n`);
     const parsed = JSON.parse(execFileSync('python3', ['-c', 'import json,sys,tomllib;print(json.dumps(tomllib.load(open(sys.argv[1],"rb"))["notify"]))', file], { encoding: 'utf8' })) as string[];
     assert.deepEqual(parsed, [...argv, 'codex:turn-complete']);
+    // And the tui values: Codex reads each -c value as TOML (a list, then strings).
+    const launch = codexAdapter({ platform: 'linux' }).buildLaunch({ install: { executable: 'codex' }, sessionId: 's', cwd: root, sessionDir: root, notifyCommand: argv }).argv;
+    const tui = launch.filter((a) => a.startsWith('tui.')).map((a) => a.replace(/^tui\./, ''));
+    writeFileSync(file, `${tui.join('\n')}\n`);
+    const read = JSON.parse(execFileSync('python3', ['-c', 'import json,sys,tomllib;print(json.dumps(tomllib.load(open(sys.argv[1],"rb"))))', file], { encoding: 'utf8' })) as unknown;
+    assert.deepEqual(read, { notifications: ['approval-requested', 'plan-mode-prompt', 'async-question'], notification_method: 'osc9', notification_condition: 'always' });
   });
 
   it('reads the turn-complete payload (synthetic fixture from the 0.180.0 sources): thread ID and last message', () => {
@@ -50,7 +57,7 @@ describe('Codex adapter (@openai/codex 0.180.0, section 6.4)', () => {
     assert.equal(exact.text, 'y'.repeat(300), 'a message that fits is not marked as cut');
   });
 
-  it('says approval requests arrive with 7b, and warns when the user\'s config.toml has its own notify', () => {
+  it('says where approval requests come from, and warns when the user\'s config.toml has its own notify', () => {
     const adapter = codexAdapter({ platform: 'linux' });
     const home = mkdtempSync(path.join(root, 'home-'));
     assert.deepEqual(adapter.notes!({ CODEX_HOME: home }), [CODEX_APPROVALS_NOTE]);
