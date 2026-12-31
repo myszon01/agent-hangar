@@ -884,13 +884,11 @@ describe('sessions: terminal WebSocket', () => {
     const h = await harness();
     try {
       const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
-      // Resizes reach the agent asynchronously: ask again until the last size it reports is the expected one.
-      const sizeIs = async (from: Viewer, expected: string) =>
+      // The PTY's size as the host holds it (what the coordinator sets; how an agent reads it varies by OS).
+      const sizeIs = async (_from: Viewer, expected: string) =>
         eventually(async () => {
-          from.ws.send(JSON.stringify({ type: 'input', data: 'size\r' }));
-          await new Promise((r) => setTimeout(r, 150));
-          const sizes = [...from.output().matchAll(/size (\d+x\d+)/g)];
-          return sizes.at(-1)?.[1] === expected;
+          const info = (await h.coordinator.hosts.current!.client.list())[0];
+          return info !== undefined && `${info.cols}x${info.rows}` === expected;
         });
       const desk = await viewer(h, s.id);
       await eventually(() => desk.output().includes('fake agent ready'));
@@ -898,6 +896,7 @@ describe('sessions: terminal WebSocket', () => {
       await sizeIs(desk, '120x40');
       const phone = await viewer(h, s.id);
       phone.ws.send(JSON.stringify({ type: 'resize', cols: 2, rows: 3 }));
+      phone.ws.send(JSON.stringify({ type: 'input', data: 'hi\r' })); // typing takes the size
       await sizeIs(phone, '40x10');
       phone.ws.close();
       await phone.closed;
