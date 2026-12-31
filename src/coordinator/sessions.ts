@@ -24,7 +24,7 @@ import type { HangarPaths } from '../platform/paths.ts';
 import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
 import { TERMINAL_SIZE, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
 import { bucketKeyFor, checkRevision, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
-import type { HostSessionInfo } from '../protocol/host.ts';
+import { parseTailResult, type HostSessionInfo } from '../protocol/host.ts';
 import { makeId } from '../protocol/ids.ts';
 import { defaultSessionName, projectSessionView, type ConversationRef, type SessionRecord, type SessionView } from '../protocol/session.ts';
 import { STORAGE_LIMITS, fitSessionRecords, loadGroupsFile, loadSessionsFile, serializeStoredFile, type LoadResult } from '../protocol/storage.ts';
@@ -76,6 +76,12 @@ export interface SessionManagerOptions {
 }
 
 /** `git rev-parse --git-common-dir`, as an argument array with a timeout; any failure means "not a repository". */
+/** How much of a session's output is kept when it exits (section 7). */
+export const LAST_OUTPUT_BYTES = 64 * 1024;
+const LAST_OUTPUT_FILE = 'last-output.json';
+/** base64 of LAST_OUTPUT_BYTES, plus the small fields around it. */
+const LAST_OUTPUT_FILE_MAX_BYTES = Math.ceil((LAST_OUTPUT_BYTES * 4) / 3) + 4096;
+
 export function gitCommonDir(cwd: string): Promise<string | undefined> {
   return new Promise((resolve) => {
     execFile('git', ['-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 3000, windowsHide: true }, (error, stdout) => {
@@ -590,7 +596,7 @@ export class SessionManager {
     const record = this.#records.get(id);
     if (record === undefined) return;
     this.#recordExit(record, exitCode, signal, this.#live.get(id)?.stopRequested === true);
-    this.#forget(hostId);
+    this.#forget(hostId, this.#o.hosts.current, id);
   }
 
   #recordExit(record: SessionRecord, exitCode: number, signal: number | undefined, stopRequested: boolean): void {
@@ -606,9 +612,46 @@ export class SessionManager {
     this.#o.events.publish('session.exited', { session: this.#view(record) });
   }
 
-  /** The host has the exit recorded once sessions.json does; then it can drop its own record. */
-  #forget(hostId: string, host: ConnectedHost | undefined = this.#o.hosts.current): void {
-    void this.#writing.then(() => host?.client.forget(hostId)).catch(() => {});
+  /**
+   * The host has the exit recorded once sessions.json does; then it can drop its own record. First the session's
+   * last output is kept (`last-output.json` in its folder), so an ended session still shows it after a reload or
+   * a coordinator restart (section 7).
+   */
+  #forget(hostId: string, host: ConnectedHost | undefined = this.#o.hosts.current, sessionId?: string): void {
+    void this.#writing
+      .then(() => (sessionId !== undefined && host !== undefined ? this.#keepLastOutput(sessionId, hostId, host) : undefined))
+      .then(() => host?.client.forget(hostId))
+      .catch(() => {});
+  }
+
+  async #keepLastOutput(sessionId: string, hostId: string, host: ConnectedHost): Promise<void> {
+    try {
+      const tail = await host.client.tail(hostId, LAST_OUTPUT_BYTES);
+      if (tail === undefined || !this.#records.has(sessionId)) return;
+      const dir = path.join(this.#o.paths.state, 'sessions', sessionId);
+      await writeFileAtomic(path.join(dir, LAST_OUTPUT_FILE), `${JSON.stringify({ schemaVersion: 1, hostId, ...tail })}\n`, { ensureDir: true });
+    } catch (error) {
+      this.#o.log(`could not keep the last output of session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** The output kept when the session's last run ended (bounded and validated: it is read back from disk). */
+  lastOutput(id: string): { startOffset: number; endOffset: number; data: Uint8Array; preamble?: string } | undefined {
+    const record = this.#records.get(id);
+    if (record === undefined || record.status === 'running' || record.status === 'starting') return undefined;
+    const read = readFileBounded(path.join(this.#o.paths.state, 'sessions', id, LAST_OUTPUT_FILE), LAST_OUTPUT_FILE_MAX_BYTES);
+    if (!read.ok) return undefined;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(read.text);
+    } catch {
+      return undefined;
+    }
+    // Only the output of this record's last run: an older file (before a resume) doesn't count.
+    if (typeof raw !== 'object' || raw === null || (raw as { hostId?: unknown }).hostId !== record.hostTarget?.hostId) return undefined;
+    const tail = parseTailResult(raw);
+    if (tail === undefined) return undefined;
+    return { startOffset: tail.startOffset, endOffset: tail.endOffset, data: Buffer.from(tail.data, 'base64'), ...(tail.preamble !== undefined && { preamble: tail.preamble }) };
   }
 
   #hostLost(): void {
@@ -664,7 +707,7 @@ export class SessionManager {
         if (record.status === 'running' || record.status === 'lost' || record.status === 'starting') {
           this.#recordExit(record, early.exitCode, early.signal, this.#live.get(record.id)?.stopRequested === true);
         }
-        this.#forget(target.hostId, host);
+        this.#forget(target.hostId, host, record.id);
         continue;
       }
       if (info.running) {
@@ -681,7 +724,7 @@ export class SessionManager {
         if (record.status === 'running' || record.status === 'lost' || record.status === 'starting') {
           this.#recordExit(record, info.exitCode ?? 0, info.signal, this.#live.get(record.id)?.stopRequested === true);
         }
-        this.#forget(target.hostId, host);
+        this.#forget(target.hostId, host, record.id);
       }
     }
     this.#unknown = listed

@@ -5,6 +5,7 @@
  * socket in either direction. Pure: no Node APIs (the HMAC itself is computed by the caller with node:crypto;
  * this module only fixes what is signed).
  */
+import { PREAMBLE_PATTERN } from './terminal.ts';
 import { isHostId } from './ids.ts';
 import { isRecord, parseJsonStrict } from './json.ts';
 import { HOST_PROTOCOL } from './version.ts';
@@ -17,6 +18,8 @@ export const HOST_LIMITS = {
   maxFrameBytes: 1024 * 1024,
   /** Output is sent in chunks of at most this many bytes, well under maxFrameBytes. */
   maxOutputChunkBytes: 64 * 1024,
+  /** Most output one `tail` returns (base64 in one frame, well under maxFrameBytes). */
+  maxTailBytes: 256 * 1024,
   handshakeTimeoutMs: 2000,
   nonceBytes: 32,
   maxArgv: 256,
@@ -239,6 +242,8 @@ export type HostRequest =
   | { op: 'resize'; hostId: string; cols: number; rows: number }
   | { op: 'kill'; hostId: string }
   | { op: 'attach'; hostId: string; fromOffset: number }
+  /** The last `bytes` of output (or less, from a replay checkpoint), as one reply: kept when a session exits. */
+  | { op: 'tail'; hostId: string; bytes: number }
   | { op: 'detach'; hostId: string }
   | { op: 'forget'; hostId: string };
 
@@ -266,6 +271,11 @@ export interface AttachResult {
   startOffset: number;
   endOffset: number;
   gap: boolean;
+  /**
+   * With a gap: the terminal modes in force at `startOffset` (a replay checkpoint, section 7), to apply to a fresh
+   * terminal before the replay. Absent from older hosts.
+   */
+  preamble?: string;
 }
 
 export type HostErrorCode =
@@ -394,6 +404,11 @@ export function parseHostRequest(payload: Uint8Array): ParseResult<{ id: number;
       if (!withHost(['fromOffset']) || !isInt(fromOffset, 0, Number.MAX_SAFE_INTEGER)) return { ok: false, reason: 'bad_attach' };
       return { ok: true, value: { id, request: { op, hostId: hostId as string, fromOffset } } };
     }
+    case 'tail': {
+      const bytes = r['bytes'];
+      if (!withHost(['bytes']) || !isInt(bytes, 1, HOST_LIMITS.maxTailBytes)) return { ok: false, reason: 'bad_tail' };
+      return { ok: true, value: { id, request: { op, hostId: hostId as string, bytes } } };
+    }
     case 'kill':
     case 'detach':
     case 'forget':
@@ -512,7 +527,30 @@ export function parseHostInfo(value: unknown): HostInfo | undefined {
   return { protocol, versionId, instanceId, pid, draining, sessions, running };
 }
 
+export interface TailResult {
+  /** Offset of the first byte of `data`: a replay checkpoint, or the ring's start. */
+  startOffset: number;
+  endOffset: number;
+  /** The bytes, base64. */
+  data: string;
+  /** The modes in force at `startOffset`, when it is past the start of the stream. */
+  preamble?: string;
+}
+
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+
+export function parseTailResult(value: unknown): TailResult | undefined {
+  if (!isRecord(value) || !isInt(value['startOffset'], 0, Number.MAX_SAFE_INTEGER) || !isInt(value['endOffset'], 0, Number.MAX_SAFE_INTEGER)) return undefined;
+  const { data, preamble } = value;
+  if (typeof data !== 'string' || data.length > Math.ceil(HOST_LIMITS.maxTailBytes / 3) * 4 || data.length % 4 !== 0 || !BASE64.test(data)) return undefined;
+  if (preamble !== undefined && (typeof preamble !== 'string' || !PREAMBLE_PATTERN.test(preamble))) return undefined;
+  if (value['startOffset'] > value['endOffset']) return undefined;
+  return { startOffset: value['startOffset'], endOffset: value['endOffset'], data, ...(preamble !== undefined && preamble !== '' && { preamble }) };
+}
+
 export function parseAttachResult(value: unknown): AttachResult | undefined {
   if (!isRecord(value) || !isInt(value['startOffset'], 0, Number.MAX_SAFE_INTEGER) || !isInt(value['endOffset'], 0, Number.MAX_SAFE_INTEGER) || typeof value['gap'] !== 'boolean') return undefined;
-  return { startOffset: value['startOffset'], endOffset: value['endOffset'], gap: value['gap'] };
+  const preamble = value['preamble'];
+  if (preamble !== undefined && (typeof preamble !== 'string' || !PREAMBLE_PATTERN.test(preamble))) return undefined;
+  return { startOffset: value['startOffset'], endOffset: value['endOffset'], gap: value['gap'], ...(preamble !== undefined && preamble !== '' && { preamble }) };
 }

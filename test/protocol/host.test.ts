@@ -10,6 +10,7 @@ import {
   encodeJsonFrame,
   handshakeProofInput,
   parseAttachResult,
+  parseTailResult,
   parseChallenge,
   parseHello,
   parseHostRequest,
@@ -155,6 +156,11 @@ describe('host server messages', () => {
     assert.equal(parseSessionInfoList({}), undefined);
     assert.deepEqual(parseAttachResult({ startOffset: 1, endOffset: 4, gap: true }), { startOffset: 1, endOffset: 4, gap: true });
     assert.equal(parseAttachResult({ startOffset: 1 }), undefined);
+    // A gap's mode preamble: only private-mode sets pass; anything else (a title, a clear, text) is refused.
+    assert.deepEqual(parseAttachResult({ startOffset: 1, endOffset: 4, gap: true, preamble: '\x1b[?1049h\x1b[?25l' }), { startOffset: 1, endOffset: 4, gap: true, preamble: '\x1b[?1049h\x1b[?25l' });
+    for (const preamble of ['\x1b]0;evil\x07', '\x1b[2J', 'text', '\x1b[?1049h'.repeat(17), 5]) {
+      assert.equal(parseAttachResult({ startOffset: 1, endOffset: 4, gap: true, preamble }), undefined, JSON.stringify(preamble));
+    }
   });
 });
 
@@ -201,6 +207,22 @@ describe('limits from the security review of PR #4', () => {
       const got = [...r1.frames, ...r2.frames].map((f) => new TextDecoder().decode(f.payload));
       assert.deepEqual(got, ['{"a":1}', '{"b":22}']);
     }
+  });
+});
+
+describe('tail', () => {
+  it('parses a bounded request and a checked result', () => {
+    const req = (r: Record<string, unknown>) => parseHostRequest(new TextEncoder().encode(JSON.stringify({ t: 'req', id: 1, ...r })));
+    assert.deepEqual(req({ op: 'tail', hostId: HID, bytes: 10 }), { ok: true, value: { id: 1, request: { op: 'tail', hostId: HID, bytes: 10 } } });
+    for (const bytes of [0, -1, HOST_LIMITS.maxTailBytes + 1, 1.5, '10']) assert.equal(req({ op: 'tail', hostId: HID, bytes }).ok, false, String(bytes));
+    assert.deepEqual(parseTailResult({ startOffset: 2, endOffset: 5, data: 'YWJj', preamble: '\x1b[?2004h' }), { startOffset: 2, endOffset: 5, data: 'YWJj', preamble: '\x1b[?2004h' });
+    for (const bad of [
+      { startOffset: 6, endOffset: 5, data: '' },
+      { startOffset: 0, endOffset: 5, data: 'not base64!' },
+      { startOffset: 0, endOffset: 5, data: 'YWJ' },
+      { startOffset: 0, endOffset: 5, data: '', preamble: '\x1b]0;t\x07' },
+      { startOffset: 0, endOffset: 5, data: 'A'.repeat(Math.ceil(HOST_LIMITS.maxTailBytes / 3) * 4 + 4) },
+    ]) assert.equal(parseTailResult(bad), undefined, JSON.stringify(bad).slice(0, 60));
   });
 });
 

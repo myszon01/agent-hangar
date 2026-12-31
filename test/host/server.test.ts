@@ -164,6 +164,30 @@ describe('sessions', () => {
     assert.deepEqual(result, { startOffset: 36, endOffset: 100, gap: true });
   });
 
+  it('after a gap, says which modes are in force where the replay starts (section 7)', async () => {
+    const c = await client();
+    const { hostId } = await c.spawn(spawnReq);
+    // Full-screen program: the alternate screen and bracketed paste were switched on long before what the ring
+    // still holds. (Checkpoints come every 4 KiB, more than this 64-byte ring holds, so the replay starts at the
+    // ring with the modes now; test/host/vt.test.ts covers the checkpoints.)
+    backend.processes[0]!.emit('\x1b[?1049h\x1b[?2004h' + 'x'.repeat(100));
+    const result = await c.attach(hostId, 0);
+    assert.deepEqual(result, { startOffset: 116 - 64, endOffset: 116, gap: true, preamble: '\x1b[?1049h\x1b[?2004h' });
+  });
+
+  it('tail: the last bytes of output, from the start when they fit, with the modes when they start later', async () => {
+    const c = await client();
+    const { hostId } = await c.spawn(spawnReq);
+    backend.processes[0]!.emit('\x1b[?1049h' + 'y'.repeat(20));
+    assert.deepEqual(await c.tail(hostId, 1000), { startOffset: 0, endOffset: 28, data: Buffer.from('\x1b[?1049h' + 'y'.repeat(20)).toString('base64') });
+    const cut = await c.tail(hostId, 5);
+    assert.deepEqual(cut, { startOffset: 23, endOffset: 28, data: Buffer.from('yyyyy').toString('base64'), preamble: '\x1b[?1049h' });
+    // It works after the exit too: that is when the coordinator keeps it.
+    backend.processes[0]!.exit({ exitCode: 0 });
+    await tick();
+    assert.equal((await c.tail(hostId, 5))?.endOffset, 28);
+  });
+
   it('broadcasts exit to every client, keeps the record, and forgets it on request', async () => {
     const a = await client();
     const b = await client();

@@ -7,7 +7,7 @@
  * `npx playwright-core install chromium` installed.
  */
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -102,13 +102,13 @@ async function watch(page: Page): Promise<{ violations: () => Promise<string[]>;
 }
 
 /** A coordinator of its own (state under `dir`), for tests that stop and restart one. */
-async function ownCoordinator(dir: { state: string; runtime: string; config: string }): Promise<RunningCoordinator> {
+async function ownCoordinator(dir: { state: string; runtime: string; config: string }, port = 0): Promise<RunningCoordinator> {
   const fake = fakeAdapters();
   const connect = defaultHostConnector(dir, { version: '0.0.0', log: () => {}, distRoot: SRC });
   return startCoordinator(dir, {
     version: '0.0.0',
     log: () => {},
-    flags: { bind: { port: 0 } },
+    flags: { bind: { port } },
     adapters: fake.adapters,
     hostConnector: async (o) => {
       const host = await connect(o);
@@ -188,7 +188,11 @@ describe('dashboard (browser)', () => {
     );
     assert.deepEqual(overChannel, [], 'no tab answers a request for the credential');
     await second.getByText('This tab is not signed in').waitFor();
-    await second.getByRole('button', { name: 'Copy' }).waitFor();
+    // Copy says whether it worked: Copied, or (clipboard denied) how to copy by hand. Never silent.
+    await second.getByRole('button', { name: 'Copy' }).click();
+    await second.getByText(/^Copied$|Couldn't copy; select the command/).first().waitFor();
+    // "Copied" goes back to "Copy" after a moment.
+    if ((await second.getByRole('button', { name: 'Copied' }).count()) > 0) await second.getByRole('button', { name: 'Copy', exact: true }).waitFor({ timeout: 5000 });
     await second.close();
 
     // A reload signs the tab out (nothing survives it); a fresh `open` link signs it in, and the terminal replays.
@@ -322,6 +326,157 @@ describe('dashboard (browser)', () => {
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got again'));
     await context.close();
+  });
+
+  it('reconnects through a coordinator restart: input typed meanwhile is dropped and said so, the terminal reattaches, and an ended session keeps its last output', async () => {
+    const dir = { state: path.join(root, 's3'), runtime: path.join(root, 'r3'), config: path.join(root, 'c3') };
+    const first = await ownCoordinator(dir);
+    const port = first.port;
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+    await page.getByRole('button', { name: 'New session' }).click();
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByRole('button', { name: 'Start session' }).click();
+    await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    const term = page.locator('[data-testid="terminal"]');
+    const shows = (text: string) => page.waitForFunction((t) => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes(t), text);
+    await term.click();
+    await page.keyboard.type('before');
+    await page.keyboard.press('Enter');
+    await shows('got before');
+
+    // The coordinator stops (the session keeps running in the host): the pane says so, and typing goes nowhere.
+    await first.close();
+    const overlay = page.getByRole('alert').filter({ hasText: 'What you type now is not sent.' });
+    await overlay.waitFor();
+    // With the backoff it counts down to the next attempt.
+    await overlay.filter({ hasText: /Reconnecting in \d+s… Agents keep running\./ }).waitFor({ timeout: 20_000 });
+    // Retry now is readable on the black terminal in both colour schemes (WCAG AA, 4.5:1).
+    const retryButton = overlay.getByRole('button', { name: 'Retry now' });
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme });
+      const ratio = await retryButton.evaluate((el) => {
+        const rgb = (c: string) => (c.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
+        const lum = (c: string) => {
+          const [r, g, b] = rgb(c).map((v) => {
+            const x = v / 255;
+            return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+          });
+          return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+        };
+        const style = getComputedStyle(el);
+        const [a, b] = [lum(style.color), lum(style.backgroundColor)].sort((x, y) => y - x);
+        return (a! + 0.05) / (b! + 0.05);
+      });
+      assert.ok(ratio >= 4.5, `Retry now contrast ${ratio.toFixed(1)}:1 in ${colorScheme}`);
+    }
+    await page.emulateMedia({ colorScheme: null });
+    await page.keyboard.type('lost');
+    await page.keyboard.press('Enter');
+    await overlay.filter({ hasText: 'Some keystrokes were not sent' }).waitFor();
+
+    // It comes back on the same port: the tab (its credential still in memory) reattaches by itself.
+    const second = await ownCoordinator(dir, port);
+    try {
+      // Retry now doesn't wait out the countdown.
+      await overlay.getByRole('button', { name: 'Retry now' }).click({ timeout: 2000 }).catch(() => {});
+      await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor({ timeout: 20_000 });
+      assert.equal(await overlay.count(), 0, 'the overlay is gone');
+      await page.getByText('Lost connection to Hangar').waitFor({ state: 'detached' });
+      await term.click();
+      await page.keyboard.type('after');
+      await page.keyboard.press('Enter');
+      await shows('got after');
+      assert.ok(!(await terminalText(page)).includes('got lost'), 'keystrokes typed while disconnected never reach the agent');
+      assert.equal((await terminalText(page)).split('got before').length, 2, 'the output before the restart is not repeated');
+
+      // A second tab replays the agent's opening terminal queries: neither tab answers them into the agent's input
+      // (only live queries, and only in the tab that owns the terminal, get an answer).
+      const other = await context.newPage();
+      await other.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+      await other.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      await term.click();
+      await page.keyboard.type('probe');
+      await page.keyboard.press('Enter');
+      await shows('got probe');
+      const sessions = path.join(dir.state, 'sessions');
+      const inputs = readdirSync(sessions).flatMap((id) => readdirSync(path.join(sessions, id)).filter((f) => f.startsWith('input-')).map((f) => readFileSync(path.join(sessions, id, f), 'utf8')));
+      const received = inputs.join('').split('\n').filter(Boolean).map((line) => JSON.parse(line) as string).join('');
+      // The agent's startup queries (ESC[6n, ESC[c) were answered once, by this tab, which launched it; nothing
+      // else (the reconnect after the restart, the second tab) answered again.
+      /* eslint-disable no-control-regex -- terminal replies */
+      const replies = received.match(/\x1b\[[0-9;?]*[Rc]/g) ?? [];
+      assert.equal(replies.length, 2, `one answer to each startup query: ${JSON.stringify(received)}`);
+      assert.match(replies[0]!, /^\x1b\[\d+;\d+R$/);
+      assert.match(replies[1]!, /^\x1b\[\?[\d;]+c$/);
+      assert.equal(received.replace(/\x1b\[[0-9;?]*[Rc]/g, '').includes('\x1b'), false, `nothing else: ${JSON.stringify(received)}`);
+      /* eslint-enable no-control-regex */
+      assert.match(received, /before[\r\n].*after[\r\n].*probe[\r\n]/s);
+      await other.close();
+
+      // Stopped, the session keeps its last output: after a reload (a new sign-in), selecting it shows it.
+      await page.getByRole('button', { name: 'Stop' }).click();
+      await page.getByText(/This session has ended/).waitFor();
+      await page.reload();
+      await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+      await page.locator('.sidebar').getByRole('button').filter({ hasText: path.basename(work) }).first().click();
+      await shows('got after');
+      await page.getByRole('status').filter({ hasText: /Exited/ }).waitFor();
+    } finally {
+      await context.close();
+      await second.close();
+    }
+  });
+
+  it('says in a strip that stays, not in terminal text, when earlier output is gone: live, and in an ended session', async () => {
+    const dir = { state: path.join(root, 's4'), runtime: path.join(root, 'r4'), config: path.join(root, 'c4') };
+    mkdirSync(dir.config, { recursive: true });
+    writeFileSync(path.join(dir.config, 'settings.json'), JSON.stringify({ ringBufferBytes: 64 * 1024 }));
+    const coordinator = await ownCoordinator(dir);
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+      await page.getByRole('button', { name: 'New session' }).click();
+      await page.getByLabel(/^Folder/).fill(work);
+      await page.getByRole('button', { name: 'Start session' }).click();
+      await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      const note = page.getByRole('note').filter({ hasText: 'Earlier output is no longer available' });
+      assert.equal(await note.count(), 0, 'no strip while nothing is trimmed');
+      await page.locator('[data-testid="terminal"]').click();
+      await page.keyboard.type('flood 200'); // about 200 KiB, past the 64 KiB buffer
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got flood 200'), undefined, { timeout: 30_000 });
+
+      // A reload (a new sign-in) replays what is kept: the strip says the rest is gone, and stays after the replay.
+      // A real reload (the sign-in link alone only changes the hash), then a new sign-in.
+      const signIn = async () => {
+        await page.reload();
+        await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+      };
+      await signIn();
+      await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      await note.waitFor();
+      await page.waitForTimeout(500);
+      assert.equal(await note.count(), 1, 'still there once the replay is drawn');
+      await note.getByRole('button', { name: 'Dismiss' }).click();
+      assert.equal(await note.count(), 0);
+
+      // Ended, its last 64 KiB are kept: shown again, with the strip.
+      await page.locator('[data-testid="terminal"]').click();
+      await page.keyboard.type('quit');
+      await page.keyboard.press('Enter');
+      await page.getByText(/This session has ended/).waitFor();
+      await signIn();
+      await page.locator('.sidebar').getByRole('button').filter({ hasText: path.basename(work) }).first().click();
+      await page.getByRole('status').filter({ hasText: /Exited/ }).waitFor();
+      await note.waitFor();
+      assert.ok((await terminalText(page)).includes('flood'), 'the kept output is shown');
+    } finally {
+      await context.close();
+      await coordinator.close();
+    }
   });
 
   it('an open tab never sends its credential to a squatter on the old port after Hangar restarts elsewhere', async () => {

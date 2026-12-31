@@ -229,12 +229,20 @@ export const TERMINAL_CLOSE = {
   unknownSession: 4404,
 } as const;
 
+/** A mode preamble (`modePreamble` in src/host/vt.ts): only private-mode sets, a few of them. */
+// eslint-disable-next-line no-control-regex -- the pattern is exactly an escape sequence
+export const PREAMBLE_PATTERN = /^(?:\x1b\[\?\d{1,4}[hl]){0,16}$/;
+
 /** Server-to-client JSON text frames. */
 export type TerminalServerMessage =
   | { type: 'hello'; offset: number; cols: number; rows: number; readOnly: boolean; sizeOwner: boolean }
   | { type: 'replay-start'; from: number }
   | { type: 'replay-end'; offset: number }
-  | { type: 'gap'; from: number; to: number }
+  /**
+   * Output from `from` to `to` is no longer available. The client resets its terminal, applies `preamble` (the
+   * modes in force at `to`, section 7), and the replay from `to` follows; the program is then asked to repaint.
+   */
+  | { type: 'gap'; from: number; to: number; preamble?: string }
   | { type: 'mode'; readOnly: boolean }
   | { type: 'size'; cols: number; rows: number; sizeOwner: boolean }
   | { type: 'exit'; code: number | null; signal: string | null };

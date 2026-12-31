@@ -21,6 +21,7 @@ import {
   parseHostRequest,
   requestIdOf,
   type AttachResult,
+  type TailResult,
   type HostErrorCode,
   type HostInfo,
   type HostMessage,
@@ -31,6 +32,7 @@ import { leadsOwnGroup } from '../platform/process.ts';
 import { firstUnsafeBatchArgument, isBatchFile } from '../protocol/argv.ts';
 import { BackendUnavailableError, type BackendProcess, type HostBackend } from './backend.ts';
 import { RingBuffer } from './ring.ts';
+import { VtTracker, modePreamble } from './vt.ts';
 
 export interface HostServerOptions {
   backend: HostBackend;
@@ -59,6 +61,8 @@ interface Session {
   proc: BackendProcess;
   info: HostSessionInfo;
   ring: RingBuffer;
+  /** Replay checkpoints and modes (section 7, docs/spikes/replay.md). */
+  vt: VtTracker;
   subscribers: Set<Connection>;
   /** Subscribers whose socket buffer is above the high-water mark; the PTY is paused while any are. */
   pausedBy: Set<Connection>;
@@ -361,7 +365,24 @@ export class HostServer {
         const read = session.ring.readFrom(request.fromOffset);
         session.subscribers.add(conn);
         conn.subscriptions.add(session.hostId);
-        return { startOffset: read.startOffset, endOffset: read.endOffset, gap: read.gap } satisfies AttachResult;
+        if (!read.gap) return { startOffset: read.startOffset, endOffset: read.endOffset, gap: false } satisfies AttachResult;
+        // The bytes before the ring's first one are gone: start at a checkpoint (between sequences), with the
+        // modes in force there. With none in the ring (one endless sequence), start at the ring with today's modes.
+        const checkpoint = session.vt.checkpointFrom(read.startOffset);
+        const startOffset = checkpoint?.offset ?? read.startOffset;
+        const preamble = modePreamble(checkpoint?.modes ?? session.vt.modes());
+        return { startOffset, endOffset: read.endOffset, gap: true, ...(preamble !== '' && { preamble }) } satisfies AttachResult;
+      }
+      case 'tail': {
+        // From a checkpoint at or after the cut, so the tail doesn't start inside a sequence (section 7).
+        const session = this.#session(request.hostId);
+        const cut = Math.max(session.ring.startOffset, session.ring.endOffset - request.bytes);
+        const checkpoint = cut === 0 ? undefined : session.vt.checkpointFrom(cut);
+        const startOffset = cut === 0 ? 0 : (checkpoint?.offset ?? cut);
+        const read = session.ring.readFrom(startOffset);
+        const preamble = startOffset === 0 ? '' : modePreamble(checkpoint?.modes ?? session.vt.modes());
+        const data = Buffer.concat(read.chunks).toString('base64');
+        return { startOffset: read.startOffset, endOffset: read.endOffset, data, ...(preamble !== '' && { preamble }) } satisfies TailResult;
       }
       case 'detach': {
         const session = this.#session(request.hostId);
@@ -407,6 +428,7 @@ export class HostServer {
       hostId,
       proc,
       ring: new RingBuffer(this.#options.ringBytes),
+      vt: new VtTracker(),
       subscribers: new Set(),
       pausedBy: new Set(),
       info: {
@@ -438,6 +460,7 @@ export class HostServer {
 
   #onData(session: Session, data: Uint8Array): void {
     let offset = session.ring.append(data);
+    session.vt.feed(data);
     for (let at = 0; at < data.length; at += HOST_LIMITS.maxOutputChunkBytes) {
       const chunk = data.subarray(at, at + HOST_LIMITS.maxOutputChunkBytes);
       const frame = encodeHostOutputFrame({ hostId: session.hostId, offset, data: chunk });

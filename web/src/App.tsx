@@ -41,6 +41,40 @@ const SELECTED_KEY = 'agent-hangar.selected';
 
 type Phase = 'signing-in' | 'signed-out' | 'ready';
 
+/** A command with a Copy button that says whether it worked (a denied clipboard permission says so too). */
+function CopyCommand({ command }: { command: string }) {
+  const [result, setResult] = useState<'idle' | 'copied' | 'failed'>('idle');
+  // "Copied" goes back to "Copy" after a moment, so a second copy shows again.
+  useEffect(() => {
+    if (result !== 'copied') return;
+    const timer = setTimeout(() => setResult('idle'), 2000);
+    return () => clearTimeout(timer);
+  }, [result]);
+  const copy = async () => {
+    try {
+      if (navigator.clipboard === undefined) throw new Error('no clipboard');
+      await navigator.clipboard.writeText(command);
+      setResult('copied');
+    } catch {
+      setResult('failed');
+    }
+  };
+  return (
+    <p>
+      <code className="command">{command}</code>{' '}
+      <button type="button" onClick={() => void copy()}>
+        {result === 'copied' ? 'Copied' : 'Copy'}
+      </button>
+      {result === 'failed' && (
+        <span className="note" role="status">
+          {' '}
+          Couldn&apos;t copy; select the command.
+        </span>
+      )}
+    </p>
+  );
+}
+
 export function App() {
   const [phase, setPhase] = useState<Phase>('signing-in');
   const [state, setState] = useState<DashboardState | undefined>();
@@ -53,7 +87,6 @@ export function App() {
     else localStorage.setItem(SELECTED_KEY, id);
   }, []);
   // The session whose terminal is open: it stays on screen (last output) after the session ends.
-  const [shown, setShown] = useState<string | undefined>();
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [error, setError] = useState<string | undefined>();
   const [launching, setLaunching] = useState(false);
@@ -113,6 +146,9 @@ export function App() {
   const sessions = useMemo(() => new Map((state?.sessions ?? []).map((s) => [s.id, s])), [state]);
   // Each run of a session (a Resume starts a new one) gets a fresh terminal, attached to the new run.
   const runs = useRef(new Map<string, { live: boolean; run: number }>());
+  // Sessions this tab launched or resumed: its terminal treats that run's output from the start as live, so the
+  // agent's startup queries (cursor position, device attributes) get their one answer from here.
+  const launchedHere = useRef(new Set<string>());
   for (const s of sessions.values()) {
     const live = s.status === 'running' || s.status === 'starting';
     const seen = runs.current.get(s.id);
@@ -129,9 +165,6 @@ export function App() {
     if (s?.attention === 'review' && s.status === 'running') void run(() => api('POST', `/api/sessions/${id}/attention/ack`, {}));
   };
   const running = current !== undefined && (current.status === 'running' || current.status === 'starting');
-  useEffect(() => {
-    if (running) setShown(current.id);
-  }, [running, current?.id]);
 
   if (phase === 'signing-in') return <main className="center">Signing in…</main>;
   if (phase === 'signed-out') {
@@ -139,12 +172,7 @@ export function App() {
       <main className="center">
         <h1>Agent Hangar</h1>
         <p>This tab is not signed in. To sign in, run this in a terminal:</p>
-        <p>
-          <code className="command">agent-hangar open</code>{' '}
-          <button type="button" onClick={() => void navigator.clipboard?.writeText('agent-hangar open')}>
-            Copy
-          </button>
-        </p>
+        <CopyCommand command="agent-hangar open" />
         <p className="note">
           For your safety, Hangar keeps your sign-in only in this tab, so a reload or a new tab asks again. Use{' '}
           <code>agent-hangar open --print</code> to get a link you can paste here.
@@ -210,6 +238,7 @@ export function App() {
         )}
         {launching && <Launcher onCancel={() => setLaunching(false)} onLaunch={(body) => run(async () => {
           const res = await api<{ session: SessionView }>('POST', '/api/sessions', body);
+          launchedHere.current.add(res.session.id);
           setLaunching(false);
           setSelected(res.session.id);
         })} />}
@@ -226,7 +255,10 @@ export function App() {
               </div>
               <span className="badge">{statusText(current)}</span>
               {current.status === 'running' && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/stop`, {}))}>Stop</button>}
-              {current.resumable && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/resume`, {}))}>Resume</button>}
+              {current.resumable && <button type="button" onClick={() => void run(async () => {
+                launchedHere.current.add(current.id);
+                await api('POST', `/api/sessions/${current.id}/resume`, {});
+              })}>Resume</button>}
               {!running && !confirmRemove && (
                 <button type="button" onClick={() => setConfirmRemove(true)}>
                   Close &amp; remove
@@ -256,8 +288,8 @@ export function App() {
                 Status unknown: no Hangar hooks heard from this agent. Its hooks may not be installed or may be failing; the terminal still works.
               </p>
             )}
-            {!running && <p className="note">This session has ended{exitText(current)}.{shown === current.id ? ' Its last output is below.' : ''}</p>}
-            {running || shown === current.id ? <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} /> : null}
+            {!running && <p className="note">This session has ended{exitText(current)}. Its last output, as Hangar kept it, is below.</p>}
+            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} claimLaunch={() => launchedHere.current.delete(current.id)} />
           </>
         )}
       </main>

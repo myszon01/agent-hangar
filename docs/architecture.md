@@ -490,6 +490,16 @@ is from another instance or older than the buffer, the server sends a single `re
   taps "Fit to this screen", which takes ownership until the desktop sends input again.
 - **Read-only**: when the session or global switch is read-only, input frames are dropped and counted, never
   forwarded; the change is announced with a `mode` frame.
+- **Terminal queries in replay** (step 6): output can ask the terminal something (cursor position `CSI 6 n`,
+  device attributes `CSI c`, mode and setting reports, colour queries), and xterm.js answers as input. Only the
+  size owner answers, and only live output: output the host already had when the viewer attached (below
+  `hello.offset`) is replay, and there, and in every other viewer, the dashboard swallows those queries, so a
+  new tab or a reconnect never types old answers into the agent. The tab that launched or resumed the run treats
+  it as live from offset 0 and answers as owner, so the agent's startup queries get exactly one answer. A query
+  sent while no viewer is attached gets no answer (as in a terminal nobody watches).
+- **Other sequences in replay**: replaying a session's output (live or the last output of an ended session)
+  re-runs its OSC sequences too. That is accepted: the title is not shown, an OSC 8 link still asks before it
+  opens, OSC 52 (clipboard) is not loaded, and an ended session takes no input.
 
 ### 5.5 Hook ingress
 
@@ -934,25 +944,36 @@ The rule: **never replay human keystrokes**. Output can be replayed; input canno
   jitter), putting its offset in the upgrade URL ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)). The
   server replays from the ring buffer (`replay-start` … `replay-end`) and continues live. If the offset is gone,
   it sends `gap`; the client resets the terminal and replays what the buffer holds.
-- **Replay boundaries (known problem, spike before step 6)**: replay from an arbitrary offset can start in the
-  middle of an escape sequence, and the bytes before it may have switched to the alternate screen, set scroll
-  regions, modes or colours that the replay never shows. Two options, to be decided by a spike:
-  1. **Terminal-state snapshot**: the coordinator (not the host) keeps a headless terminal emulator per session
-     (`@xterm/headless` + the serialize addon) fed from the stream, and on reconnect sends a serialized screen
-     (alternate screen, modes, cursor) followed by live output from the snapshot's offset.
-  2. **Safe boundary + forced repaint**: the host records offsets where the parser was in the ground state;
-     replay starts at the latest safe offset before the requested one, and after replay the coordinator nudges a
-     repaint (resize by one column and back, which full-screen TUIs answer with a redraw).
-  Option 1 is more faithful but costs memory and CPU per session, adds `@xterm/headless` against L12's
-  dependency target, and, because the snapshot lives in the coordinator, a coordinator restart loses it (the
-  first reconnect after a restart then falls back to option 2). Option 2 is cheap but relies on the TUI
-  repainting. The spike measures both with the four agents and picks one.
+- **Replay boundaries (decided by [the replay spike](spikes/replay.md): safe boundary + forced repaint)**: replay
+  from an arbitrary offset can start in the middle of an escape sequence or UTF-8 character, and the bytes before
+  it may have switched to the alternate screen or set modes the replay never shows. The spike compared a
+  terminal-state snapshot in the coordinator (`@xterm/headless`) with checkpoints in the host and a repaint, on
+  vim, less, top, tmux and an Ink-like inline program: the repaint restores the screen in every case, the
+  snapshot misses some modes, costs about a megabyte per session and is lost on a coordinator restart. So:
+  - the host runs each session's output through a small state machine (`src/host/vt.ts`) that keeps a checkpoint
+    every 4 KiB at a byte outside any sequence or character, with the modes in force there (alternate screen,
+    application cursor keys, bracketed paste, mouse and focus reporting, cursor visibility);
+  - a viewer whose offset is still in the ring gets exactly the bytes after it (its terminal already has the
+    state); one that needs evicted bytes gets `gap` with the checkpoint's modes as `preamble`, resets its
+    terminal, applies them, gets the replay from the checkpoint, and the coordinator then resizes the PTY by one
+    column and back, which programs answer with a full redraw. The ring's size is `ringBufferBytes` in
+    `config/settings.json` (64 KiB to 64 MiB, default 2 MiB), read when the host starts.
 - **SSE**: `Last-Event-ID` resume or `reset` → refetch `/api/state` (see [5.3](#53-sse-apievents)).
 - **Coordinator restart**: the SPA sees both streams drop, polls `/api/health`, re-authenticates with its
   credential (still in the open tab's memory), refetches state, and reattaches terminals with their offsets. Host offsets are per host target, so
   they survive a coordinator restart.
 - **Host restart** (crash or upgrade): processes die with it (the PTY master closes). Metadata remains;
   sessions show as exited and resumable where a conversation reference exists.
+- **Last output**: when a session ends, before the coordinator lets the host forget it, it asks the host for the
+  last 64 KiB (`tail`, starting at a checkpoint, with the modes as a preamble) and writes
+  `sessions/<id>/last-output.json`. A viewer of an ended session gets it read-only (from its offset if it has
+  part of it) and then `exit`; the file is size-bounded and validated when read, and ignored if it is from an
+  earlier run.
+
+Built in step 6: everything above. The terminal and the event stream share the backoff (`reconnectDelay` in
+`web/src/api.ts`); both also retry at once on the browser's `online` event and, for terminals, when the tab
+becomes visible. The coordinator restart has a browser test (`test/ui/dashboard.ui.ts`), the gap and the
+repaint a coordinator test with a 64 KiB ring.
 
 ## 8. Persistence and configuration
 
@@ -1337,7 +1358,7 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | The "git clean" check in the launcher | 8 (read-only `git status --porcelain` in the cwd, with a time limit) |
 | Snooze on inbox items | 8 |
 | "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint in 8 |
-| Last output and **Open full log** for a crashed session | Last output: 6 (kept by the coordinator at exit, so it survives a reload; step 5 shows it only while the terminal is open). Full log: 8 |
+| Last output and **Open full log** for a crashed session | Last output: done in 6 (the last 64 KiB, kept by the coordinator at exit, so it survives a reload and a coordinator restart; not when the host itself died). Full log: 8 |
 | The crash tip | 8 |
 | Focus toggle (hide the sidebar and inbox) | 8 |
 | Terminal footer: "Typing on" (who has the size) and `cols×rows` | 8 (the `size` message carries both) |
@@ -1348,7 +1369,7 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Ctrl+N for New session | 8 (accessibility pass: every shortcut is listed and avoids keys the terminal needs) |
 | "1 new ↑" in the inbox when items arrive above the fold | 8 |
 | Install from a git URL (`npm install -g git+https://…#<sha>`) fails in npm's git-dependency prepare step (ENOTDIR), leaving a dangling global link (client acceptance B). Unsupported until then; try-it says so. Look at `prepack` and `files` first | 10 (packaging) |
-| A "Lost connection to Hangar" banner | Done in 5 (a minimal one when the event stream drops; reconnecting with resync is 6) |
+| A "Lost connection to Hangar" banner | Done in 5; reconnecting with resync (backoff, `Last-Event-ID`, terminals reattach at their offset, input dropped while disconnected) done in 6 |
 | **Restart fresh** for a crashed session (a new conversation in the same folder, [4.3](#43-close-stop-resume)) | 8 (Resume is in 5) |
 | **Hide from sidebar** (a running session too: it keeps running, only the sidebar row goes; section 4.3) | 8 |
 | The crash screen's reassurance line ("The worktree and conversation are safe…", with the last step saved) | 8, with Restart fresh; worded only from what Hangar knows (its folder and the stored conversation), never from the agent's own output |

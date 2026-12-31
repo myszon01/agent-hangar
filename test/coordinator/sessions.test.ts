@@ -113,7 +113,16 @@ const sessionOf = (res: { body: Record<string, unknown> }) => res.body['session'
 const statusOf = async (h: Harness, id: string) => sessionOf(await h.api('GET', `/api/sessions/${id}`)).status;
 const startedFiles = (paths: Paths, id: string) => {
   const dir = path.join(paths.state, 'sessions', id);
-  return existsSync(dir) ? readdirSync(dir).filter((f) => f.startsWith('started-')).map((f) => JSON.parse(readFileSync(path.join(dir, f), 'utf8')) as { args: string[]; cwd: string; sessionId: string; secretSeen: string[] }) : [];
+  type Started = { args: string[]; cwd: string; sessionId: string; secretSeen: string[] };
+  // A file the fake agent is still writing (seen on Windows) doesn't count yet: callers poll until it does.
+  const parse = (f: string): Started[] => {
+    try {
+      return [JSON.parse(readFileSync(path.join(dir, f), 'utf8')) as Started];
+    } catch {
+      return [];
+    }
+  };
+  return existsSync(dir) ? readdirSync(dir).filter((f) => f.startsWith('started-')).flatMap(parse) : [];
 };
 
 describe('sessions: launch, stop, resume, remove', () => {
@@ -837,6 +846,88 @@ function viewer(h: Harness, id: string, options: { offset?: number; origin?: str
 }
 
 describe('sessions: terminal WebSocket', () => {
+  it('an ended session keeps its last output: replayed read-only after a reconnect and after a coordinator restart', async () => {
+    const paths = fresh();
+    const h = await harness(paths);
+    const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+    const a = await viewer(h, s.id);
+    await eventually(() => a.output().includes('fake agent ready'));
+    a.ws.send(JSON.stringify({ type: 'input', data: 'remember me\r' }));
+    a.ws.send(JSON.stringify({ type: 'input', data: 'quit\r' }));
+    await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+    await a.closed;
+    const kept = path.join(paths.state, 'sessions', s.id, 'last-output.json');
+    await eventually(() => existsSync(kept));
+    await h.close();
+
+    const next = await harness(paths);
+    try {
+      // From the start (a reload): everything kept, then the exit; read-only.
+      const b = await viewer(next, s.id);
+      await b.closed;
+      assert.match(b.output(), /got remember me/);
+      assert.equal(b.messages[0]!['readOnly'], true);
+      assert.deepEqual(b.messages.map((m) => m['type']).filter((t) => t !== 'output'), ['hello', 'replay-start', 'replay-end', 'exit']);
+      // From where a tab left off: only the rest (here nothing).
+      const end = b.messages.find((m) => m['type'] === 'replay-end')!['offset'] as number;
+      const c = await viewer(next, s.id, { offset: end });
+      await c.closed;
+      assert.equal(c.output(), '');
+      // A file that was tampered with is not shown.
+      writeFileSync(kept, '{"schemaVersion":1,"data":"\u001b]0;x"}');
+      const d = await viewer(next, s.id);
+      await d.closed;
+      assert.equal(d.output(), '');
+      assert.deepEqual(d.messages.map((m) => m['type']), ['hello', 'exit']);
+    } finally {
+      await next.close();
+    }
+  });
+
+  it('a viewer whose history was evicted gets a gap with the modes in force, a clean start, and a repaint', async () => {
+    const paths = fresh();
+    // The smallest ring the settings allow (64 KiB), so a little output evicts the start (read by the host).
+    mkdirSync(paths.config, { recursive: true });
+    writeFileSync(path.join(paths.config, 'settings.json'), JSON.stringify({ ringBufferBytes: 64 * 1024 }));
+    const h = await harness(paths);
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, cols: 100, rows: 30 }));
+      const a = await viewer(h, s.id);
+      await eventually(() => a.output().includes('fake agent ready'));
+      a.ws.send(JSON.stringify({ type: 'input', data: 'fullscreen\r' }));
+      await eventually(() => a.output().includes('got fullscreen'));
+      a.ws.send(JSON.stringify({ type: 'input', data: 'flood 200\r' }));
+      await eventually(() => a.output().includes('got flood 200'), 20_000);
+      a.ws.close();
+      await a.closed;
+
+      // A new viewer from the start (a reload): the start is gone.
+      const b = await viewer(h, s.id);
+      await eventually(() => b.messages.some((m) => m['type'] === 'replay-end'));
+      const gap = b.messages.find((m) => m['type'] === 'gap');
+      assert.ok(gap !== undefined, 'a gap');
+      assert.equal(gap['from'], 0);
+      // The alternate screen and bracketed paste, switched on before the gap (in this order; Windows' ConPTY also
+      // switches on focus reporting, which is in force too and so belongs in the preamble).
+      // eslint-disable-next-line no-control-regex -- matching escape sequences
+      assert.match(String(gap['preamble']), /^\x1b\[\?1049h(\x1b\[\?1004h)?\x1b\[\?2004h$/, 'the modes switched on before the gap');
+      // The replay starts at a checkpoint: not inside a character (no replacement character from a cut UTF-8
+      // sequence) and not inside an escape sequence (no leftover parameters such as "2m" at the start).
+      const replayed = b.output();
+      assert.ok(!replayed.startsWith('\uFFFD'), `not inside a character: ${JSON.stringify(replayed.slice(0, 20))}`);
+      assert.doesNotMatch(replayed, /^[0-9;?]*[@-~]/, 'not inside an escape sequence');
+      assert.match(replayed, /flood \d{6}/);
+      // And the program is asked to repaint: resized by one column and back.
+      const tail = () => JSON.stringify(b.output().slice(-300));
+      await eventually(() => b.output().includes('redraw 99x30')).catch(() => assert.fail(`no redraw at 99 columns; the output ends ${tail()}`));
+      await eventually(() => b.output().includes('redraw 100x30')).catch(() => assert.fail(`no redraw at 100 columns; the output ends ${tail()}`));
+      const info = (await h.coordinator.hosts.current!.client.list()).find((x) => x.hostId === h.coordinator.sessions.record(s.id)?.hostTarget?.hostId);
+      assert.equal(`${info?.cols}x${info?.rows}`, '100x30', 'the size is back');
+    } finally {
+      await h.close();
+    }
+  });
+
   it('replays, then streams live output; input reaches the agent; a second viewer and a reconnect get no duplicates', async () => {
     const h = await harness();
     try {
@@ -976,9 +1067,12 @@ describe('sessions: terminal WebSocket', () => {
       const exit = a.messages.find((m) => m['type'] === 'exit');
       assert.equal(exit?.['code'], 3);
       await eventually(async () => (await statusOf(h, s.id)) === 'crashed');
+      // A later viewer gets the output kept at the exit (once it is kept), read-only, then the exit.
+      await eventually(() => existsSync(path.join(h.paths.state, 'sessions', s.id, 'last-output.json')));
       const later = await viewer(h, s.id);
       await later.closed;
-      assert.deepEqual(later.messages.map((m) => m['type']), ['hello', 'exit']);
+      assert.deepEqual(later.messages.map((m) => m['type']).filter((t) => t !== 'output'), ['hello', 'replay-start', 'replay-end', 'exit']);
+      assert.match(later.output(), /fake agent ready/);
     } finally {
       await h.close();
     }
