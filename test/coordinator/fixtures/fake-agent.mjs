@@ -50,7 +50,9 @@ process.stdin.on('data', (data) => {
     else if (word === 'prompt' || word === 'stop') notify(word, {});
     else if (word === 'size') process.stdout.write(`size ${process.stdout.columns}x${process.stdout.rows}\r\n`);
     else if (word === 'fullscreen') {
-      // Like a full-screen TUI: the alternate screen and bracketed paste, and a redraw on every resize.
+      // Like a full-screen TUI: raw input, the alternate screen and bracketed paste, and a redraw on every resize.
+      // (Raw mode matters on Windows: there Node learns of a console resize from the input it reads raw.)
+      if (process.stdin.isTTY) process.stdin.setRawMode(true);
       process.stdout.write('\x1b[?1049h\x1b[?2004h');
       process.stdout.on('resize', () => process.stdout.write(`\x1b[H\x1b[2Jredraw ${process.stdout.columns}x${process.stdout.rows}\r\n`));
     } else if (/^flood \d+$/.test(word)) {

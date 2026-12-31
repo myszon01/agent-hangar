@@ -918,8 +918,9 @@ describe('sessions: terminal WebSocket', () => {
       assert.doesNotMatch(replayed, /^[0-9;?]*[@-~]/, 'not inside an escape sequence');
       assert.match(replayed, /flood \d{6}/);
       // And the program is asked to repaint: resized by one column and back.
-      await eventually(() => b.output().includes('redraw 99x30'));
-      await eventually(() => b.output().includes('redraw 100x30'));
+      const tail = () => JSON.stringify(b.output().slice(-300));
+      await eventually(() => b.output().includes('redraw 99x30')).catch(() => assert.fail(`no redraw at 99 columns; the output ends ${tail()}`));
+      await eventually(() => b.output().includes('redraw 100x30')).catch(() => assert.fail(`no redraw at 100 columns; the output ends ${tail()}`));
       const info = (await h.coordinator.hosts.current!.client.list()).find((x) => x.hostId === h.coordinator.sessions.record(s.id)?.hostTarget?.hostId);
       assert.equal(`${info?.cols}x${info?.rows}`, '100x30', 'the size is back');
     } finally {
