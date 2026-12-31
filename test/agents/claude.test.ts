@@ -137,7 +137,9 @@ describe('Claude hooks', () => {
     const exe = path.join(bin, process.platform === 'win32' ? 'claude.exe' : 'claude');
     writeFileSync(exe, '', { mode: 0o755 });
     const adapter = claudeAdapter();
-    assert.equal((await adapter.detect({ PATH: bin, Path: bin }))?.executable, exe);
+    const found = (await adapter.detect({ PATH: bin, Path: bin }))?.executable;
+    // On Windows the extension comes from PATHEXT (`.EXE`), and paths are case-insensitive.
+    assert.equal(process.platform === 'win32' ? found?.toLowerCase() : found, process.platform === 'win32' ? exe.toLowerCase() : exe);
     assert.equal(await adapter.detect({ PATH: 'bin', Path: 'bin' }), undefined);
   });
 });
