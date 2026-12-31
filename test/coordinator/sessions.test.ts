@@ -15,7 +15,9 @@ import { hostEndpoint } from '../../src/platform/ipc.ts';
 import { loadOrCreateHostSecret } from '../../src/platform/secret.ts';
 import { installVersion, packageCopyFiles, readRefs } from '../../src/platform/versions.ts';
 import { defaultHostConnector } from '../../src/coordinator/hosts.ts';
-import { startCoordinator, type RunningCoordinator } from '../../src/coordinator/main.ts';
+import { CoordinatorRunningError, startCoordinator, type CoordinatorOptions, type RunningCoordinator } from '../../src/coordinator/main.ts';
+import { isUncOrDevicePath } from '../../src/coordinator/sessions.ts';
+import type { HostConnector } from '../../src/coordinator/hosts.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { bucketId, bucketKeyFor } from '../../src/protocol/groups.ts';
 import { fakeAdapters, type FakeAgentControl } from './fake-adapter.ts';
@@ -67,9 +69,10 @@ interface Harness {
   close: () => Promise<void>;
 }
 
-async function harness(paths: Paths = fresh(), options: { version?: string } = {}): Promise<Harness> {
+async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector } = {}): Promise<Harness> {
   const { adapters, control } = fakeAdapters();
-  const connect = defaultHostConnector(paths, { version: options.version ?? '0.0.0', log: quiet, distRoot: SRC });
+  const base = defaultHostConnector(paths, { version: options.version ?? '0.0.0', log: quiet, distRoot: SRC });
+  const connect = options.wrap?.(base) ?? base;
   const coordinator = await startCoordinator(paths, {
     version: options.version ?? '0.0.0',
     log: quiet,
@@ -260,6 +263,96 @@ describe('sessions: launch, stop, resume, remove', () => {
       await h.close();
     }
   });
+
+  it('concurrent launches cannot pass the cap', async () => {
+    const paths = fresh();
+    mkdirSync(paths.config, { recursive: true });
+    writeFileSync(path.join(paths.config, 'settings.json'), JSON.stringify({ maxSessions: 2 }));
+    const h = await harness(paths);
+    try {
+      const results = await Promise.all(Array.from({ length: 8 }, () => h.api('POST', '/api/sessions', { kind: 'claude', cwd: work })));
+      const statuses = results.map((r) => r.status).sort();
+      assert.deepEqual(statuses, [201, 201, 409, 409, 409, 409, 409, 409], JSON.stringify(results.map((r) => r.body)));
+      assert.equal(h.coordinator.sessions.views().length, 2);
+      assert.equal((await h.coordinator.hosts.current!.client.list()).filter((s) => s.running).length, 2, 'exactly two agents run');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('concurrent resumes start the agent once; Stop and Remove are refused while it starts', async () => {
+    let spawns = 0;
+    let gate: Promise<void> | undefined;
+    const h = await harness(fresh(), {
+      wrap: (connect) => async (o) => {
+        const host = await connect(o);
+        const spawn = host.client.spawn.bind(host.client);
+        host.client.spawn = async (request) => {
+          spawns++;
+          await gate;
+          return spawn(request);
+        };
+        return host;
+      },
+    });
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await h.api('POST', `/api/sessions/${s.id}/stop`, {});
+      await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+      h.coordinator.sessions.setConversationRef(s.id, { kind: 'claude', value: 'conv-9' });
+
+      let open!: () => void;
+      gate = new Promise<void>((r) => (open = r));
+      const resumes = Promise.all(Array.from({ length: 5 }, () => h.api('POST', `/api/sessions/${s.id}/resume`, {})));
+      await eventually(() => spawns === 2);
+      assert.equal(await statusOf(h, s.id), 'starting');
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 409, 'Stop while starting');
+      assert.equal((await h.api('DELETE', `/api/sessions/${s.id}`)).status, 409, 'Remove while starting');
+      open();
+      const results = await resumes;
+      assert.deepEqual(results.map((r) => r.status).sort(), [200, 409, 409, 409, 409], JSON.stringify(results.map((r) => r.body)));
+      assert.equal(spawns, 2, 'the launch and one resume: the agent was not started five times');
+      assert.equal(await statusOf(h, s.id), 'running');
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 200);
+      await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+      assert.equal((await h.coordinator.hosts.current!.client.list()).filter((x) => x.running).length, 0, 'no agent left running');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a launch that fails leaves no session directory behind', async () => {
+    let fail = false;
+    const h = await harness(fresh(), {
+      wrap: (connect) => async (o) => {
+        const host = await connect(o);
+        const spawn = host.client.spawn.bind(host.client);
+        host.client.spawn = async (request) => {
+          if (fail) throw new Error('refused by the test');
+          return spawn(request);
+        };
+        return host;
+      },
+    });
+    try {
+      assert.equal((await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work })).status, 201, 'starts the host');
+      fail = true;
+      const failed = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work });
+      assert.equal((failed.body['error'] as { code: string }).code, 'spawn_failed', JSON.stringify(failed.body));
+      assert.equal(readdirSync(path.join(h.paths.state, 'sessions')).length, 1, "only the first session's directory");
+      assert.equal(h.coordinator.sessions.views().length, 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('refuses UNC and device paths as a cwd on Windows (L7)', () => {
+    for (const p of ['\\\\server\\share', '//server/share', '\\\\?\\C:\\x', '\\\\.\\pipe\\x', '\\\\?\\UNC\\server\\share']) {
+      assert.equal(isUncOrDevicePath(p, 'win32'), true, p);
+    }
+    for (const p of ['C:\\Users\\me', 'C:/Users/me', '\\Users\\me']) assert.equal(isUncOrDevicePath(p, 'win32'), false, p);
+    assert.equal(isUncOrDevicePath('//srv/x', 'linux'), false, 'a POSIX path with a double slash is a local path');
+  });
 });
 
 describe('sessions: adoption, lost hosts and stopping the coordinator', () => {
@@ -338,6 +431,96 @@ describe('sessions: adoption, lost hosts and stopping the coordinator', () => {
       await eventually(async () => (await statusOf(next, s.id)) === 'running');
     } finally {
       await next.close();
+    }
+  });
+
+  it('a session launched while adoption waits for the host list is kept, not marked lost', async () => {
+    const paths = fresh();
+    const first = await harness(paths);
+    const old = sessionOf(await first.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+    await first.close();
+
+    // The list is fetched, then delivered late: a launch in between is newer than what it says.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let listed = false;
+    const second = await harness(paths, {
+      wrap: (connect) => async (o) => {
+        const host = await connect(o);
+        const list = host.client.list.bind(host.client);
+        let first = true;
+        host.client.list = async () => {
+          const result = await list();
+          if (first) {
+            first = false;
+            listed = true;
+            await gate;
+          }
+          return result;
+        };
+        return host;
+      },
+    });
+    try {
+      await eventually(() => listed);
+      const launched = await second.api('POST', '/api/sessions', { kind: 'claude', cwd: work });
+      assert.equal(launched.status, 201, JSON.stringify(launched.body));
+      const fresh2 = sessionOf(launched);
+      release();
+      await eventually(async () => (await statusOf(second, old.id)) === 'running');
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(await statusOf(second, fresh2.id), 'running', 'the new session is not marked lost');
+      assert.equal((await second.api('GET', '/api/state')).body['unknownSessions'], 0);
+      assert.equal((await second.api('POST', `/api/sessions/${fresh2.id}/stop`, {})).status, 200, 'and it can be stopped');
+      await eventually(async () => (await statusOf(second, fresh2.id)) === 'exited');
+    } finally {
+      release();
+      await second.close();
+    }
+  });
+
+  it('two coordinators never share a state directory; the lock is released on close', async () => {
+    const paths = fresh();
+    const options: CoordinatorOptions = { version: '0.0.0', log: quiet, flags: { bind: { port: 0 } }, lockWaitMs: 300 };
+    const results = await Promise.allSettled([startCoordinator(paths, options), startCoordinator(paths, options)]);
+    const started = results.filter((r): r is PromiseFulfilledResult<RunningCoordinator> => r.status === 'fulfilled');
+    const refused = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    try {
+      assert.equal(started.length, 1);
+      assert.equal(refused.length, 1);
+      assert.ok(refused[0]!.reason instanceof CoordinatorRunningError, String(refused[0]!.reason));
+    } finally {
+      for (const s of started) await s.value.close();
+    }
+    const again = await startCoordinator(paths, options);
+    await again.close();
+  });
+
+  it('keeps sessions.json within its limits by forgetting the oldest ended sessions, never a reconnectable one', async () => {
+    const paths = fresh();
+    mkdirSync(paths.state, { recursive: true });
+    const ended = Array.from({ length: 1005 }, (_, i) => ({
+      id: `s_01JH${String(i).padStart(22, '0')}`,
+      name: `old ${i}`,
+      kind: 'claude',
+      cwd: work,
+      bucketKey: `dir:${work}`,
+      status: 'exited',
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+    }));
+    const reconnectable = { ...ended[0]!, id: 's_01JHZZZZZZZZZZZZZZZZZZZZZZ', status: 'running', createdAt: '2025-01-01T00:00:00.000Z', hostTarget: { backend: 'pty', hostId: 'h_01JH0000000000000000000000', hostMajor: 1 } };
+    // The reconnectable one is last in the file, where the old loader dropped it.
+    writeFileSync(path.join(paths.state, 'sessions.json'), JSON.stringify({ schemaVersion: 1, sessions: [...ended, reconnectable] }));
+    const lines: string[] = [];
+    const coordinator = await startCoordinator(paths, { version: '0.0.0', log: (l) => lines.push(l), flags: { bind: { port: 0 } } });
+    try {
+      const ids = new Set(coordinator.sessions.views().map((v) => v.id));
+      assert.equal(ids.size, 1000);
+      assert.ok(ids.has(reconnectable.id), 'the session that may still run is kept');
+      for (let i = 0; i < 6; i++) assert.ok(!ids.has(ended[i]!.id), `the oldest ended session ${i} is forgotten`);
+      assert.ok(lines.some((l) => /forgot the 6 oldest/.test(l)), lines.join('\n'));
+    } finally {
+      await coordinator.close();
     }
   });
 

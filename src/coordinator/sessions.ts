@@ -27,7 +27,7 @@ import type { HostSessionInfo } from '../protocol/host.ts';
 import { makeId } from '../protocol/ids.ts';
 import { deriveSessionAttention } from '../protocol/inbox.ts';
 import { defaultSessionName, projectSessionView, type ConversationRef, type SessionRecord, type SessionView } from '../protocol/session.ts';
-import { STORAGE_LIMITS, loadGroupsFile, loadSessionsFile, serializeStoredFile, type LoadResult } from '../protocol/storage.ts';
+import { STORAGE_LIMITS, fitSessionRecords, loadGroupsFile, loadSessionsFile, serializeStoredFile, type LoadResult } from '../protocol/storage.ts';
 import type { EventLog } from './events.ts';
 import { CURRENT_HOST_MAJOR, HostUnavailableError, recordRef, type ConnectedHost, type HostLink } from './hosts.ts';
 
@@ -79,7 +79,16 @@ export function gitCommonDir(cwd: string): Promise<string | undefined> {
 
 const SIGNAL_NAMES = new Map<number, string>(Object.entries(osConstants.signals).map(([name, n]) => [n, name]));
 
+/**
+ * Windows UNC and device paths (`\\server\share`, `\\?\…`, `\\.\…`, and the same with forward slashes) are refused
+ * before anything touches them (L7): resolving one can reach the network or a device.
+ */
+export function isUncOrDevicePath(cwd: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32' && /^[\\/]{2}/.test(cwd);
+}
+
 function canonicalDirectory(cwd: string): string {
+  if (isUncOrDevicePath(cwd)) throw new SessionError('cwd_not_found', 'network (UNC) and device paths are not supported as a working directory');
   if (!path.isAbsolute(cwd)) throw new SessionError('cwd_not_found', 'the working directory must be an absolute path');
   let real: string;
   try {
@@ -87,6 +96,7 @@ function canonicalDirectory(cwd: string): string {
   } catch {
     throw new SessionError('cwd_not_found', `${cwd} does not exist`);
   }
+  if (isUncOrDevicePath(real)) throw new SessionError('cwd_not_found', `${cwd} is on a network share; that is not supported as a working directory`);
   if (!statSync(real).isDirectory()) throw new SessionError('cwd_not_found', `${cwd} is not a directory`);
   return real;
 }
@@ -128,6 +138,10 @@ export class SessionManager {
   readonly #live = new Map<string, Live>();
   /** hostId → session id, for the sessions the current host runs. */
   readonly #byHostId = new Map<string, string>();
+  /** Launches between their checks and their record: they count toward the session cap. */
+  #launching = 0;
+  /** Sessions being resumed right now: adoption leaves them alone, and Stop, Resume and Remove refuse them. */
+  readonly #resuming = new Set<string>();
   #unknown: UnknownSession[] = [];
   #groups: GroupModel = EMPTY_GROUP_MODEL;
   #writing: Promise<void> = Promise.resolve();
@@ -152,7 +166,13 @@ export class SessionManager {
   /** Reads sessions.json and groups.json; a file that doesn't load is kept as a `.corrupt-` backup. */
   load(): void {
     const sessions = readStored(this.#sessionsFile, loadSessionsFile, this.#o.log);
-    for (const record of sessions?.sessions ?? []) this.#records.set(record.id, record);
+    const loaded = sessions?.sessions ?? [];
+    const fitted = fitSessionRecords(loaded);
+    if (fitted.evicted.length > 0) {
+      this.#o.log(`sessions.json held ${loaded.length} sessions; forgot the ${fitted.evicted.length} oldest ended one(s) to stay within ${STORAGE_LIMITS.maxSessions}`);
+    }
+    for (const record of fitted.kept) this.#records.set(record.id, record);
+    for (const record of fitted.evicted) void this.#dropFiles(record.id);
     const groups = readStored(this.#groupsFile, loadGroupsFile, this.#o.log);
     if (groups !== undefined) this.#groups = { revision: groups.revision, groups: groups.groups, collapsedBuckets: groups.collapsedBuckets };
   }
@@ -201,8 +221,18 @@ export class SessionManager {
   async launch(request: LaunchRequest): Promise<SessionView> {
     const adapter = this.#o.adapters.get(request.kind);
     if (adapter === undefined) throw new SessionError('agent_not_found', `${request.kind} support is not available in this version yet`);
-    const running = [...this.#records.values()].filter((r) => r.status === 'running' || r.status === 'starting').length;
+    // Counted and reserved synchronously, before the first await, so concurrent launches can't pass the cap.
+    const running = [...this.#records.values()].filter((r) => r.status === 'running' || r.status === 'starting').length + this.#launching;
     if (running >= this.#o.maxSessions) throw new SessionError('too_many_sessions', `at most ${this.#o.maxSessions} sessions can run at once`);
+    this.#launching++;
+    try {
+      return await this.#launch(request);
+    } finally {
+      this.#launching--;
+    }
+  }
+
+  async #launch(request: LaunchRequest): Promise<SessionView> {
     const cwd = canonicalDirectory(request.cwd);
     const bucketKey = bucketKeyFor({ cwd, gitCommonDir: (await (this.#o.gitCommonDir ?? gitCommonDir)(cwd)) ?? null, platform: process.platform });
     const record: SessionRecord = {
@@ -219,7 +249,12 @@ export class SessionManager {
       if (!target.ok) throw new SessionError('unknown_group', 'no such group, or it is another repository\'s bucket');
       if (target.groupId !== undefined) record.groupId = target.groupId;
     }
-    await this.#spawn(record, undefined, request.cols, request.rows);
+    try {
+      await this.#spawn(record, undefined, request.cols, request.rows);
+    } catch (error) {
+      rmSync(path.join(this.#o.paths.state, 'sessions', record.id), { recursive: true, force: true });
+      throw error;
+    }
     this.#records.set(record.id, record);
     this.#persistSessions();
     this.#o.events.publish('session.created', { session: this.#view(record) });
@@ -273,6 +308,7 @@ export class SessionManager {
   /** Asks the host to end the agent; the exit event finishes it. Resolves once the host has the request. */
   async stop(id: string): Promise<SessionView> {
     const record = this.#record(id);
+    if (this.#resuming.has(id)) throw new SessionError('not_running', 'the session is still starting; try again in a moment');
     if (record.status !== 'running' || record.hostTarget === undefined) throw new SessionError('not_running', 'the session is not running');
     const host = this.#o.hosts.current;
     if (host === undefined) throw new SessionError('host_unavailable', 'the session host is not reachable');
@@ -300,14 +336,22 @@ export class SessionManager {
   /** Spawns the agent again on its conversation reference: same session ID, new host target. */
   async resume(id: string): Promise<SessionView> {
     const record = this.#record(id);
-    if (record.status === 'running' || record.status === 'starting') throw new SessionError('not_resumable', 'the session is still running');
+    if (this.#resuming.has(id) || record.status === 'running' || record.status === 'starting') throw new SessionError('not_resumable', 'the session is still running');
     if (record.conversationRef === undefined) throw new SessionError('not_resumable', 'the agent never reported a conversation to resume');
+    // Claimed synchronously, before the first await, so a second Resume is refused instead of starting the agent
+    // twice on one conversation. The old host session's mapping goes now: its late exit must not end this one.
+    this.#resuming.add(id);
+    const before = { status: record.status, hostTarget: record.hostTarget };
     if (record.hostTarget !== undefined) this.#byHostId.delete(record.hostTarget.hostId);
+    record.status = 'starting';
     try {
       await this.#spawn(record, record.conversationRef);
     } catch (error) {
+      if (record.status === 'starting') record.status = before.status;
       if (error instanceof SessionError) throw error;
       throw new SessionError('not_resumable', `the conversation can't be resumed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      this.#resuming.delete(id);
     }
     this.#persistSessions();
     this.#o.events.publish('session.updated', { session: this.#view(record) });
@@ -317,6 +361,7 @@ export class SessionManager {
   /** Close & remove: stop if running, wait for the exit, then delete the record and the session directory. */
   async remove(id: string, waitMs = 15_000): Promise<void> {
     const record = this.#record(id);
+    if (this.#resuming.has(id)) throw new SessionError('not_running', 'the session is still starting; try again in a moment');
     if (record.status === 'running') {
       await this.stop(id);
       if (!(await this.#waitForExit(id, waitMs))) throw new SessionError('not_running', 'the agent did not exit in time; the session is kept');
@@ -324,14 +369,19 @@ export class SessionManager {
     this.#records.delete(id);
     this.#live.delete(id);
     if (record.hostTarget !== undefined) this.#byHostId.delete(record.hostTarget.hostId);
+    await this.#dropFiles(id);
+    this.#persistSessions();
+    this.#o.events.publish('session.removed', { id });
+  }
+
+  /** Deletes a forgotten session's directory and releases its copy reference. */
+  async #dropFiles(id: string): Promise<void> {
     rmSync(path.join(this.#o.paths.state, 'sessions', id), { recursive: true, force: true });
     try {
       await removeVersionRef(this.#o.paths, `session:${id}`);
     } catch (error) {
       this.#o.log(`could not release the copy reference of ${id}: ${error instanceof Error ? error.message : String(error)}`);
     }
-    this.#persistSessions();
-    this.#o.events.publish('session.removed', { id });
   }
 
   patch(id: string, patch: SessionPatch): SessionView {
@@ -397,8 +447,7 @@ export class SessionManager {
   }
 
   /** The host has the exit recorded once sessions.json does; then it can drop its own record. */
-  #forget(hostId: string): void {
-    const host = this.#o.hosts.current;
+  #forget(hostId: string, host: ConnectedHost | undefined = this.#o.hosts.current): void {
     void this.#writing.then(() => host?.client.forget(hostId)).catch(() => {});
   }
 
@@ -411,14 +460,23 @@ export class SessionManager {
     this.#persistSessions();
   }
 
-  /** Matches what the host runs to the records (section 4.1). */
+  /**
+   * Matches what the host runs to the records (section 4.1). It reconciles a snapshot taken before asking the
+   * host: a session launched or resumed while the list is on its way is newer than that list, so it is left
+   * alone (and is not counted as unknown).
+   */
   async adopt(host: ConnectedHost): Promise<void> {
     host.client.on('exit', ({ hostId, exitCode, signal }) => this.onExit(hostId, exitCode, signal));
+    const snapshot = [...this.#records.values()]
+      .filter((r) => !this.#resuming.has(r.id))
+      .map((record) => ({ record, target: record.hostTarget }));
     const listed = await host.client.list();
     const byHostId = new Map(listed.map((s) => [s.hostId, s]));
     const claimed = new Set<string>();
-    for (const record of this.#records.values()) {
-      const target = record.hostTarget;
+    const referenced: string[] = [];
+    for (const { record, target } of snapshot) {
+      // Removed, resumed or relaunched since the snapshot: what the list says about it is out of date.
+      if (this.#records.get(record.id) !== record || record.hostTarget !== target || this.#resuming.has(record.id)) continue;
       if (target === undefined || target.hostMajor !== CURRENT_HOST_MAJOR) continue;
       const info = byHostId.get(target.hostId);
       if (info === undefined) {
@@ -440,17 +498,22 @@ export class SessionManager {
           this.#o.events.publish('session.updated', { session: this.#view(record) });
         }
         if (!this.#live.has(record.id)) this.#track(record.id);
-        await recordRef(this.#o.paths, host.info.versionId, `session:${record.id}`, this.#o.log);
-      } else if (record.status === 'running' || record.status === 'lost' || record.status === 'starting') {
-        this.#recordExit(record, info.exitCode ?? 0, info.signal, this.#live.get(record.id)?.stopRequested === true);
-        this.#forget(target.hostId);
+        referenced.push(record.id);
+      } else {
+        // An exit nobody recorded is recorded now; one already recorded (the coordinator stopped before telling
+        // the host) only needs the host to drop its copy.
+        if (record.status === 'running' || record.status === 'lost' || record.status === 'starting') {
+          this.#recordExit(record, info.exitCode ?? 0, info.signal, this.#live.get(record.id)?.stopRequested === true);
+        }
+        this.#forget(target.hostId, host);
       }
     }
     this.#unknown = listed
-      .filter((s) => !claimed.has(s.hostId))
+      .filter((s) => !claimed.has(s.hostId) && !this.#byHostId.has(s.hostId))
       .map((s) => ({ hostId: s.hostId, pid: s.pid, startedAt: s.startedAt, running: s.running }));
     if (this.#unknown.length > 0) this.#o.log(`the session host runs ${this.#unknown.length} session(s) with no record; they are listed as unknown and left running`);
     this.#persistSessions();
+    for (const id of referenced) await recordRef(this.#o.paths, host.info.versionId, `session:${id}`, this.#o.log);
   }
 
   // -------------------------------------------------------------------------------------------------------
@@ -466,6 +529,7 @@ export class SessionManager {
     this.#writing = this.#writing.then(async () => {
       if (this.#dirty.sessions) {
         this.#dirty.sessions = false;
+        await this.#evictOverCap();
         const sessions = [...this.#records.values()];
         await writeFileAtomic(this.#sessionsFile, serializeStoredFile({ schemaVersion: 1, sessions }), { ensureDir: true });
       }
@@ -474,6 +538,22 @@ export class SessionManager {
         await writeFileAtomic(this.#groupsFile, serializeStoredFile({ schemaVersion: 1, ...this.#groups }), { ensureDir: true });
       }
     }).catch((error: unknown) => this.#o.log(`could not save sessions: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  /**
+   * Keeps sessions.json within STORAGE_LIMITS (count and bytes), so it always loads back: the oldest ended
+   * sessions are forgotten first. A running, starting or reconnectable session is never forgotten.
+   */
+  async #evictOverCap(): Promise<void> {
+    const fitted = fitSessionRecords([...this.#records.values()].filter((r) => !this.#resuming.has(r.id)));
+    for (const record of fitted.evicted) {
+      if (this.#records.get(record.id) !== record) continue;
+      this.#records.delete(record.id);
+      this.#live.delete(record.id);
+      this.#o.events.publish('session.removed', { id: record.id });
+      await this.#dropFiles(record.id);
+    }
+    if (fitted.evicted.length > 0) this.#o.log(`forgot ${fitted.evicted.length} old ended session(s) to keep sessions.json within its limits`);
   }
 
   /** Resolves once everything changed so far is on disk. */

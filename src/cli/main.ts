@@ -5,7 +5,7 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { runCoordinator } from '../coordinator/main.ts';
+import { CoordinatorRunningError, runCoordinator } from '../coordinator/main.ts';
 import { runHost } from '../host/main.ts';
 import { CoordinatorUnreachableError, DashboardOpenError, findCoordinator, openDashboard, stopCoordinator } from './dashboard.ts';
 import { HangarPathError, resolveHangarPaths, type HangarPaths } from '../platform/paths.ts';
@@ -103,16 +103,31 @@ async function start(paths: HangarPaths, io: Io, flags: DashboardFlags): Promise
     io.out(`A coordinator is already running (pid ${running.discovery.pid}).\n`);
     return flags.open ? showDashboard(paths, io, flags) : 0;
   }
-  return runCoordinator(paths, {
-    version: readVersion(),
-    log: (line) => io.err(`${new Date().toISOString()} coordinator: ${line}\n`),
-    ...(flags.port !== undefined && { flags: { bind: { port: flags.port } } }),
-    ...(process.env['AGENT_HANGAR_DEV'] === '1' && { dev: true }),
-    onReady: async (coordinator) => {
-      io.out(`Agent Hangar is running at http://${coordinator.host === '::1' ? '[::1]' : coordinator.host}:${coordinator.port}/ (Ctrl+C to stop)\n`);
-      if (flags.open) await showDashboard(paths, io, flags);
-    },
-  });
+  try {
+    return await runCoordinator(paths, {
+      version: readVersion(),
+      log: (line) => io.err(`${new Date().toISOString()} coordinator: ${line}\n`),
+      ...(flags.port !== undefined && { flags: { bind: { port: flags.port } } }),
+      ...(process.env['AGENT_HANGAR_DEV'] === '1' && { dev: true }),
+      onReady: async (coordinator) => {
+        io.out(`Agent Hangar is running at http://${coordinator.host === '::1' ? '[::1]' : coordinator.host}:${coordinator.port}/ (Ctrl+C to stop)\n`);
+        if (flags.open) await showDashboard(paths, io, flags);
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof CoordinatorRunningError)) throw error;
+    // Another `start` won the lock just now: report it once it answers, as when it was already running.
+    for (let i = 0; i < 25; i++) {
+      const other = await findCoordinator(paths);
+      if (other !== undefined) {
+        io.out(`A coordinator is already running (pid ${other.discovery.pid}).\n`);
+        return flags.open ? showDashboard(paths, io, flags) : 0;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    io.err(`agent-hangar: ${error.message}\n`);
+    return 1;
+  }
 }
 
 async function stop(paths: HangarPaths, io: Io, logout: boolean): Promise<number> {

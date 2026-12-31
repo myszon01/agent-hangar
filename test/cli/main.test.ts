@@ -137,6 +137,36 @@ describe('agent-hangar start and open', () => {
     }
   });
 
+  it('two starts at once give one coordinator; the other reports it', { timeout: 60_000 }, async () => {
+    const { spawn } = await import('node:child_process');
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const home = mkdtempSync(join(tmpdir(), 'ah-cli-twice-'));
+    const main = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
+    const env = { ...process.env, AGENT_HANGAR_HOME: home };
+    const children = [0, 1].map(() => {
+      const c = spawn(process.execPath, [main, 'start', '--no-open', '--port', '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      const state = { out: '', err: '', exit: new Promise<number | null>((resolve) => c.once('exit', resolve)) };
+      c.stdout.on('data', (d) => (state.out += d));
+      c.stderr.on('data', (d) => (state.err += d));
+      return { c, state };
+    });
+    try {
+      // One of them exits, saying another is running; the other keeps running.
+      const loser = await Promise.race(children.map(async (x) => (await x.state.exit, x)));
+      assert.equal(await loser.state.exit, 0, loser.state.err);
+      assert.match(loser.state.out, /already running/);
+      const winner = children.find((x) => x !== loser)!;
+      for (let i = 0; i < 200 && !/running at/.test(winner.state.out); i++) await new Promise((r) => setTimeout(r, 50));
+      assert.match(winner.state.out, /running at/);
+      const stop = spawn(process.execPath, [main, 'stop'], { env, stdio: 'ignore' });
+      await new Promise((resolve) => stop.once('exit', resolve));
+      assert.equal(await winner.state.exit, 0);
+    } finally {
+      for (const x of children) x.c.kill('SIGKILL');
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('rejects bad options', async () => {
     const { runAsync } = await import('../../src/cli/main.ts');
     let err = '';

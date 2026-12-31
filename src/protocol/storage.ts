@@ -23,7 +23,9 @@ export const STORAGE_LIMITS = {
   maxFileBytes: 5 * 1024 * 1024,
   /** inbox.json is fitted below this before every write (fitInboxFile), so it always loads back. */
   maxInboxWriteBytes: 4 * 1024 * 1024,
+  /** sessions.json is fitted to these before every write (fitSessionRecords), so it always loads back. */
   maxSessions: 1000,
+  maxSessionsWriteBytes: 4 * 1024 * 1024,
   maxInboxItems: 10_000,
 } as const;
 
@@ -111,6 +113,55 @@ export function sanitizeSessionRecord(raw: unknown): SessionRecord | undefined {
   return record;
 }
 
+/**
+ * Whether a session can be forgotten to keep sessions.json within its limits: it has ended for good. A running
+ * or starting session, and a lost one whose host target is kept (it may be found again when the host
+ * reconnects), are never forgotten.
+ */
+function isForgettable(record: SessionRecord): boolean {
+  return record.status === 'exited' || record.status === 'crashed' || (record.status === 'lost' && record.hostTarget === undefined);
+}
+
+/** An upper bound of a record's bytes in serializeStoredFile's output (two-space indent, nested 4 deep). */
+function recordBytesInFile(record: SessionRecord): number {
+  const text = JSON.stringify(record, null, 2);
+  let newlines = 0;
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) newlines++;
+  return utf8ByteLength(text) + 4 * (newlines + 1) + 2;
+}
+
+/**
+ * Fits session records to at most `maxCount` records and about `maxBytes` of file, by forgetting the oldest
+ * ended sessions (by creation time) first. Records that can't be forgotten are always kept, even over the limits.
+ */
+export function fitSessionRecords(
+  records: readonly SessionRecord[],
+  limits: { maxCount: number; maxBytes: number } = { maxCount: STORAGE_LIMITS.maxSessions, maxBytes: STORAGE_LIMITS.maxSessionsWriteBytes },
+): { kept: SessionRecord[]; evicted: SessionRecord[] } {
+  let count = records.length;
+  let bytes = 64;
+  const sizes = new Map<SessionRecord, number>();
+  for (const r of records) {
+    const size = recordBytesInFile(r);
+    sizes.set(r, size);
+    bytes += size;
+  }
+  if (count <= limits.maxCount && bytes <= limits.maxBytes) return { kept: [...records], evicted: [] };
+  const candidates = records.filter(isForgettable).sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+  const evicted = new Set<SessionRecord>();
+  for (const r of candidates) {
+    if (count <= limits.maxCount && bytes <= limits.maxBytes) break;
+    evicted.add(r);
+    count--;
+    bytes -= sizes.get(r) ?? 0;
+  }
+  return { kept: records.filter((r) => !evicted.has(r)), evicted: [...evicted] };
+}
+
+/**
+ * Loads sessions.json. Every entry is read (the file is at most maxFileBytes); fitting a list over the count
+ * is the caller's (fitSessionRecords), so a running session is never dropped for being late in the file.
+ */
 export function loadSessionsFile(raw: string): LoadResult<SessionsFile> {
   const env = envelope(raw, 'sessions');
   if (!env.ok) return env;
@@ -118,7 +169,7 @@ export function loadSessionsFile(raw: string): LoadResult<SessionsFile> {
   const sessions: SessionRecord[] = [];
   const seen = new Set<string>();
   let dropped = 0;
-  for (const entry of list.slice(0, STORAGE_LIMITS.maxSessions)) {
+  for (const entry of list) {
     const record = sanitizeSessionRecord(entry);
     if (record === undefined || seen.has(record.id)) dropped++;
     else {
@@ -126,7 +177,6 @@ export function loadSessionsFile(raw: string): LoadResult<SessionsFile> {
       sessions.push(record);
     }
   }
-  dropped += Math.max(0, list.length - STORAGE_LIMITS.maxSessions);
   return { ok: true, value: { schemaVersion: 1, sessions }, dropped };
 }
 

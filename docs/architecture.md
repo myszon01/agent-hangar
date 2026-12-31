@@ -420,7 +420,7 @@ the hook token instead. Every request must pass the `Host` check (L2). Dashboard
 | `POST /api/control/stop` | `agent-hangar stop [--logout]`: the control handshake with its own proof role (`cli-stop`), so a launch-code proof can't stop the coordinator; refused with an `Origin`. `logout` revokes every dashboard credential. Sessions keep running |
 | `GET /api/agents` | Detected agents and versions |
 | `GET /api/fs/dirs?path=&q=` | Launcher directory browsing (directories only, no file contents) |
-| `PUT /api/groups` | Replace the group model with `If-Match: <revision>` |
+| `PUT /api/groups` | Replace the group model with `If-Match: "<revision>"` (strong comparison: a weak `W/` tag never matches; 428 without it, 409 if stale). `GET` and `PUT` answer with the revision as an `ETag` |
 | `PATCH /api/settings` | Settings, including the terminal read-only switch |
 | `POST /api/hooks/:sessionId` | Hook ingress from `notify` (hook token; requests with an `Origin` header are refused) |
 | `GET /api/packs` | Loaded packs (crew-core) |
@@ -935,6 +935,12 @@ backup kept as `<file>.corrupt-<time>`. `schemaVersion` must be an integer from 
 the hand-written `config/settings.json` may omit it. Before each write, `inbox.json` is fitted under 4 MiB
 (oldest resolved items first; then open details shortened and marked `truncated`; as a last resort open items,
 oldest first from the session with the most, never a session's only open permission), so it always loads back.
+`sessions.json` is fitted the same way to at most 1000 records and 4 MiB: the oldest ended sessions (exited,
+crashed, or lost for good) are forgotten first, with their session directories; a running, starting or
+reconnectable session never is. Loading reads every record and applies the same fit, so a session late in a
+long file is never dropped. `<state>/coordinator.lock` (pid and process identity, the lock of
+[8.4](#84-installed-copies-and-upgrades)) is held for a coordinator's lifetime, so two coordinators never share a state directory; a second
+`start` waits up to 3 s for it, then reports the running coordinator, or the holder if it never answers.
 Dropping an open item is logged and sent as a `warning` event. A file with a newer `schemaVersion` than this build knows is refused the
 same way, never downgraded. A session read back as `running` becomes `lost` until the host confirms it, and a
 persisted `running` lifecycle state becomes `unknown`. The sanitisers are in `src/protocol/storage.ts`.
@@ -996,7 +1002,9 @@ session depends on is therefore copied out of it on start:
   safe, since under the takeover guard nobody else can replace it in between; for a stale takeover guard it is
   not quite, so two processes could both take a guard left by a process that crashed while holding it (it is
   held for milliseconds). Accepted. On Windows there is no process identity, so a dead holder's PID reused by an unrelated process
-  keeps the lock until that process exits or someone deletes the file; the timeout error names the holder.
+  keeps the lock until that process exits or someone deletes the file; the timeout error names the holder. For
+  `coordinator.lock`, held for a coordinator's lifetime, that is likelier: after a crash on Windows, `start` may
+  say the state directory is in use by a PID that now belongs to another program, and the file must be deleted.
 - The host writes its own log and rotates it to `.1` past 10 MiB while it runs, under `<log>.lock`, so it and a
   starting coordinator never rotate twice.
 - On Windows, the host is a process of the user's logon session: logging off ends it and its sessions. (Sleep
@@ -1137,7 +1145,7 @@ ingress) · terminal output ⇄ dashboard rendering · pack content ⇄ agents �
 | L10 | Secrets leaking into logs or Notion | Tokens never logged (a redaction helper wraps every logger call that could include headers or env); hook payload text is not logged unless debug is on; env passed to agents is the user's own environment plus the variables we add, listed exhaustively in each adapter (`AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL`, `AGENT_HANGAR_HOOK_TOKEN`, and per agent e.g. `OPENCODE_CONFIG`), never anything we read from config files. |
 | L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only first-party crew-core, pinned by version and an integrity hash shipped in our source, installed with `--ignore-scripts`; hooks and MCP servers refused; skill scripts allowed only for such pinned first-party packs. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
 | L12 | Supply chain (PTY prebuilds, ws, xterm) | Few runtime dependencies (target: the PTY module (a node-pty fork, exact version, each bump's diff reviewed) and `ws` only; the SPA is bundled at build time); committed lockfile; an `npm-shrinkwrap.json` in the published package, since npm ignores a dependency's lockfile under `npx`; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (Founder action). |
-| L13 | A second coordinator or an old host squats the endpoint, or another user binds the port of a coordinator that died | Discovery file and host handshake carry instance IDs and protocol versions; the coordinator refuses a host it didn't verify; the endpoint path is per-user and per-state-directory. The CLI trusts `coordinator.json` only if its PID is alive with the recorded process identity and the server proves the control secret in the control handshake ([5.6](#56-dashboard-authentication)); the secret is never sent, and `/api/health` reveals nothing a squatter could copy. **Accepted**: after a port fallback ([8.3](#83-settings-layers)) a bookmark to `:4317` may reach whoever holds that port later; launch links always carry the actual port, and a bookmark carries no credential. |
+| L13 | A second coordinator or an old host squats the endpoint, or another user binds the port of a coordinator that died | Discovery file and host handshake carry instance IDs and protocol versions; a coordinator holds `<state>/coordinator.lock` for its lifetime, so a second one can't run on the same state ([8.2](#82-files)); the coordinator refuses a host it didn't verify; the endpoint path is per-user and per-state-directory. The CLI trusts `coordinator.json` only if its PID is alive with the recorded process identity and the server proves the control secret in the control handshake ([5.6](#56-dashboard-authentication)); the secret is never sent, and `/api/health` reveals nothing a squatter could copy. **Accepted**: after a port fallback ([8.3](#83-settings-layers)) a bookmark to `:4317` may reach whoever holds that port later; launch links always carry the actual port, and a bookmark carries no credential. |
 
 Out of scope locally: malware running as the same user (it can already read the token file and type into the
 user's terminals), and OS-level sandboxing of agents (agent permission systems and worktrees are the boundary;

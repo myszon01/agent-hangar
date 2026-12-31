@@ -18,7 +18,7 @@ import path from 'node:path';
 import { readFileBounded } from '../platform/files.ts';
 import { ensurePrivateDir } from '../platform/ipc.ts';
 import type { HangarPaths } from '../platform/paths.ts';
-import { processIdentity } from '../platform/lock.ts';
+import { LockTimeoutError, acquireLock, processIdentity, type LockHandle } from '../platform/lock.ts';
 import { loadOrCreateSecret } from '../platform/secret.ts';
 import { DISCOVERY_SCHEMA_VERSION, HTTP_API_VERSION, HTTP_CAPABILITIES } from '../protocol/http.ts';
 import { resolveSettings, type Settings, type SettingsLayer } from '../protocol/settings.ts';
@@ -35,6 +35,8 @@ import { SessionManager } from './sessions.ts';
 export interface CoordinatorOptions {
   version: string;
   log: (line: string) => void;
+  /** How long to wait for the coordinator lock (COORDINATOR_LOCK_WAIT_MS). */
+  lockWaitMs?: number;
   /** CLI flags, the last settings layer. */
   flags?: SettingsLayer;
   dev?: boolean;
@@ -75,9 +77,38 @@ function readUserSettings(paths: HangarPaths, log: (line: string) => void): unkn
   return loaded.value;
 }
 
+/** Another coordinator holds this state directory's lock. */
+export class CoordinatorRunningError extends Error {
+  override name = 'CoordinatorRunningError';
+}
+
+/** How long a start waits for the coordinator lock: long enough for a coordinator that is stopping to let go. */
+export const COORDINATOR_LOCK_WAIT_MS = 3000;
+
+/**
+ * Starts a coordinator. It first takes `<state>/coordinator.lock` and holds it until it closes, so two
+ * coordinators never share one state directory (sessions.json and credentials.json would overwrite each
+ * other). The lock records the PID and process identity, so a coordinator that was killed doesn't block the next.
+ */
 export async function startCoordinator(paths: HangarPaths, options: CoordinatorOptions): Promise<RunningCoordinator> {
-  const log = options.log;
   ensurePrivateDir(paths.state);
+  let lock: LockHandle;
+  try {
+    lock = await acquireLock(path.join(paths.state, 'coordinator.lock'), options.lockWaitMs ?? COORDINATOR_LOCK_WAIT_MS);
+  } catch (error) {
+    if (error instanceof LockTimeoutError) throw new CoordinatorRunningError(`another coordinator is using ${paths.state}: ${error.message}`);
+    throw error;
+  }
+  try {
+    return await startLocked(paths, options, lock);
+  } catch (error) {
+    await lock.release();
+    throw error;
+  }
+}
+
+async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock: LockHandle): Promise<RunningCoordinator> {
+  const log = options.log;
   ensurePrivateDir(paths.runtime);
   const settings = resolveSettings(readUserSettings(paths, log), options.flags ?? {});
   const instanceId = randomBytes(9).toString('base64url');
@@ -182,6 +213,7 @@ export async function startCoordinator(paths: HangarPaths, options: CoordinatorO
       await sessions.flush();
       await credentials.flush();
       removeDiscovery(paths, instanceId);
+      await lock.release();
       log('stopped');
     },
   };
@@ -189,23 +221,33 @@ export async function startCoordinator(paths: HangarPaths, options: CoordinatorO
 
 /** Runs the coordinator until SIGINT, SIGTERM or `agent-hangar stop`. Returns the exit code. */
 export async function runCoordinator(paths: HangarPaths, options: CoordinatorOptions & { onReady?: (c: RunningCoordinator) => void | Promise<void> }): Promise<number> {
-  const coordinator = await startCoordinator(paths, options);
-  // The signal handlers go in before onReady announces the coordinator, so a signal sent as soon as the
-  // "running at" line appears still stops it cleanly.
-  const stopped = new Promise<void>((resolve) => {
-    const stop = (signal: NodeJS.Signals) => {
-      options.log(`${signal}: stopping`);
-      resolve();
-    };
-    process.once('SIGINT', stop);
-    process.once('SIGTERM', stop);
-    void coordinator.stopRequested.then(({ logout }) => {
-      options.log(`stop requested${logout ? ' (all dashboard credentials revoked)' : ''}; sessions keep running in the host`);
-      resolve();
+  // The signal handlers go in before anything starts: a signal during startup is kept until the coordinator
+  // can close cleanly, and one sent as soon as the "running at" line appears still stops it cleanly.
+  let signalled = false;
+  let onSignal: (() => void) | undefined;
+  const handler = (signal: NodeJS.Signals) => {
+    options.log(`${signal}: stopping`);
+    signalled = true;
+    onSignal?.();
+  };
+  process.once('SIGINT', handler);
+  process.once('SIGTERM', handler);
+  try {
+    const coordinator = await startCoordinator(paths, options);
+    const stopped = new Promise<void>((resolve) => {
+      onSignal = resolve;
+      if (signalled) resolve();
+      void coordinator.stopRequested.then(({ logout }) => {
+        options.log(`stop requested${logout ? ' (all dashboard credentials revoked)' : ''}; sessions keep running in the host`);
+        resolve();
+      });
     });
-  });
-  await options.onReady?.(coordinator);
-  await stopped;
-  await coordinator.close();
-  return 0;
+    if (!signalled) await options.onReady?.(coordinator);
+    await stopped;
+    await coordinator.close();
+    return 0;
+  } finally {
+    process.removeListener('SIGINT', handler);
+    process.removeListener('SIGTERM', handler);
+  }
 }

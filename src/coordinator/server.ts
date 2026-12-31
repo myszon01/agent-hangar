@@ -36,6 +36,7 @@ import { ControlChallenges, type CredentialStore, type LaunchCodes } from './aut
 import type { EventLog } from './events.ts';
 import { SessionError, type SessionManager } from './sessions.ts';
 import { SESSION_ERRORS, parseLaunchRequest, parseSessionPatch, sessionIdFromPath } from '../protocol/api.ts';
+import { revisionTag } from '../protocol/groups.ts';
 
 export const SERVER_LIMITS = {
   maxEventStreams: 32,
@@ -89,9 +90,9 @@ const BASE_HEADERS = {
   'Referrer-Policy': 'no-referrer',
 } as const;
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   const text = JSON.stringify(body);
-  res.writeHead(status, { ...BASE_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(text) });
+  res.writeHead(status, { ...BASE_HEADERS, ...headers, 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(text) });
   res.end(text);
 }
 
@@ -249,10 +250,11 @@ export class CoordinatorServer {
     if (sessions === undefined) throw new HttpError(503, 'host_unavailable', 'sessions are not available');
     try {
       if (parts[2] === 'groups') {
-        if (method === 'GET') return sendJson(res, 200, { groups: sessions.groups });
+        if (method === 'GET') return sendJson(res, 200, { groups: sessions.groups }, { ETag: revisionTag(sessions.groups) });
         if (method !== 'PUT') throw notFound();
         const ifMatch = req.headers['if-match'];
-        return sendJson(res, 200, { groups: sessions.putGroups(typeof ifMatch === 'string' ? ifMatch : undefined, await readJsonBody(req)) });
+        const groups = sessions.putGroups(typeof ifMatch === 'string' ? ifMatch : undefined, await readJsonBody(req));
+        return sendJson(res, 200, { groups }, { ETag: revisionTag(groups) });
       }
       if (parts.length === 3) {
         if (method === 'GET') return sendJson(res, 200, { sessions: sessions.views() });

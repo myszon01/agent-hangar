@@ -28,7 +28,7 @@ export class CoordinatorUnreachableError extends Error {
 
 const UNREACHABLE =
   'the coordinator (pid %PID%) is running but refusing connections; another process may be flooding it. ' +
-  'Try again in a moment, or stop that process; restarting the coordinator also works.';
+  'Try again once it stops, or end the process that holds the connections.';
 
 async function getJson(url: string, init: RequestInit = {}, timeoutMs = 2000): Promise<{ status: number; body: unknown } | undefined> {
   try {
@@ -56,7 +56,11 @@ export interface VerifiedCoordinator {
 const post = (url: string, body: unknown) =>
   getJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
-/** `request`, tried up to 3 times over about a second while it gets no HTTP answer at all. */
+/**
+ * `request`, tried up to 3 times over about a second while it gets no HTTP answer at all. Only for requests
+ * that are safe to repeat (health, the stateless challenge); a launch code or a stop is sent once, since a reply
+ * lost after the coordinator acted would make the retry's proof look like a replay.
+ */
 async function withRetry<T>(request: () => Promise<T | undefined>): Promise<T | undefined> {
   for (let attempt = 0; ; attempt++) {
     const result = await request();
@@ -125,8 +129,8 @@ export async function openDashboard(
   const secret = loadOrCreateSecret(paths, 'control');
   const launcher = options.print === true ? undefined : newLauncherName();
   const proof = controlProof(secret, 'cli', serverNonce, clientNonce, discovery.port);
-  const answer = await withRetry(() => post(`${url}api/auth/launch-code`, { clientNonce, serverNonce, proof, ...(launcher !== undefined && { launcher }) }));
-  if (answer === undefined) throw new DashboardOpenError(UNREACHABLE.replace('%PID%', String(discovery.pid)));
+  const answer = await post(`${url}api/auth/launch-code`, { clientNonce, serverNonce, proof, ...(launcher !== undefined && { launcher }) });
+  if (answer === undefined) throw new DashboardOpenError(`the coordinator (pid ${discovery.pid}) did not answer; run the command again`);
   const minted = answer.status === 200 ? parseLaunchCodeResponse(answer.body) : undefined;
   if (minted === undefined) throw new DashboardOpenError(`the coordinator at ${url} did not give a launch code (HTTP ${answer.status})`);
   const codeUrl = `${url}#code=${minted.code}`;
@@ -146,13 +150,17 @@ export async function stopCoordinator(paths: HangarPaths, coordinator: VerifiedC
   const url = dashboardUrl(discovery);
   const secret = loadOrCreateSecret(paths, 'control');
   const proof = controlProof(secret, 'cli-stop', serverNonce, clientNonce, discovery.port);
-  const answer = await withRetry(() => post(`${url}api/control/stop`, { clientNonce, serverNonce, proof, logout: options.logout }));
-  if (answer === undefined) throw new DashboardOpenError(UNREACHABLE.replace('%PID%', String(discovery.pid)));
-  if (answer.status !== 200) throw new DashboardOpenError(`the coordinator at ${url} refused to stop (HTTP ${answer.status})`);
+  const answer = await post(`${url}api/control/stop`, { clientNonce, serverNonce, proof, logout: options.logout });
+  // No answer may still mean it is stopping (the reply was lost): the discovery file going away says so.
+  if (answer !== undefined && answer.status !== 200) throw new DashboardOpenError(`the coordinator at ${url} refused to stop (HTTP ${answer.status})`);
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     if (readDiscovery(paths)?.instanceId !== discovery.instanceId) return;
     await new Promise((r) => setTimeout(r, 100));
   }
-  throw new DashboardOpenError(`the coordinator (pid ${discovery.pid}) said it would stop but is still running`);
+  throw new DashboardOpenError(
+    answer === undefined
+      ? `the coordinator (pid ${discovery.pid}) did not answer the stop request and is still running; run the command again`
+      : `the coordinator (pid ${discovery.pid}) said it would stop but is still running`,
+  );
 }
