@@ -243,8 +243,11 @@ describe('sessions: launch, stop, resume, remove', () => {
         const host = await connect(o);
         const spawn = host.client.spawn.bind(host.client);
         host.client.spawn = async (request) => {
+          // Listening before the spawn: the exit can arrive before the reply's await resumes (on a slow runner the
+          // agent's 200 ms exit beats it), and a listener added after it would wait forever.
+          const exited = new Promise<void>((resolve) => host.client.once('exit', () => setTimeout(resolve, 50)));
           const info = await spawn(request);
-          await new Promise<void>((resolve) => host.client.once('exit', () => setTimeout(resolve, 50)));
+          await exited;
           return info;
         };
         return host;

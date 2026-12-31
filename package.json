@@ -27,7 +27,7 @@
     "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json && tsc -p web/tsconfig.json && tsc -p test/ui/tsconfig.json",
     "lint": "eslint .",
-    "test": "node --test \"test/**/*.test.ts\"",
+    "test": "node --test --test-timeout=120000 \"test/**/*.test.ts\"",
     "check": "npm run lint && npm run typecheck && npm test && npm run build",
     "dev": "node src/cli/main.ts",
     "pack:smoke": "node scripts/pack-smoke.mjs",
