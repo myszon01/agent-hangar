@@ -358,8 +358,8 @@ export class HostServer {
       case 'da1': {
         const session = this.#running(request.hostId);
         const { pending } = session.da1;
-        session.da1 = { answering: request.answer, pending: [] };
-        if (request.answer) for (const at of pending) if (at > request.fromOffset) session.proc.write(DA1_REPLY);
+        for (const at of pending) if (at > request.fromOffset && at <= request.toOffset) session.proc.write(DA1_REPLY);
+        session.da1 = { answering: request.answer, pending: pending.filter((at) => at > request.toOffset) };
         return { offset: session.ring.endOffset };
       }
       case 'resize': {

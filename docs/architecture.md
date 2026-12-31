@@ -508,12 +508,18 @@ is from another instance or older than the buffer, the server sends a single `re
   - While no tab does, the session host answers it with xterm.js's own reply, `CSI ? 1 ; 2 c`, as soon as its VT
     tracker reads it ([7](#7-reconnect-and-resync)). Nobody answers the other queries then, so order can't break.
   - The terminal hub tells the host which, with the host's `da1` request, whenever the size owner comes or goes.
-    When the owner leaves with no tab to take over, the host also answers the queries its tab was never sent
-    (after the offset that tab had reached), in order.
-  - A new session starts with the host not answering, for `LAUNCH_GRACE_MS` (1.5 s): the tab that launched it
-    treats its output from offset 0 as live and answers its startup queries in order. If no tab owns it by then,
-    the host answers the DA1 queries read so far, then each one as it comes. `hello.answeredTo` tells a tab where
-    the host has answered, and the launching tab treats the output below it as replay.
+  - Each query is answered once, by whoever saw it first. The hub keeps one offset per session: every DA1 that
+    ends at or below it has been dealt with. While the host answers, that is everything so far. A tab that owns
+    the terminal deals with what it is sent live, from its `hello.liveFrom`. When it stops owning (it closes, or
+    another tab takes the size), the offset moves to what it was sent, so the host, or the next owner, starts
+    after it: a query the tab answered is never answered again, however long after it closes.
+  - When a tab takes ownership and its live output starts above that offset, the queries in between were seen by
+    nobody (no tab owned the terminal, and the host was waiting): the host answers them then, once.
+  - A new session starts with the host not answering, for `LAUNCH_GRACE_MS` (1.5 s). The tab that launched it says
+    so (`launched=1` on its first connection) and is live from offset 0, so it answers the startup queries in
+    order. If no tab owns the terminal when the grace ends, the host answers the DA1 queries read so far, then
+    each as it comes; if one does, nothing changes. A tab that attaches during the grace without having launched
+    the run sees the startup queries as replay, so the host answers their DA1 when that tab takes ownership.
   - Handover: the switch is one request to the host, sent when ownership changes, so a DA1 that arrives in the few
     milliseconds between the owner tab's change and the host's can be answered twice or not at all. A program
     that waits on DA1 at that moment is rare (it is at start, or when someone opens or closes the terminal).
@@ -748,7 +754,8 @@ Rules:
   shadow the item a decision (6.9) will be matched against.
 - A fallback signal within 2 s *after* a hook's wait (a `permission` or `question` item) is the same event seen
   twice and adds nothing. Any other hook item (a finished turn's `review`, an `error`) is a different event: a
-  wait the agent signals just after it (Codex finishing a turn, then asking for approval) still raises an item.
+  wait the agent signals just after it (Codex finishing a turn, then asking for approval) still raises an item. While a hook's wait is open, a fallback signal adds nothing at all: the session already says it needs the
+  person, with more than a bell can say.
 - Reserved kinds (`decide`, `connector-write`) can't be resolved through `POST /api/inbox/:id/resolve`.
   `expiresAt` is set only by the v0.2 remote flows; an expired item can't be resolved.
 - Attention priority: `needs-you` (open `permission`, `question` or the reserved kinds) → `review` → `error`

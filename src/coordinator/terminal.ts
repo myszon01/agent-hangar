@@ -41,6 +41,10 @@ interface Viewer {
   size?: { cols: number; rows: number };
   /** It was sent a gap: once its replay ends, the program is asked to repaint (section 7). */
   repaint?: true;
+  /** It launched the run (`launched=1`), on its first connection. */
+  launched: boolean;
+  /** Output from here is live for it (its hello said so): it answers terminal queries there while it owns. */
+  liveFrom: number;
 }
 
 interface Stream {
@@ -73,16 +77,21 @@ interface Stream {
 }
 
 interface Da1State {
-  /** What the host was last told; a new session's host starts not answering. */
+  /** Whether the host answers DA1 now (what it was last told); a new session's host starts not answering. */
   host: boolean;
   /** Just after a launch: the launching tab may still attach and answer from offset 0. */
   grace: boolean;
-  /** When the host next starts answering, the queries it read after this offset are answered first. */
-  from: number;
-  /** The host answered DA1 below this offset (when it stopped), or up to now while `host`. */
-  answeredTo: number | undefined;
+  /**
+   * Every DA1 query that ends at or below this offset has been dealt with: answered by the host, or seen live by
+   * the tab that owned the terminal then. MAX while the host answers.
+   */
+  handled: number;
+  /** The launching tab, between its hello and taking the size: it answers as owner already (section 5.4). */
+  claimant: Viewer | undefined;
   chain: Promise<void>;
 }
+
+const ALL = Number.MAX_SAFE_INTEGER;
 
 /** How long a just-launched session waits for its launching tab before the host answers its DA1 queries. */
 export const LAUNCH_GRACE_MS = 1500;
@@ -134,37 +143,63 @@ export class TerminalHub {
       stream.da1.grace = true;
       setTimeout(() => {
         stream.da1.grace = false;
-        stream.da1.from = 0;
-        this.#syncDa1(stream);
+        if (stream.sizeOwner === undefined) this.#da1Host(stream);
       }, LAUNCH_GRACE_MS).unref();
-    } else this.#syncDa1(stream); // adopted: from now on (what it sent before was a past coordinator's to answer)
+    } else if (stream.sizeOwner === undefined) {
+      // Adopted: from now on (what it sent before this coordinator watched was a past coordinator's to answer).
+      stream.da1.handled = ALL;
+      this.#da1Host(stream);
+    }
     await this.#reattach(stream, undefined);
   }
 
-  /**
-   * DA1 is answered by the size owner's tab, in order with its other replies, and by the host while no tab owns
-   * the terminal (section 5.4). Told to the host here, one switch at a time; a host that predates the switch
-   * answers nothing, as before, and its tabs answer DA1 as owner.
+  /*
+   * DA1 (section 5.4) is answered by the tab that owns the terminal, in order with its other replies, and by the
+   * host while no tab does. `da1.handled` says which queries have been dealt with, so each is answered once, by
+   * whoever saw it first. The switches go to the host one at a time; a host that predates them refuses the
+   * first, and is left alone (its tabs answer DA1 as owner, as before).
    */
-  #syncDa1(stream: Stream): void {
+
+  /**
+   * No tab owns the terminal: the host answers from now on, and first the queries nobody dealt with. The state
+   * changes at once, not when the host replies, so a tab whose hello is sent meanwhile counts them as dealt with.
+   */
+  #da1Host(stream: Stream): void {
     const da1 = stream.da1;
-    da1.chain = da1.chain.then(async () => {
-      const want = stream.sizeOwner === undefined && !da1.grace;
-      if (want === da1.host || this.#da1Unsupported.has(stream.client) || this.#streams.get(stream.hostId) !== stream) return;
+    if (da1.host || da1.grace || stream.sizeOwner !== undefined || da1.claimant !== undefined || this.#da1Unsupported.has(stream.client)) return;
+    const from = da1.handled;
+    da1.host = true;
+    da1.handled = ALL;
+    this.#da1Request(stream, async () => (await stream.client.da1(stream.hostId, true, from, ALL)) !== undefined);
+  }
+
+  /** `viewer` owns the terminal now: it answers from its `liveFrom`; the host answers what lies between. */
+  #da1Tab(stream: Stream, viewer: Viewer): void {
+    const da1 = stream.da1;
+    const from = viewer.liveFrom;
+    if (this.#da1Unsupported.has(stream.client) || from === ALL) return;
+    if (da1.host) {
+      // The tab answers what it sees live; until the host has the switch, it answers too (the handover window).
+      da1.host = false;
+      da1.handled = from;
+      this.#da1Request(stream, async () => (await stream.client.da1(stream.hostId, false, ALL, ALL)) !== undefined);
+    } else if (from > da1.handled) {
+      // Output nobody saw live (no tab owned it, and the host waited for the launching tab): the host answers it.
+      const lo = da1.handled;
+      da1.handled = from;
+      this.#da1Request(stream, async () => (await stream.client.da1(stream.hostId, false, lo, from)) !== undefined);
+    }
+  }
+
+  /** The state changed already; this tells the host, one request at a time. False: a host from before this. */
+  #da1Request(stream: Stream, send: () => Promise<boolean>): void {
+    stream.da1.chain = stream.da1.chain.then(async () => {
+      if (this.#da1Unsupported.has(stream.client) || this.#streams.get(stream.hostId) !== stream) return;
       try {
-        const offset = await stream.client.da1(stream.hostId, want, Math.min(da1.from, Number.MAX_SAFE_INTEGER));
-        if (offset === undefined) {
-          this.#da1Unsupported.add(stream.client);
-          return;
-        }
-        da1.host = want;
-        da1.answeredTo = want ? Number.MAX_SAFE_INTEGER : offset;
-        da1.from = Number.MAX_SAFE_INTEGER;
+        if (!(await send())) this.#da1Unsupported.add(stream.client);
       } catch {
         // The session ended, or the host went away: a new stream starts afresh.
       }
-      // Ownership may have changed again while the host answered.
-      if ((stream.sizeOwner === undefined && !da1.grace) !== da1.host && !this.#da1Unsupported.has(stream.client)) this.#syncDa1(stream);
     });
   }
 
@@ -175,13 +210,13 @@ export class TerminalHub {
   }
 
   /** An authenticated socket for session `id`, wanting output from `offset` (null: from the start). */
-  async open(id: string, ws: WebSocket, offset: number | null): Promise<void> {
+  async open(id: string, ws: WebSocket, offset: number | null, launched = false): Promise<void> {
     const target = this.#o.sessions.terminalTarget(id);
     if (target === undefined) return ws.close(TERMINAL_CLOSE.unknownSession, 'unknown session');
     if (!target.running) return this.#ended(id, ws, offset, target.exit);
     this.#listen(target.host);
     const stream = this.#stream(id, target.hostId, target.host.client);
-    const viewer: Viewer = { ws, sent: offset ?? 0, replayEnd: undefined, pending: [] };
+    const viewer: Viewer = { ws, sent: offset ?? 0, replayEnd: undefined, pending: [], launched, liveFrom: ALL };
     stream.viewers.add(viewer);
     ws.on('message', (data, isBinary) => this.#onMessage(stream, viewer, data, isBinary));
     ws.on('close', () => this.#leave(stream, viewer));
@@ -222,7 +257,7 @@ export class TerminalHub {
         sessionId, hostId, client, viewers: new Set(), cols: 0, rows: 0, sizeOwner: undefined, chain: Promise.resolve(), attached: false,
         start: { offset: 0, preamble: undefined }, repainting: false, watched: false, scanned: undefined, detector: new FallbackDetector(),
         lastSignalAt: Number.NEGATIVE_INFINITY, heldSignal: undefined, heldTimer: undefined,
-        da1: { host: false, grace: false, from: Number.MAX_SAFE_INTEGER, answeredTo: undefined, chain: Promise.resolve() },
+        da1: { host: false, grace: false, handled: 0, claimant: undefined, chain: Promise.resolve() },
       };
       this.#streams.set(hostId, stream);
     }
@@ -297,8 +332,13 @@ export class TerminalHub {
   #started(stream: Stream, viewer: Viewer, startOffset: number, endOffset: number): void {
     const pending = viewer.pending ?? [];
     viewer.pending = undefined;
-    const answeredTo = stream.da1.answeredTo === undefined ? undefined : Math.min(stream.da1.answeredTo, endOffset);
-    send(viewer.ws, { type: 'hello', offset: endOffset, cols: stream.cols, rows: stream.rows, readOnly: false, sizeOwner: stream.sizeOwner === viewer, ...(answeredTo !== undefined && answeredTo > 0 && { answeredTo }) });
+    // Live from here: what the host had is replay, except for the launching tab, live from what nobody has dealt with.
+    // (A host from before 5.4's DA1 rule never answers: there the launching tab answers all, as it did then.)
+    const unanswered = this.#da1Unsupported.has(stream.client) ? 0 : stream.da1.handled;
+    viewer.liveFrom = viewer.launched ? Math.min(unanswered, endOffset) : endOffset;
+    if (viewer.launched && stream.sizeOwner === undefined) stream.da1.claimant = viewer;
+    viewer.launched = false;
+    send(viewer.ws, { type: 'hello', offset: endOffset, cols: stream.cols, rows: stream.rows, readOnly: false, sizeOwner: stream.sizeOwner === viewer, liveFrom: viewer.liveFrom });
     // Still ahead (output can't shrink, so only if the list above failed): start again from what the ring holds.
     if (viewer.sent > endOffset) viewer.sent = startOffset;
     if (startOffset > viewer.sent) this.#gap(stream, viewer, startOffset);
@@ -445,8 +485,11 @@ export class TerminalHub {
 
   #takeSize(stream: Stream, viewer: Viewer): void {
     if (stream.sizeOwner === viewer) return;
+    const before = stream.sizeOwner ?? stream.da1.claimant;
+    stream.da1.claimant = undefined;
+    if (before !== undefined && before !== viewer) this.#ownerLeft(stream, before);
     stream.sizeOwner = viewer;
-    this.#syncDa1(stream);
+    this.#da1Tab(stream, viewer);
     this.#applySize(stream, viewer);
   }
 
@@ -454,18 +497,27 @@ export class TerminalHub {
     for (const v of stream.viewers) if (v.pending === undefined) send(v.ws, { type: 'size', cols: stream.cols, rows: stream.rows, sizeOwner: stream.sizeOwner === v });
   }
 
+  /** The owner's tab dealt with the queries it was sent live: the next one to answer starts after them. */
+  #ownerLeft(stream: Stream, viewer: Viewer): void {
+    const da1 = stream.da1;
+    if (viewer.liveFrom === ALL || da1.host) return; // never live (it answered nothing), or the host answers
+    da1.handled = Math.max(da1.handled, viewer.sent);
+  }
+
   #leave(stream: Stream, viewer: Viewer): void {
     if (!stream.viewers.delete(viewer)) return;
+    if (stream.da1.claimant === viewer) {
+      stream.da1.claimant = undefined;
+      this.#ownerLeft(stream, viewer);
+      this.#da1Host(stream);
+    }
     if (stream.sizeOwner === viewer) {
       // The size goes to the viewer that joined last (the one most likely in front of someone), and the PTY follows.
+      this.#ownerLeft(stream, viewer);
       stream.sizeOwner = undefined;
       const next = [...stream.viewers].reverse().find((v) => v.size !== undefined && v.pending === undefined);
       if (next !== undefined) this.#takeSize(stream, next);
-      else {
-        // The host takes over DA1, from what the owner's tab was last sent (later queries it never saw).
-        stream.da1.from = Math.min(stream.da1.from, viewer.sent);
-        this.#syncDa1(stream);
-      }
+      else this.#da1Host(stream);
     }
     if (stream.viewers.size > 0 || stream.watched) return;
     // The stream stays (until the session exits) so the next viewer's attach queues behind this detach.

@@ -254,9 +254,9 @@ export class HostClient extends EventEmitter<HostClientEvents> {
    * Tells the host whether it answers DA1 for a session (section 5.4). Resolves to the output offset at the
    * switch, or undefined from a host that predates the request.
    */
-  async da1(hostId: string, answer: boolean, fromOffset: number): Promise<number | undefined> {
+  async da1(hostId: string, answer: boolean, fromOffset: number, toOffset: number): Promise<number | undefined> {
     try {
-      const result = await this.#request({ op: 'da1', hostId, answer, fromOffset });
+      const result = await this.#request({ op: 'da1', hostId, answer, fromOffset, toOffset });
       const offset = isRecord(result) ? result['offset'] : undefined;
       return typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0 ? offset : undefined;
     } catch (error) {

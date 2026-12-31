@@ -940,9 +940,12 @@ interface Viewer {
   closed: Promise<{ code: number; reason: string }>;
 }
 
-function viewer(h: Harness, id: string, options: { offset?: number; origin?: string; credential?: string | null; protocol?: string } = {}): Promise<Viewer> {
+function viewer(h: Harness, id: string, options: { offset?: number; origin?: string; credential?: string | null; protocol?: string; launched?: boolean } = {}): Promise<Viewer> {
   const port = h.coordinator.port;
-  const url = `ws://127.0.0.1:${port}/api/sessions/${id}/terminal${options.offset !== undefined ? `?offset=${options.offset}` : ''}`;
+  const query = new URLSearchParams();
+  if (options.offset !== undefined) query.set('offset', String(options.offset));
+  if (options.launched === true) query.set('launched', '1');
+  const url = `ws://127.0.0.1:${port}/api/sessions/${id}/terminal${query.size > 0 ? `?${query}` : ''}`;
   const ws = new WebSocket(url, options.protocol ?? 'agent-hangar.terminal.v1', { origin: options.origin ?? `http://127.0.0.1:${port}` });
   const messages: Record<string, unknown>[] = [];
   const chunks: Buffer[] = [];
@@ -971,6 +974,115 @@ function viewer(h: Harness, id: string, options: { offset?: number; origin?: str
     ws.once('error', reject);
   });
 }
+
+/**
+ * A tab as xterm.js is one: it owns the terminal (it sends its size) and answers the queries in its live output
+ * (from `hello.liveFrom`), in order. It records which queries it saw at all.
+ */
+async function answeringTab(h: Harness, id: string, options: { launched?: boolean } = {}) {
+  const v = await viewer(h, id, options);
+  let liveFrom = Number.POSITIVE_INFINITY;
+  const seen: string[] = [];
+  v.ws.on('message', (data, isBinary) => {
+    if (!isBinary) {
+      const m = JSON.parse(String(data)) as Record<string, unknown>;
+      if (m['type'] === 'hello') {
+        liveFrom = m['liveFrom'] as number;
+        v.ws.send(JSON.stringify({ type: 'resize', cols: 80, rows: 24 }));
+      }
+      return;
+    }
+    const frame = decodeOutputFrame(new Uint8Array(data as Buffer))!;
+    const text = Buffer.from(frame.data).toString('latin1');
+    /* eslint-disable-next-line no-control-regex -- terminal queries */
+    for (const match of text.matchAll(/\x1b\[6n|\x1b\]11;\?\x1b\\|\x1b\[c/g)) {
+      seen.push(match[0]);
+      if (frame.offset + match.index + match[0].length <= liveFrom) continue; // replay: not answered
+      const reply = match[0] === '\x1b[6n' ? '\x1b[1;1R' : match[0] === '\x1b[c' ? '\x1b[?1;2c' : '\x1b]11;rgb:0000/0000/0000\x1b\\';
+      v.ws.send(JSON.stringify({ type: 'input', data: reply }));
+    }
+  });
+  return { ...v, seen };
+}
+
+describe('sessions: terminal queries (section 5.4)', () => {
+  const answersOf = (h: Harness, id: string) => {
+    const dir = path.join(h.paths.state, 'sessions', id);
+    const all = readdirSync(dir).filter((f) => f.startsWith('input-')).map((f) => readFileSync(path.join(dir, f), 'utf8')).join('').split('\n').filter(Boolean).map((l) => JSON.parse(l) as string).join('');
+    /* eslint-disable no-control-regex -- terminal replies */
+    return { da1: all.match(/\x1b\[\?[\d;]*c/g)?.length ?? 0, cpr: all.match(/\x1b\[\d+;\d+R/g)?.length ?? 0, osc11: all.match(/\x1b\]11;/g)?.length ?? 0, all };
+    /* eslint-enable no-control-regex */
+  };
+  // The PTY is in line mode: what is typed into the agent reaches it when a line ends.
+  const flush = async (h: Harness, id: string, word: string) => {
+    await h.coordinator.hosts.current!.client.write(hostIdOf(h.paths, id), `${word}\r`);
+    await eventually(() => answersOf(h, id).all.includes(word));
+  };
+  const hostIdOf = (paths: Paths, id: string) =>
+    (JSON.parse(readFileSync(path.join(paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; hostTarget: { hostId: string } }[] }).sessions.find((s) => s.id === id)!.hostTarget.hostId;
+  // On Windows, ConPTY answers DA1 and the cursor report itself and doesn't pass them on (section 10): there the
+  // answers are ConPTY's, and no tab sees the queries. Everywhere, each query gets exactly one answer.
+  const conpty = process.platform === 'win32';
+
+  it('the launching tab answers the startup queries; closed later, nothing answers them again (nor a probe it answered)', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      const tab = await answeringTab(h, s.id, { launched: true });
+      await h.coordinator.sessions.flush();
+      await eventually(() => tab.output().includes('fake agent ready'));
+      await new Promise((r) => setTimeout(r, LAUNCH_GRACE_MS + 1000)); // past the grace, as the reviewer did
+      tab.ws.close();
+      await tab.closed;
+      await new Promise((r) => setTimeout(r, 300));
+      await flush(h, s.id, 'one');
+      // Once each, on every OS: if ConPTY answered a query and also passed it on, the tab's answer would be a second.
+      const seen = JSON.stringify(tab.seen);
+      assert.deepEqual([answersOf(h, s.id).da1, answersOf(h, s.id).cpr], [1, 1], `once each: ${JSON.stringify(answersOf(h, s.id).all)}; the tab saw ${seen}`);
+      if (!conpty) assert.deepEqual(tab.seen, ['\x1b[6n', '\x1b[c'], 'the queries reach the tab, which answers them');
+
+      // Client A's sequence: an owner tab answers a probe and closes about 30 ms later. No answer comes again.
+      const other = await answeringTab(h, s.id);
+      await eventually(() => other.messages.some((m) => m['type'] === 'size' || m['type'] === 'hello'));
+      await new Promise((r) => setTimeout(r, 200));
+      other.ws.send(JSON.stringify({ type: 'input', data: 'queries\r' }));
+      await eventually(() => other.output().includes('got queries'));
+      await new Promise((r) => setTimeout(r, 30));
+      other.ws.close();
+      await other.closed;
+      await new Promise((r) => setTimeout(r, 500));
+      await flush(h, s.id, 'two');
+      const after = answersOf(h, s.id);
+      assert.deepEqual([after.da1, after.cpr], [2, 2], `once each: ${JSON.stringify(after.all)}`);
+      if (!conpty) assert.equal(after.osc11, 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a tab that attaches during the grace but didn\'t launch: the host answers the startup DA1 it saw as replay, once', async () => {
+    const h = await harness();
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await h.coordinator.sessions.flush();
+      await new Promise((r) => setTimeout(r, 300));
+      const tab = await answeringTab(h, s.id);
+      await eventually(() => tab.output().includes('fake agent ready'));
+      await new Promise((r) => setTimeout(r, LAUNCH_GRACE_MS + 500));
+      await flush(h, s.id, 'one');
+      const got = answersOf(h, s.id);
+      assert.equal(got.da1, 1, `one DA1 answer: ${JSON.stringify(got.all)}`);
+      assert.equal(got.cpr, conpty ? 1 : 0, 'the cursor report: only ConPTY answers it there; replay here');
+      tab.ws.close();
+      await tab.closed;
+      await new Promise((r) => setTimeout(r, 300));
+      await flush(h, s.id, 'two');
+      assert.equal(answersOf(h, s.id).da1, 1, 'and not again when it closes');
+    } finally {
+      await h.close();
+    }
+  });
+});
 
 describe('sessions: terminal WebSocket', () => {
   it('an ended session keeps its last output: replayed read-only after a reconnect and after a coordinator restart', async () => {

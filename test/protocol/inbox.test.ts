@@ -241,6 +241,16 @@ describe('review fixes (PR #2)', () => {
     assert.equal(h.apply({ type: 'fallback', title: 'Bell' }).created.length, 1, 'a later bell is a new event');
   });
 
+  it('a fallback adds nothing while a hook\'s wait is open, however long after', () => {
+    const h = harness();
+    h.apply({ type: 'permission', title: 'p', agentRequestId: 'tu_1' });
+    h.advance(60_000);
+    assert.equal(h.apply({ type: 'fallback', title: 'The agent rang the terminal bell', bare: true }).created.length, 0);
+    h.apply({ type: 'tool-finished', agentRequestId: 'tu_1' });
+    h.advance(INBOX_LIMITS.fallbackSupersedeMs + 1);
+    assert.equal(h.apply({ type: 'fallback', title: 'Bell', bare: true }).created.length, 1, 'once it is answered, a bell counts');
+  });
+
   it('only a hook\'s wait suppresses a fallback item; a review just before it does not', () => {
     const h = harness();
     h.apply({ type: 'turn-finished' });

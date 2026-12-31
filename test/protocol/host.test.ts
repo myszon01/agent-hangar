@@ -104,8 +104,8 @@ describe('parseHostRequest', () => {
     assert.deepEqual(ok({ t: 'req', id: 3, op: 'write', hostId: HID, data: 'ls\r' }).request, { op: 'write', hostId: HID, data: 'ls\r' });
     assert.deepEqual(ok({ t: 'req', id: 4, op: 'resize', hostId: HID, cols: 100, rows: 30 }).request, { op: 'resize', hostId: HID, cols: 100, rows: 30 });
     assert.deepEqual(ok({ t: 'req', id: 5, op: 'attach', hostId: HID, fromOffset: 42 }).request, { op: 'attach', hostId: HID, fromOffset: 42 });
-    for (const op of ['kill', 'detach', 'forget']) assert.deepEqual(ok({ t: 'req', id: 6, op, hostId: HID }).request, { op, hostId: HID });    assert.deepEqual(ok({ t: 'req', id: 7, op: 'da1', hostId: HID, answer: true, fromOffset: 0 }).request, { op: 'da1', hostId: HID, answer: true, fromOffset: 0 });
-    for (const extra of [{ answer: 'yes', fromOffset: 0 }, { answer: true, fromOffset: -1 }, { answer: true }, { answer: false, fromOffset: 0, more: 1 }]) {
+    for (const op of ['kill', 'detach', 'forget']) assert.deepEqual(ok({ t: 'req', id: 6, op, hostId: HID }).request, { op, hostId: HID });    assert.deepEqual(ok({ t: 'req', id: 7, op: 'da1', hostId: HID, answer: true, fromOffset: 0, toOffset: 9 }).request, { op: 'da1', hostId: HID, answer: true, fromOffset: 0, toOffset: 9 });
+    for (const extra of [{ answer: 'yes', fromOffset: 0, toOffset: 0 }, { answer: true, fromOffset: -1, toOffset: 0 }, { answer: true, fromOffset: 0 }, { answer: false, fromOffset: 0, toOffset: 0, more: 1 }]) {
       bad({ t: 'req', id: 8, op: 'da1', hostId: HID, ...extra }, 'bad_da1');
     }
   });

@@ -236,10 +236,11 @@ export const PREAMBLE_PATTERN = /^(?:\x1b\[\?\d{1,4}[hl]){0,16}$/;
 /** Server-to-client JSON text frames. */
 export type TerminalServerMessage =
   /**
-   * `answeredTo`: the session host answered DA1 in the output below it (section 5.4), so a tab that would treat
-   * that output as live (the one that launched the run) treats it as replay. Absent: no such output.
+   * `liveFrom`: output from here on is live for this tab, and it answers terminal queries in it while it owns the
+   * terminal (section 5.4); below it, replay. `offset` unless the tab launched the run (`launched=1`): then from
+   * where queries were last answered by the host, or 0.
    */
-  | { type: 'hello'; offset: number; cols: number; rows: number; readOnly: boolean; sizeOwner: boolean; answeredTo?: number }
+  | { type: 'hello'; offset: number; cols: number; rows: number; readOnly: boolean; sizeOwner: boolean; liveFrom?: number }
   | { type: 'replay-start'; from: number }
   | { type: 'replay-end'; offset: number }
   /**
