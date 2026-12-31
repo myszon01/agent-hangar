@@ -35,6 +35,7 @@ import {
 import { isRecord, parseJsonStrict } from '../protocol/json.ts';
 import { MODEL_RULE, isModelName } from '../protocol/session.ts';
 import { TERMINAL_SUBPROTOCOL } from '../protocol/version.ts';
+import { terminalText } from '../protocol/terminal-text.ts';
 import { CREDENTIAL_PATTERN, TERMINAL_CLOSE, parseResumeOffset, parseTerminalAuthFrame } from '../protocol/terminal.ts';
 import { TerminalHub } from './terminal.ts';
 import { defaultWebRoot, serveStatic } from './static.ts';
@@ -43,7 +44,7 @@ import type { EventLog } from './events.ts';
 import { InboxError, type InboxManager } from './inbox.ts';
 import { parseResolveRequest } from '../protocol/inbox.ts';
 import { isInboxItemId } from '../protocol/ids.ts';
-import { SessionError, type SessionManager } from './sessions.ts';
+import { FULL_LOG_BYTES, SessionError, type SessionManager } from './sessions.ts';
 import { SESSION_ERRORS, parseLaunchRequest, parseSessionPatch, sessionIdFromPath } from '../protocol/api.ts';
 import { revisionTag } from '../protocol/groups.ts';
 
@@ -351,7 +352,14 @@ export class CoordinatorServer {
       }
       const id = sessionIdFromPath(parts[3]);
       if (id === undefined) throw notFound();
-      // Actions: stop, resume, attention/ack (the only two-part one).
+      // Actions: stop, resume, restart (fresh), attention/ack (the only two-part one); and the log, read-only.
+      if (parts[4] === 'log' && parts.length === 5) {
+        if (method !== 'GET') throw notFound();
+        // The full log of an ended session, as plain text (section 7); nothing while it runs (its terminal shows it).
+        const log = sessions.fullLog(id);
+        if (log === undefined) return sendJson(res, 200, { log: null });
+        return sendJson(res, 200, { log: { text: terminalText(log.data), bytes: log.data.length, fromStart: log.startOffset === 0, limitBytes: FULL_LOG_BYTES } });
+      }
       const action = parts.length === 6 ? (parts[4] === 'attention' && parts[5] === 'ack' ? 'attention/ack' : undefined) : parts[4];
       if (parts.length === 6 && action === undefined) throw notFound();
       if (action === undefined) {
@@ -365,14 +373,14 @@ export class CoordinatorServer {
         if (patch === undefined) throw new HttpError(400, 'bad_request', 'expected one or more of {name, colour, groupId}');
         return sendJson(res, 200, { session: sessions.patch(id, patch) });
       }
-      if (method !== 'POST' || (action !== 'stop' && action !== 'resume' && action !== 'attention/ack')) throw notFound();
+      if (method !== 'POST' || (action !== 'stop' && action !== 'resume' && action !== 'restart' && action !== 'attention/ack')) throw notFound();
       await readJsonBody(req);
       if (action === 'attention/ack') {
         sessions.acknowledge(id);
         return sendJson(res, 200, { session: sessions.view(id) });
       }
       if (action === 'stop') return sendJson(res, 200, { session: await sessions.stop(id) });
-      const resumed = await sessions.resume(id);
+      const resumed = action === 'restart' ? await sessions.restartFresh(id) : await sessions.resume(id);
       return sendJson(res, 200, { session: resumed, launchToken: this.#launchTokens.issue(resumed.id) });
     } catch (error) {
       if (error instanceof SessionError) throw new HttpError(SESSION_ERRORS[error.code], error.code, error.message);

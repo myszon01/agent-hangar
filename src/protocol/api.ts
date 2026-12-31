@@ -110,6 +110,7 @@ export const SESSION_ERRORS = {
   too_many_sessions: 409,
   not_resumable: 409,
   not_running: 409,
+  still_running: 409,
   spawn_failed: 502,
   host_unavailable: 503,
   unknown_session: 404,

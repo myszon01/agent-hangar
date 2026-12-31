@@ -24,7 +24,7 @@ import type { HangarPaths } from '../platform/paths.ts';
 import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
 import { TERMINAL_SIZE, type AgentInfo, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
 import { bucketKeyFor, checkRevision, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
-import { parseTailResult, type HostSessionInfo } from '../protocol/host.ts';
+import { HOST_LIMITS, parseTailResult, type HostSessionInfo } from '../protocol/host.ts';
 import { makeId } from '../protocol/ids.ts';
 import { defaultSessionName, projectSessionView, type ConversationRef, type SessionRecord, type SessionView } from '../protocol/session.ts';
 import { STORAGE_LIMITS, fitSessionRecords, loadGroupsFile, loadSessionsFile, serializeStoredFile, type LoadResult } from '../protocol/storage.ts';
@@ -82,6 +82,10 @@ export const LAST_OUTPUT_BYTES = 64 * 1024;
 const LAST_OUTPUT_FILE = 'last-output.json';
 /** base64 of LAST_OUTPUT_BYTES, plus the small fields around it. */
 const LAST_OUTPUT_FILE_MAX_BYTES = Math.ceil((LAST_OUTPUT_BYTES * 4) / 3) + 4096;
+/** The full log (Open full log): as much of the run's output as the host gives in one tail, kept at exit too. */
+export const FULL_LOG_BYTES = HOST_LIMITS.maxTailBytes;
+const FULL_LOG_FILE = 'full-log.json';
+const FULL_LOG_FILE_MAX_BYTES = Math.ceil((FULL_LOG_BYTES * 4) / 3) + 4096;
 
 export function gitCommonDir(cwd: string): Promise<string | undefined> {
   return new Promise((resolve) => {
@@ -548,17 +552,38 @@ export class SessionManager {
     const record = this.#record(id);
     if (this.#resuming.has(id) || record.status === 'running' || record.status === 'starting') throw new SessionError('not_resumable', 'the session is still running');
     if (record.conversationRef === undefined) throw new SessionError('not_resumable', 'the agent never reported a conversation to resume');
+    return this.#runAgain(record, record.conversationRef);
+  }
+
+  /**
+   * Restart fresh (section 4.3): the same agent in the same folder, as the same session, with a new conversation.
+   * Only an ended session: a separate, explicit action, never what Resume does.
+   */
+  async restartFresh(id: string): Promise<SessionView> {
+    const record = this.#record(id);
+    if (this.#resuming.has(id) || record.status === 'running' || record.status === 'starting') throw new SessionError('still_running', 'the session is still running; stop it first');
+    return this.#runAgain(record, undefined);
+  }
+
+  async #runAgain(record: SessionRecord, ref: ConversationRef | undefined): Promise<SessionView> {
+    const id = record.id;
     // Claimed synchronously, before the first await, so a second Resume is refused instead of starting the agent
     // twice on one conversation. The old host session's mapping goes now: its late exit must not end this one.
     this.#resuming.add(id);
     const before = { status: record.status, hostTarget: record.hostTarget };
     if (record.hostTarget !== undefined) this.#byHostId.delete(record.hostTarget.hostId);
     record.status = 'starting';
+    // A fresh start: the old conversation is no longer this session's (the new run reports its own, maybe before
+    // the spawn returns). Kept if the start fails, so the session can still be resumed.
+    const oldRef = record.conversationRef;
+    if (ref === undefined) delete record.conversationRef;
     try {
-      await this.#spawn(record, record.conversationRef);
+      await this.#spawn(record, ref);
     } catch (error) {
       if (record.status === 'starting') record.status = before.status;
+      if (oldRef !== undefined && record.conversationRef === undefined) record.conversationRef = oldRef;
       if (error instanceof SessionError) throw error;
+      if (ref === undefined) throw new SessionError('spawn_failed', `the agent could not be started: ${error instanceof Error ? error.message : String(error)}`);
       throw new SessionError('not_resumable', `the conversation can't be resumed: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       this.#resuming.delete(id);
@@ -681,6 +706,10 @@ export class SessionManager {
       if (tail === undefined || !this.#records.has(sessionId)) return;
       const dir = path.join(this.#o.paths.state, 'sessions', sessionId);
       await writeFileAtomic(path.join(dir, LAST_OUTPUT_FILE), `${JSON.stringify({ schemaVersion: 1, hostId, ...tail })}\n`, { ensureDir: true });
+      // The full log: more of the same run, read as plain text (Open full log), not replayed in a terminal.
+      const log = await host.client.tail(hostId, FULL_LOG_BYTES);
+      if (log === undefined || !this.#records.has(sessionId)) return;
+      await writeFileAtomic(path.join(dir, FULL_LOG_FILE), `${JSON.stringify({ schemaVersion: 1, hostId, ...log })}\n`, { ensureDir: true });
     } catch (error) {
       this.#o.log(`could not keep the last output of session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -688,9 +717,20 @@ export class SessionManager {
 
   /** The output kept when the session's last run ended (bounded and validated: it is read back from disk). */
   lastOutput(id: string): { startOffset: number; endOffset: number; data: Uint8Array; preamble?: string } | undefined {
+    return this.#keptTail(id, LAST_OUTPUT_FILE, LAST_OUTPUT_FILE_MAX_BYTES);
+  }
+
+  /** An ended session's full log (the last FULL_LOG_BYTES of its last run's output), as kept at exit. */
+  fullLog(id: string): { startOffset: number; endOffset: number; data: Uint8Array } | undefined {
+    this.#record(id);
+    const kept = this.#keptTail(id, FULL_LOG_FILE, FULL_LOG_FILE_MAX_BYTES);
+    return kept === undefined ? undefined : { startOffset: kept.startOffset, endOffset: kept.endOffset, data: kept.data };
+  }
+
+  #keptTail(id: string, file: string, maxBytes: number): { startOffset: number; endOffset: number; data: Uint8Array; preamble?: string } | undefined {
     const record = this.#records.get(id);
     if (record === undefined || record.status === 'running' || record.status === 'starting') return undefined;
-    const read = readFileBounded(path.join(this.#o.paths.state, 'sessions', id, LAST_OUTPUT_FILE), LAST_OUTPUT_FILE_MAX_BYTES);
+    const read = readFileBounded(path.join(this.#o.paths.state, 'sessions', id, file), maxBytes);
     if (!read.ok) return undefined;
     let raw: unknown;
     try {

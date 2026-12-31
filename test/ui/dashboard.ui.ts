@@ -138,6 +138,8 @@ describe('dashboard (browser)', () => {
     await page.getByRole('button', { name: 'New session' }).waitFor();
     assert.equal(new URL(page.url()).hash, '');
 
+    // First run: no sessions yet, so the main pane offers the first one.
+    if (coordinator.sessions.views().length === 0) await page.getByRole('button', { name: 'Start your first session' }).waitFor();
     await page.getByRole('button', { name: 'New session' }).click();
     // Esc closes the launcher.
     await page.keyboard.press('Escape');
@@ -159,6 +161,9 @@ describe('dashboard (browser)', () => {
     await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
     assert.ok(coordinator.sessions.views().some((v) => v.name === 'ui-test' && coordinator.sessions.record(v.id)?.model === 'opus'), 'the model reached the session');
     await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+    // The header shows the PTY's size; the footer says this window types and sets it.
+    assert.match((await page.locator('.terminal-size').textContent()) ?? '', /^\d+×\d+$/);
+    await page.getByTestId('terminal-footer').filter({ hasText: /^Typing on here/ }).waitFor();
 
     // xterm.js's own <style> elements carry the page's nonce, so the CSP lets them apply.
     const styles = await page.evaluate(() => [...document.querySelectorAll('style')].map((s) => s.nonce !== ''));
@@ -250,6 +255,44 @@ describe('dashboard (browser)', () => {
     assert.deepEqual([...firstViolations, ...(await watched.violations())], [], 'no CSP violations');
     assert.deepEqual([...errors, ...watched.errors], [], 'no page errors');
     await context.close();
+  });
+
+  it('a crashed session: its card says so, Open full log shows its output as text, and Restart fresh runs it again', async () => {
+    const found = await findCoordinator(paths);
+    const link = await openDashboard(paths, found!, { print: true });
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      const { errors } = await watch(page);
+      await page.goto(link.codeUrl!);
+      control.extra = ['--exit', '137'];
+      await page.getByRole('button', { name: 'New session' }).click();
+      await page.getByLabel(/^Folder/).fill(work);
+      await page.getByLabel('Name (optional)').fill('crashes');
+      await page.getByRole('button', { name: 'Start session' }).click();
+      const card = page.getByRole('region', { name: /The agent stopped unexpectedly \(exit code 137\)/ });
+      await card.waitFor();
+      control.extra = [];
+      await card.getByText(/Tip from Hangar: Ended by SIGKILL/).waitFor();
+
+      await card.getByRole('button', { name: 'Open full log' }).click();
+      const log = card.getByRole('dialog', { name: 'Full log' });
+      await log.getByText("All of this run's output, as plain text.").waitFor();
+      assert.match((await log.locator('pre').textContent()) ?? '', /fake agent ready/);
+      await page.keyboard.press('Escape');
+      await log.waitFor({ state: 'detached' });
+
+      await card.getByRole('button', { name: 'Restart fresh' }).click();
+      await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+      await page.getByTestId('terminal-footer').filter({ hasText: /^Typing on here/ }).waitFor();
+      await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+      assert.equal(await card.count(), 0, 'running again: no card');
+      const id = coordinator.sessions.views().find((v) => v.name === 'crashes')!.id;
+      await coordinator.sessions.stop(id);
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
   });
 
   it('at 1440 px the shown session gets the window size, the one left keeps its own, and Resume reattaches', async () => {

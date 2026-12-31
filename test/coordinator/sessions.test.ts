@@ -236,6 +236,36 @@ describe('sessions: launch, stop, resume, remove', () => {
     }
   });
 
+  it('a crashed session: its full log as plain text, then Restart fresh starts a new run of it, with a new conversation', async () => {
+    const h = await harness();
+    try {
+      h.control.hooks = true;
+      h.control.extra = ['--exit', '3'];
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      assert.equal((await h.api('GET', `/api/sessions/${s.id}/log`)).body['log'], null, 'nothing while it runs');
+      await eventually(async () => (await statusOf(h, s.id)) === 'crashed');
+      const log = await eventually(async () => (await h.api('GET', `/api/sessions/${s.id}/log`)).body['log'] as { text: string; fromStart: boolean } | null) as { text: string; fromStart: boolean };
+      assert.match(log.text, /fake agent ready/);
+      /* eslint-disable-next-line no-control-regex -- no terminal controls left */
+      assert.doesNotMatch(log.text, /[\x00-\x08\x0b-\x1f\x7f]/);
+      assert.equal(log.fromStart, true);
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).resumable, true, 'the stand-in reported a conversation');
+
+      h.control.extra = [];
+      const restarted = await h.api('POST', `/api/sessions/${s.id}/restart`, {});
+      assert.equal(restarted.status, 200, JSON.stringify(restarted.body));
+      assert.match(restarted.body['launchToken'] as string, /^[A-Za-z0-9_-]{43}$/);
+      assert.equal(sessionOf(restarted).id, s.id, 'the same session');
+      await eventually(async () => (await statusOf(h, s.id)) === 'running');
+      const again = await h.api('POST', `/api/sessions/${s.id}/restart`, {});
+      assert.deepEqual([again.status, (again.body['error'] as { code: string }).code], [409, 'still_running']);
+      assert.equal((await h.api('GET', `/api/sessions/${s.id}/log`)).body['log'], null);
+      assert.equal((await h.api('GET', '/api/sessions/s_00000000000000000000000000/log')).status, 404);
+    } finally {
+      await h.close();
+    }
+  });
+
   it('an exit that reaches the coordinator before the spawn reply is applied once the spawn claims it', async () => {
     // The host can send the spawn reply and an immediate exit in one socket read; the exit is then handled before
     // the spawn's await resumes. Holding the reply until after the agent has exited makes that order certain.
