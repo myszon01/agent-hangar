@@ -96,6 +96,15 @@ describe('VtTracker (replay checkpoints, section 7)', () => {
     assert.ok(c1.checkpoints.some((p) => p.offset >= end), 'checkpoints after the string');
   });
 
+  it('reports DA1 queries (CSI c, CSI 0 c) and nothing like them', () => {
+    let seen = 0;
+    const vt = new VtTracker({ onPrimaryDeviceAttributes: () => seen++ });
+    vt.feed(bytes('\x1b[c\x1b[0c\u009bc'));
+    assert.equal(seen, 3, 'ESC [ c, ESC [ 0 c and the C1 CSI form');
+    vt.feed(bytes('\x1b[>c\x1b[=0c\x1b[1c\x1b[ c\x1b]0;[c title\x07c plain text c'));
+    assert.equal(seen, 3, 'not DA2, DA3, CSI 1 c, an intermediate, inside an OSC string, or text');
+  });
+
   it('finds the first checkpoint at or after an offset, with the modes in force there', () => {
     const vt = new VtTracker();
     vt.feed(bytes(filler(CHECKPOINT_EVERY_BYTES)));

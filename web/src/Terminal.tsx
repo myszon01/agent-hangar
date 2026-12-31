@@ -96,8 +96,8 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
      * terminal, and only for live output: a replay re-runs the agent's old queries, and every tab would answer
      * them into the agent's input. Output the host already had when this tab attached is replay (except in the
      * tab that launched the run, where all of it is live, so startup queries get their one answer); in replay,
-     * and in a tab that doesn't own the size, xterm's automatic replies are swallowed. What the person types is
-     * never affected.
+     * and in a tab that doesn't own the size, xterm's automatic replies are swallowed. DA1 is the exception: the
+     * host answers it, so no tab ever does. What the person types is never affected.
      */
     let replaying = true;
     let owner = false;
@@ -124,7 +124,8 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
     const hooks = [
       term.parser.registerCsiHandler({ final: 'n' }, swallow), // DSR: cursor position, status
       term.parser.registerCsiHandler({ prefix: '?', final: 'n' }, swallow),
-      term.parser.registerCsiHandler({ final: 'c' }, swallow), // DA1
+      // DA1 is answered by the host, whoever watches (section 5.4): never by a tab, so it gets exactly one answer.
+      term.parser.registerCsiHandler({ final: 'c' }, () => true),
       term.parser.registerCsiHandler({ prefix: '>', final: 'c' }, swallow), // DA2
       term.parser.registerCsiHandler({ prefix: '=', final: 'c' }, swallow), // DA3
       term.parser.registerCsiHandler({ intermediates: '$', final: 'p' }, swallow), // DECRQM

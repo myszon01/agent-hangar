@@ -49,12 +49,25 @@ export interface VtCheckpoint {
   modes: VtModes;
 }
 
+/**
+ * The answer to a primary device attributes query (DA1, `CSI c` or `CSI 0 c`): what xterm.js answers ("VT100
+ * with advanced video"), so a program sees the same reply whether or not anyone watches. The host sends it
+ * (section 5.4); the dashboard never does, so every DA1 gets exactly one answer.
+ */
+export const DA1_REPLY = '\x1b[?1;2c';
+
 /** Distance between checkpoints: replay from evicted history starts at most about this many bytes late. */
 export const CHECKPOINT_EVERY_BYTES = 4096;
 /** Checkpoints kept per session; the oldest go first (their bytes are long evicted with a 2 MiB ring). */
 const MAX_CHECKPOINTS = 2048;
 
+export interface VtTrackerOptions {
+  /** A primary device attributes query (DA1) was read. */
+  onPrimaryDeviceAttributes?: () => void;
+}
+
 export class VtTracker {
+  readonly #onDa1: (() => void) | undefined;
   #state: ParserState = STATE.ground;
   /** Continuation bytes still expected for the current UTF-8 character. */
   #utf8 = 0;
@@ -67,6 +80,10 @@ export class VtTracker {
   readonly #modes = new Map<number, boolean>();
   readonly #checkpoints: VtCheckpoint[] = [{ offset: 0, modes: { altScreen: false, set: [] } }];
   #offset = 0;
+
+  constructor(options: VtTrackerOptions = {}) {
+    this.#onDa1 = options.onPrimaryDeviceAttributes;
+  }
 
   /** The checkpoints kept, oldest first. */
   get checkpoints(): readonly VtCheckpoint[] {
@@ -197,6 +214,11 @@ export class VtTracker {
   }
 
   #endCsi(final: number): void {
+    // DA1: no prefix, no intermediates, and no parameter other than 0 (`CSI > c` is DA2, `CSI = c` DA3).
+    if (final === 0x63 && (this.#params === '' || this.#params === '0')) {
+      this.#onDa1?.();
+      return;
+    }
     if ((final !== 0x68 && final !== 0x6c) || !this.#params.startsWith('?')) return; // h / l with ?
     const on = final === 0x68;
     for (const part of this.#params.slice(1).split(';')) {

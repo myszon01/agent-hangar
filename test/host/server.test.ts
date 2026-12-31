@@ -137,6 +137,19 @@ describe('sessions', () => {
     assert.equal(listed!.cols, 100);
   });
 
+  it('answers a DA1 query itself, with xterm.js\'s reply, whether or not anyone is attached', async () => {
+    const c = await client();
+    const { hostId } = await c.spawn(spawnReq);
+    const proc = backend.processes[0]!;
+    proc.emit('start\x1b[c');
+    proc.emit('\x1b[0c\x1b[>c\x1b[=c\x1b[1c');
+    assert.deepEqual(proc.written, ['\x1b[?1;2c', '\x1b[?1;2c'], 'DA1 (with no parameter or 0) only, not DA2, DA3 or CSI 1 c');
+    await c.attach(hostId, 0);
+    proc.emit('\x1b[');
+    proc.emit('c');
+    assert.equal(proc.written.length, 3, 'also with a viewer attached, and split across reads');
+  });
+
   it('attaches with replay from an offset, then streams live output in order', async () => {
     const c = await client();
     const { hostId } = await c.spawn(spawnReq);

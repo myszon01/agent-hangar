@@ -422,13 +422,14 @@ describe('dashboard (browser)', () => {
       const sessions = path.join(dir.state, 'sessions');
       const inputs = readdirSync(sessions).flatMap((id) => readdirSync(path.join(sessions, id)).filter((f) => f.startsWith('input-')).map((f) => readFileSync(path.join(sessions, id, f), 'utf8')));
       const received = inputs.join('').split('\n').filter(Boolean).map((line) => JSON.parse(line) as string).join('');
-      // The agent's startup queries (ESC[6n, ESC[c) were answered once, by this tab, which launched it; nothing
-      // else (the reconnect after the restart, the second tab) answered again.
+      // The agent's startup queries were answered once each: the cursor position (ESC[6n) by this tab, which
+      // launched it, and DA1 (ESC[c) by the host, which answers it whoever watches. Nothing else (the reconnect
+      // after the restart, the second tab) answered again.
       /* eslint-disable no-control-regex -- terminal replies */
       const replies = received.match(/\x1b\[[0-9;?]*[Rc]/g) ?? [];
       assert.equal(replies.length, 2, `one answer to each startup query: ${JSON.stringify(received)}`);
-      assert.match(replies[0]!, /^\x1b\[\d+;\d+R$/);
-      assert.match(replies[1]!, /^\x1b\[\?[\d;]+c$/);
+      assert.equal(replies.filter((r) => /^\x1b\[\d+;\d+R$/.test(r)).length, 1, 'one cursor position report, from this tab');
+      assert.deepEqual(replies.filter((r) => r.endsWith('c')), ['\x1b[?1;2c'], 'one DA1 answer, the host\'s');
       assert.equal(received.replace(/\x1b\[[0-9;?]*[Rc]/g, '').includes('\x1b'), false, `nothing else: ${JSON.stringify(received)}`);
       /* eslint-enable no-control-regex */
       assert.match(received, /before[\r\n].*after[\r\n].*probe[\r\n]/s);

@@ -32,7 +32,7 @@ import { leadsOwnGroup } from '../platform/process.ts';
 import { firstUnsafeBatchArgument, isBatchFile } from '../protocol/argv.ts';
 import { BackendUnavailableError, type BackendProcess, type HostBackend } from './backend.ts';
 import { RingBuffer } from './ring.ts';
-import { VtTracker, modePreamble } from './vt.ts';
+import { DA1_REPLY, VtTracker, modePreamble } from './vt.ts';
 
 export interface HostServerOptions {
   backend: HostBackend;
@@ -428,7 +428,12 @@ export class HostServer {
       hostId,
       proc,
       ring: new RingBuffer(this.#options.ringBytes),
-      vt: new VtTracker(),
+      // The host answers DA1 itself, viewers or not (section 5.4): many programs wait for it at start.
+      vt: new VtTracker({
+        onPrimaryDeviceAttributes: () => {
+          if (session.info.running) proc.write(DA1_REPLY);
+        },
+      }),
       subscribers: new Set(),
       pausedBy: new Set(),
       info: {
