@@ -823,7 +823,8 @@ OpenCode's server in a Worker whose environment is a copy of `process.env` at st
 Plugins load there, and the shell tool builds each command's environment from that Worker's `process.env` when
 it runs (`tool/shell.ts:416-425`; `session/prompt.ts:553-562` for `!` commands). So tools, and an `opencode`
 started inside the session, never get the token. Such a nested OpenCode still inherits `OPENCODE_CONFIG` and
-loads the plugin, but with no token the plugin reports nothing. `OPENCODE_CONFIG` is kept on purpose: OpenCode
+loads the plugin, but with no token the plugin reports nothing, so it can't report as this session: that closes
+the impersonation. `OPENCODE_CONFIG` is kept on purpose: OpenCode
 re-reads its config on reload (SIGUSR2, `tui.ts:258`), and without it Hangar's plugin would drop out. The taken
 values are kept on `globalThis`, so a re-import after a reload still has them. Not verified: that Bun gives the
 Worker its own `process.env` exactly as Node does (the TUI passes `env` explicitly, which in both runtimes makes
