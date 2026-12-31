@@ -43,10 +43,10 @@ model calling a tool; distribution as `npx agent-hangar`.
 | Dashboard: sessions, project groups, real terminal | Phone PWA and any remote access, v0.2 |
 | Launcher for Claude Code, Codex, OpenCode, pi | MCP gateway for connectors, v0.2 |
 | Attention inbox from injected hooks, bell/OSC fallback | Plan board and dispatch engine, v0.3 |
-| Reconnect and resync (terminal WS and SSE) | Pack picker per group/session, third-party pack import, v0.3 |
+| Reconnect and resync (terminal WS and SSE) | Pack defaults per group (a group-level picker), third-party pack import, v0.3 |
 | Command palette | Worktree per session, split view, templates, v0.3 |
 | Windows support | |
-| Loading crew-core role packs from hangar-crew | |
+| Loading crew-core role packs from hangar-crew, and choosing one per session in the launcher (step 9) | |
 
 "Seam" means: the module boundary, the protocol field or the route prefix exists and is reserved, and the code
 fails closed if the feature is asked for, but nothing behind it is built.
@@ -416,7 +416,7 @@ the hook token instead. Every request must pass the `Host` check (L2). Dashboard
 | `PATCH /api/sessions/:id` | Rename, colour, group move |
 | `POST /api/sessions/:id/stop` · `/resume` · `/attention/ack` | Lifecycle and attention actions |
 | `DELETE /api/sessions/:id` | Close & remove |
-| `GET /api/inbox` · `POST /api/inbox/:id/resolve` | Inbox and Ready-for-review items; v0.1 resolve accepts only `accepted`/`dismissed` |
+| `GET /api/inbox` · `POST /api/inbox/:id/resolve` | Inbox and Ready-for-review items; v0.1 resolve takes only `acknowledged` (review items: Done) or `dismissed` |
 | `POST /api/control/stop` | `agent-hangar stop [--logout]`: the control handshake with its own proof role (`cli-stop`), so a launch-code proof can't stop the coordinator; refused with an `Origin`. `logout` revokes every dashboard credential. Sessions keep running |
 | `GET /api/agents` | Detected agents and versions |
 | `GET /api/fs/dirs?path=&q=` | Launcher directory browsing (directories only, no file contents) |
@@ -623,7 +623,7 @@ interface InboxItem {
   expiresAt?: string;             // after this, the item can no longer be acted on remotely
   stale: boolean;                 // the agent moved on (a later hook) without Hangar seeing a resolution
   resolution?: {
-    outcome: 'allowed' | 'denied' | 'answered' | 'accepted' | 'changes-requested' | 'dismissed' | 'superseded';
+    outcome: 'allowed' | 'denied' | 'answered' | 'accepted' | 'acknowledged' | 'changes-requested' | 'dismissed' | 'superseded';
     resolvedBy: { principal: string; via: 'desktop' | 'phone' | 'terminal' | 'agent' };
     at: string;
   };
@@ -637,8 +637,9 @@ Rules:
   open `permission`/`question` items as `superseded` with `via: 'terminal'` when Hangar didn't resolve them itself;
   if it can't tell, the item is marked `stale` instead of being guessed closed.
 - `review` items (a finished turn) go to a separate **Ready for review** list, not the inbox, matching the mocks:
-  the inbox is for things blocked on you. Acknowledging a review item (select the session or press Done) resolves it
-  as `accepted` by the desktop principal.
+  the inbox is for things blocked on you. Acknowledging a review item (selecting the running session, or pressing **Review**, which opens it) resolves it
+  as `acknowledged` by the desktop principal; typing on in the terminal does the same via `terminal`. Viewing is not
+  accepting: `accepted` is reserved for the explicit accept on the v0.3 Review screen, with its evidence.
 - Items are kept 7 days after resolution, then pruned; open items survive a coordinator restart (persisted).
 - Fallback signals create items with `confidence: 'fallback'` and `risk: 'unknown'`; a hook item for the same
   session within 2 s supersedes them.
@@ -1286,6 +1287,13 @@ Every element of the 2026-12-30 mocks that step 5 doesn't build is listed here w
 [6.1](#61-model) (◆ Needs you, ✓ Ready for review, ✕ Failed, ◌ Running, ○ Idle, ? Status unknown), **Review** in
 Ready for review, and a confirmation for Close & remove.
 
+**Where the mocks disagree with each other, this document decides** (settled 2026-12-31, after both client
+passes): the attention words are those of [6.1](#61-model) everywhere, so **Running**, not "Working", and
+**Status unknown**, not "Unknown". **Failed** is the attention of a session whose agent reported an error;
+**Crashed** is the *session* status of one whose process ended abnormally (a non-zero exit or a signal), and the
+dashboard shows the session status once a session has ended. Viewing never accepts: Ready-for-review items are
+`acknowledged`, and `accepted` is kept for the v0.3 Review screen with its evidence ([6.1](#61-model)).
+
 | Mock element | Step |
 |---|---|
 | Top-bar "N need you" pill | 8 |
@@ -1302,6 +1310,16 @@ Ready for review, and a confirmation for Close & remove.
 | "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint in 8 |
 | Last output and **Open full log** for a crashed session | Last output: 6 (kept by the coordinator at exit, so it survives a reload; step 5 shows it only while the terminal is open). Full log: 8 |
 | The crash tip | 8 |
+| Focus toggle (hide the sidebar and inbox) | 8 |
+| Terminal footer: "Typing on" (who has the size) and `cols×rows` | 8 (the `size` message carries both) |
+| The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | 8, with the group editing it needs |
+| The launcher's Group field | 8 (groups are automatic by git repository until then) |
+| The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | 8 (step 5 shows each as a word and shape; the list's layout comes with the dashboard) |
+| Command palette Tab actions and the `>` command prefix | 8, with the palette |
+| Ctrl+N for New session | 8 (accessibility pass: every shortcut is listed and avoids keys the terminal needs) |
+| "1 new ↑" in the inbox when items arrive above the fold | 8 |
+| Install from a git URL (`npm install -g git+https://…#<sha>`) fails in npm's git-dependency prepare step (ENOTDIR), leaving a dangling global link (client acceptance B). Unsupported until then; try-it says so. Look at `prepack` and `files` first | 10 (packaging) |
+| A "Lost connection to Hangar" banner | Done in 5 (a minimal one when the event stream drops; reconnecting with resync is 6) |
 
 ### Follow-ups from the design review (2026-12-30)
 

@@ -120,7 +120,7 @@ describe('agent-hangar start and open', () => {
       const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
       const stopped = await open(['stop', '--logout']);
       assert.equal(stopped.code, 0, stopped.err);
-      assert.match(stopped.out, /Stopped the coordinator .* signed out every dashboard\. Sessions keep running/);
+      assert.match(stopped.out, /Stopped the coordinator .* signed out every dashboard\. Any sessions still running keep running/);
       assert.equal(await exited, 0);
       assert.ok(!existsSync(join(home, 'state', 'coordinator.json')));
       assert.match((await open(['stop'])).out, /No coordinator is running/);

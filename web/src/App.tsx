@@ -3,7 +3,7 @@
  * terminal, the inbox and Ready for review. State comes from GET /api/state, refreshed on every event (2.5).
  * Status is always written out, never colour only; amber is used only for "needs you".
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
@@ -55,6 +55,7 @@ export function App() {
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [error, setError] = useState<string | undefined>();
   const [launching, setLaunching] = useState(false);
+  const [connected, setConnected] = useState(true);
 
   const refresh = useCallback(async () => {
     try {
@@ -78,7 +79,9 @@ export function App() {
     if (phase !== 'ready') return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stop = followEvents(
-      () => {
+      (type) => {
+        if (type === 'disconnected') return setConnected(false);
+        if (type === 'connected') setConnected(true);
         clearTimeout(timer);
         timer = setTimeout(() => void refresh(), 50);
       },
@@ -169,6 +172,11 @@ export function App() {
       </aside>
 
       <main className="main">
+        {!connected && (
+          <div className="error" role="alert">
+            Lost connection to Hangar. What you see may be out of date. Is it still running? (`agent-hangar start` starts it again; this tab reconnects by itself.)
+          </div>
+        )}
         {error !== undefined && (
           <div className="error" role="alert">
             {error} <button type="button" onClick={() => setError(undefined)}>Dismiss</button>
@@ -212,7 +220,7 @@ export function App() {
             </header>
             {current.hooksSilent && running && (
               <p className="note warn" role="status">
-                Not hearing from this agent: its hooks may not be installed or may be failing, so its status is unknown. The terminal still works.
+                Status unknown: no Hangar hooks heard from this agent. Its hooks may not be installed or may be failing; the terminal still works.
               </p>
             )}
             {!running && <p className="note">This session has ended{exitText(current)}.{shown === current.id ? ' Its last output is below.' : ''}</p>}
@@ -227,7 +235,7 @@ export function App() {
         <h2>Ready for review</h2>
         <ItemList items={state?.review ?? []} sessions={sessions} empty="No finished turns." onOpen={select} onResolve={(item) => {
           setSelected(item.sessionId);
-          void run(() => api('POST', `/api/inbox/${item.id}/resolve`, { outcome: 'accepted' }));
+          void run(() => api('POST', `/api/inbox/${item.id}/resolve`, { outcome: 'acknowledged' }));
         }} action="Review" />
       </aside>
     </div>
@@ -256,13 +264,25 @@ function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView
 function Launcher(props: { onCancel: () => void; onLaunch: (body: { kind: 'claude'; cwd: string; name?: string }) => void }) {
   const [cwd, setCwd] = useState('');
   const [name, setName] = useState('');
+  // A modal <dialog> in the top layer: above every pane on any screen size, with focus kept inside it.
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const d = dialog.current;
+    if (d !== null && !d.open) d.showModal();
+  }, []);
   return (
+    <dialog
+      ref={dialog}
+      className="launcher-dialog"
+      aria-label="New session"
+      onCancel={(e) => {
+        e.preventDefault();
+        props.onCancel();
+      }}
+    >
     <form
       className="launcher"
       aria-label="New session"
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') props.onCancel();
-      }}
       onSubmit={(e) => {
         e.preventDefault();
         props.onLaunch({ kind: 'claude', cwd: cwd.trim(), ...(name.trim() !== '' && { name: name.trim() }) });
@@ -291,5 +311,6 @@ function Launcher(props: { onCancel: () => void; onLaunch: (body: { kind: 'claud
         </button>
       </div>
     </form>
+    </dialog>
   );
 }

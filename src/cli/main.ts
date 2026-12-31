@@ -26,7 +26,7 @@ Commands:
   --help      Print this help (also \`<command> --help\`)
 
 This build supports Claude Code; Codex, OpenCode and pi come in later steps.
-To try it, see docs/try-it.md.
+To try it: https://github.com/myszon01/agent-hangar/blob/main/docs/try-it.md
 `;
 
 function readVersion(): string {
@@ -137,7 +137,7 @@ async function stop(paths: HangarPaths, io: Io, logout: boolean): Promise<number
     return 0;
   }
   await stopCoordinator(paths, running, { logout });
-  io.out(`Stopped the coordinator (pid ${running.discovery.pid})${logout ? ' and signed out every dashboard' : ''}. Sessions keep running; \`agent-hangar start\` picks them up again.\n`);
+  io.out(`Stopped the coordinator (pid ${running.discovery.pid})${logout ? ' and signed out every dashboard' : ''}. Any sessions still running keep running; \`agent-hangar start\` picks them up again.\n`);
   return 0;
 }
 

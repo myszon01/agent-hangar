@@ -443,14 +443,14 @@ export class CoordinatorServer {
     res.end();
   }
 
-  /** `POST /api/inbox/:id/resolve` (v0.1: `accepted` for review items, `dismissed` for any). */
+  /** `POST /api/inbox/:id/resolve` (v0.1: `acknowledged` for review items, `dismissed` for any). */
   async #inboxRoutes(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
     const parts = pathname.split('/'); // ['', 'api', 'inbox', id, 'resolve']
     if (parts.length !== 5 || parts[4] !== 'resolve' || method !== 'POST' || !isInboxItemId(parts[3])) throw new HttpError(404, 'not_found', 'no such inbox route');
     this.#requireCredential(req);
     this.#requireOwnOrigin(req);
     const request = parseResolveRequest(await readJsonBody(req));
-    if (request === undefined) throw new HttpError(400, 'bad_request', 'expected {outcome: "accepted" | "dismissed"}');
+    if (request === undefined) throw new HttpError(400, 'bad_request', 'expected {outcome: "acknowledged" | "dismissed"}');
     try {
       return sendJson(res, 200, { item: this.#inbox().resolve(parts[3]!, request) });
     } catch (error) {

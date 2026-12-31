@@ -670,7 +670,7 @@ describe('sessions: hooks and the inbox', () => {
         return items.length === 1 ? items : undefined;
       });
       assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'review');
-      assert.equal((await h.api('POST', `/api/inbox/${review[0]!.id}/resolve`, { outcome: 'denied' })).status, 400, 'v0.1 resolves only accepted or dismissed');
+      assert.equal((await h.api('POST', `/api/inbox/${review[0]!.id}/resolve`, { outcome: 'denied' })).status, 400, 'v0.1 resolves only acknowledged or dismissed');
       assert.equal((await h.api('POST', `/api/sessions/${s.id}/attention/ack`, {})).status, 200);
       assert.equal(((await h.api('GET', '/api/inbox')).body['review'] as Item[]).length, 0);
       assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'idle');
@@ -884,20 +884,25 @@ describe('sessions: terminal WebSocket', () => {
     const h = await harness();
     try {
       const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      // Resizes reach the agent asynchronously: ask again until the last size it reports is the expected one.
+      const sizeIs = async (from: Viewer, expected: string) =>
+        eventually(async () => {
+          from.ws.send(JSON.stringify({ type: 'input', data: 'size\r' }));
+          await new Promise((r) => setTimeout(r, 150));
+          const sizes = [...from.output().matchAll(/size (\d+x\d+)/g)];
+          return sizes.at(-1)?.[1] === expected;
+        });
       const desk = await viewer(h, s.id);
       await eventually(() => desk.output().includes('fake agent ready'));
       desk.ws.send(JSON.stringify({ type: 'resize', cols: 120, rows: 40 }));
-      desk.ws.send(JSON.stringify({ type: 'input', data: 'size\r' }));
-      await eventually(() => desk.output().includes('size 120x40'));
+      await sizeIs(desk, '120x40');
       const phone = await viewer(h, s.id);
       phone.ws.send(JSON.stringify({ type: 'resize', cols: 2, rows: 3 }));
-      phone.ws.send(JSON.stringify({ type: 'input', data: 'size\r' }));
-      await eventually(() => desk.output().includes('size 40x10'));
+      await sizeIs(phone, '40x10');
       phone.ws.close();
       await phone.closed;
       await eventually(() => desk.messages.some((m) => m['type'] === 'size' && m['cols'] === 120 && m['sizeOwner'] === true));
-      desk.ws.send(JSON.stringify({ type: 'input', data: 'size\r' }));
-      await eventually(() => desk.output().split('size 120x40').length === 3); // The PTY is back at the desk size.
+      await sizeIs(desk, '120x40');
       desk.ws.close();
     } finally {
       await h.close();

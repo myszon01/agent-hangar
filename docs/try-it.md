@@ -53,6 +53,13 @@ npm install -g ./agent-hangar-0.0.0.tgz
 
 (On Windows: `npm install -g .\agent-hangar-0.0.0.tgz`.)
 
+**A warning you can ignore**: newer npm versions may say that the install scripts of
+`@homebridge/node-pty-prebuilt-multiarch` (the terminal library) were skipped. That's fine: Hangar uses the prebuilt binaries that ship in the package, and
+needs no install script.
+
+**Not supported yet**: installing straight from a git URL (`npm install -g git+https://…`). It fails partway and can
+leave a broken `agent-hangar` link behind (remove it with `npm uninstall -g agent-hangar`). Use A or B.
+
 **Check it worked**:
 
 ```
@@ -92,7 +99,7 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    in the left sidebar. It shows **Idle** once Claude Code is ready (that is its first hook arriving).
    *If it says the folder is refused*: check the path exists. On Windows, use a drive path such as `C:\...`, not a
    network share.
-   *If it says* **Not hearing from this agent** (and the status is **? Status unknown**): the hooks aren't
+   *If it says* **Status unknown: no Hangar hooks heard from this agent**: the hooks aren't
    reaching Hangar. The terminal still works; keep going, and mention it in your report.
 3. **Ask for something that needs permission**: click the terminal and type
    `Create a file called hello.txt containing hi`, then Enter. When Claude Code asks for permission, you should
@@ -117,7 +124,8 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    until you select another session. (After a reload or for a crashed session there is no saved output yet: see
    section 7.) Click **Resume** to continue the same Claude Code conversation, or **Close & remove** and then
    **Remove** to remove it with its inbox items.
-8. **Stop Hangar**: press Ctrl+C in the first terminal (or close it), or run `agent-hangar stop`. Sessions you didn't stop keep
+8. **Stop Hangar**: press Ctrl+C in the first terminal (or close it), or run `agent-hangar stop`. An open
+   dashboard tab then says **Lost connection to Hangar**, and reconnects by itself when Hangar starts again. Sessions you didn't stop keep
    running in the background, and `agent-hangar start` picks them up again.
 
 ## 5. What Hangar writes, and how to remove everything
@@ -129,6 +137,10 @@ Hangar writes only into its own folders:
 | State, logs, tokens | `~/Library/Application Support/agent-hangar` | `~/.local/state/agent-hangar` | `%LOCALAPPDATA%\agent-hangar` |
 | Settings (not used yet) | same folder | `~/.config/agent-hangar` | `%APPDATA%\agent-hangar` |
 | Runtime (sockets, launch pages) | inside the state folder | `$XDG_RUNTIME_DIR/agent-hangar`, or `run` in the state folder when `XDG_RUNTIME_DIR` is unset | inside the state folder |
+
+The state folder also holds `versions/`: a copy of the program (including its terminal library) for
+each version you have run, so an upgrade never breaks a running session. Old copies are removed once nothing uses
+them.
 
 Each Claude Code session gets its own settings file inside the state folder, passed with `--settings`. Hangar
 does **not** change your `~/.claude` settings or your project. The only files in the trial folder are the ones

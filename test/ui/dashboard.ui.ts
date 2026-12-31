@@ -180,6 +180,10 @@ describe('dashboard (browser)', () => {
     const page = await context.newPage();
     const { errors } = await watch(page);
     await page.goto(link.codeUrl!);
+    // The launcher is a modal above every pane: Cancel can be clicked.
+    await page.getByRole('button', { name: 'New session' }).click();
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    await page.getByRole('form', { name: 'New session' }).waitFor({ state: 'detached' });
     await page.getByRole('button', { name: 'New session' }).click();
     await page.getByLabel(/^Folder/).fill(work);
     await page.getByLabel('Name (optional)').fill('phone');
@@ -197,6 +201,10 @@ describe('dashboard (browser)', () => {
     assert.ok(Number(cols) >= 40 && Number(rows) >= 10, `PTY ${cols}x${rows}`);
     if (process.env['AGENT_HANGAR_SCREENSHOT'] !== undefined) await page.screenshot({ path: process.env['AGENT_HANGAR_SCREENSHOT'].replace(/\.png$/, '-390.png'), fullPage: true });
     assert.deepEqual(errors, []);
+
+    // When Hangar stops, the open tab says so instead of showing stale state. (Last: it stops the coordinator.)
+    await coordinator.close();
+    await page.getByRole('alert').filter({ hasText: 'Lost connection to Hangar' }).waitFor();
     await context.close();
   });
 });

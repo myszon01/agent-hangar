@@ -266,8 +266,19 @@ code {
   font-size: 12px;
 }
 
+.launcher-dialog {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  width: min(520px, calc(100vw - 24px));
+}
+
+.launcher-dialog::backdrop {
+  background: rgb(0 0 0 / 40%);
+}
+
 .launcher {
-  margin: 14px;
+  margin: 0;
   padding: 14px;
   background: var(--panel);
   border: 1px solid var(--line);

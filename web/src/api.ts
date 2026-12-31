@@ -143,6 +143,8 @@ export function followEvents(onEvent: (type: string) => void, onSignedOut: () =>
       } catch {
         // Reconnect below.
       }
+      // The stream ended or failed (the coordinator stopped or restarted): say so until it is back.
+      if (!stopped) onEvent('disconnected');
       if (!stopped) await new Promise((r) => setTimeout(r, 1000));
     }
   };
