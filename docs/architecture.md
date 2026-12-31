@@ -106,6 +106,17 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   `409` instead of silently overwriting another window. A session outside any custom group shows in its
   automatic bucket, sessions of a deleted custom group fall back to theirs, and a session can't be moved into
   another repository's bucket (`src/protocol/groups.ts`).
+  In the dashboard (8b): **+ New group** (or a session's ⋯ **Move to new group…**, or the launcher's **Group**
+  field) makes one; names are 1–60 characters, unique ignoring case, checked as you type. A custom group's ⋯
+  menu renames it (also F2 or a double-click), recolours it, moves it up or down (also Alt+↑/↓ or a drag of its
+  head) and deletes it (at once when empty; otherwise it asks, and its sessions go back to their buckets,
+  nothing stopped). Any group, a bucket too, collapses to its head and a summary ("◆ 1 need you · 2 working"),
+  saved in the model so it holds across reloads and windows. A session moves by its ⋯ **Move to**, by Alt+↑/↓
+  (to the next target in sidebar order: the custom groups, then its own bucket) or by a drag; another
+  repository's bucket is no drop target. Each change is announced in a polite live region, and focus follows
+  the moved row. Edits from one tab run one at a time on the model the last one saved, so only another window's
+  change makes one stale: the tab then says so, shows the current groups and leaves them as they are.
+  `SessionView.bucketId` names the bucket a session goes back to. Several sessions at once is not in v0.1.
 - **Attention and inbox**: ingests hook events and fallback signals, keeps inbox items and a summary state per session ([6.1](#61-model)), and publishes
   changes on SSE.
 - **Settings and persistence**: atomic JSON files in the state directory.
@@ -1621,8 +1632,9 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | The crash tip | Done in 8a, only from the exit code or signal (the mock's "tests in watch mode" tip would need the agent's output read as fact, which Hangar doesn't do) |
 | Focus toggle (hide the sidebar and inbox) | 8 |
 | Terminal footer: "Typing on" (who has the size) and `cols×rows` | Done in 8a |
-| The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | 8, with the group editing it needs |
-| The launcher's Group field | 8 (groups are automatic by git repository until then) |
+| The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | Move to group: done in 8b (the row's ⋯ menu). Rename, colour and remove: 8b2 |
+| The launcher's Group field | Done in 8b (automatic, a custom group, or a new one named there) |
+| Custom groups: create, rename, colour, collapse, reorder, delete, and moving sessions by menu, keyboard and drag | Done in 8b ([2.2](#22-coordinator)). Selecting several sessions at once: not in v0.1 |
 | The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | Done in 8a as state cards: crashed, exited and lost sessions, and first run. The first-run card's "an agent is detected, and Hangar offers to install its hooks" is not in 8a: detection comes with `doctor` (10), and Hangar never installs hooks into the user's settings ([6.3](#63-claude-code)); sessions it starts get them. "Plan coordinator stopped" comes with the plan board (v0.3); "Hangar isn't running" is the existing banner |
 | Command palette Tab actions and the `>` command prefix | 8, with the palette |
 | Ctrl+N for New session | 8 (accessibility pass: every shortcut is listed and avoids keys the terminal needs) |

@@ -142,7 +142,17 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    *While it runs*, the terminal's header shows its size (`120×32`), and the line below the terminal says
    **Typing on here** in the window that sets the size, or **Typing on in another window** in a second tab until
    you type there.
-8. **Restart Hangar under a running session** (reconnect): start a new session, click its terminal and type a
+8. **Groups**: start a second session in another folder. In the sidebar, click **+ New group**, type `Focus` and
+   press Enter. You should see an empty **Focus** group ("Drag a session here, or use its ⋯ menu"). Then:
+   - drag a session onto **Focus**, or use its **⋯** › **Move to Focus**, or select it and press Alt+↓ or Alt+↑:
+     it moves one group at a time and never into another folder's group;
+   - press F2 on **Focus** (or double-click it) to rename it; a name another group has is refused as you type;
+   - click a group's head to collapse it: it keeps a summary such as "1 working". Reload and sign in again
+     (`agent-hangar open`): it is still collapsed;
+   - **⋯** › **Delete group…** on a group with sessions asks first; they go back to their folder's group and keep
+     running;
+   - in **New session**, **Group** puts the new session in a group, or makes a new one.
+9. **Restart Hangar under a running session** (reconnect): start a new session, click its terminal and type a
    few characters. In the first terminal press Ctrl+C (or run `agent-hangar stop` in another). You should see:
    - the banner **Lost connection to Hangar**, and over the terminal **Reconnecting in 2s… Agents keep running.
      What you type now is not sent.** (counting down to the next try; just **Reconnecting…** while it tries) and a **Retry now** button.
@@ -154,7 +164,7 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
 
    The session kept running while Hangar was stopped. The tab retries quickly at first, then every 10 seconds at
    most; when the computer comes back online or the tab is shown again, it tries at once.
-9. **Stop Hangar**: press Ctrl+C in the first terminal (or close it), or run `agent-hangar stop`. An open
+10. **Stop Hangar**: press Ctrl+C in the first terminal (or close it), or run `agent-hangar stop`. An open
    dashboard tab then says **Lost connection to Hangar**. It reconnects by itself if Hangar comes back at the same
    address and you haven't reloaded it. After a reload, or if Hangar restarted on another port, run
    `agent-hangar open`. A tab never sends its sign-in to a program that can't prove it is Hangar; if its sign-in no

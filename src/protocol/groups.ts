@@ -186,3 +186,99 @@ export function sanitizeGroupModel(raw: unknown): GroupModel {
 export function replaceGroupModel(current: GroupModel, next: GroupModel): GroupModel {
   return { revision: current.revision + 1, groups: next.groups, collapsedBuckets: next.collapsedBuckets };
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Editing (section 2.2): each returns the next content for `PUT /api/groups`; the coordinator bumps the
+// revision. The dashboard and the coordinator share these, so the rules are the same on both sides.
+
+/** Why a group name can't be used, or undefined when it can: empty, too long, or another group's name. */
+export function groupNameError(name: string, model: GroupModel, exceptId?: string): string | undefined {
+  const trimmed = name.trim();
+  if (trimmed === '') return 'A group needs a name.';
+  if ([...trimmed].length > GROUP_LIMITS.maxNameChars) return `At most ${GROUP_LIMITS.maxNameChars} characters.`;
+  if (cleanLabel(trimmed, GROUP_LIMITS.maxNameChars) !== trimmed) return 'Use letters, digits and punctuation only.';
+  const folded = trimmed.toLocaleLowerCase('en');
+  if (model.groups.some((g) => g.id !== exceptId && g.name.toLocaleLowerCase('en') === folded)) return 'Another group has this name.';
+  return undefined;
+}
+
+function contentOf(model: GroupModel, groups: CustomGroup[], collapsedBuckets = model.collapsedBuckets): GroupModel {
+  return { revision: model.revision, groups, collapsedBuckets };
+}
+
+/** A new custom group at the end. Throws on a bad name (check groupNameError first) or when there are too many. */
+export function createGroup(model: GroupModel, id: string, name: string, colour?: SessionColour): GroupModel {
+  if (!isGroupId(id) || model.groups.some((g) => g.id === id)) throw new RangeError('a new group needs a new g_ ID');
+  const error = groupNameError(name, model);
+  if (error !== undefined) throw new RangeError(error);
+  if (model.groups.length >= GROUP_LIMITS.maxGroups) throw new RangeError(`at most ${GROUP_LIMITS.maxGroups} groups`);
+  return contentOf(model, [...model.groups, { id, name: name.trim(), ...(colour !== undefined && { colour }) }]);
+}
+
+export function renameGroup(model: GroupModel, id: string, name: string): GroupModel {
+  const error = groupNameError(name, model, id);
+  if (error !== undefined) throw new RangeError(error);
+  return contentOf(model, model.groups.map((g) => (g.id === id ? { ...g, name: name.trim() } : g)));
+}
+
+/** Deletes a custom group; its sessions show in their automatic buckets again (effectiveGroupId). */
+export function deleteGroup(model: GroupModel, id: string): GroupModel {
+  return contentOf(model, model.groups.filter((g) => g.id !== id));
+}
+
+export function setGroupColour(model: GroupModel, id: string, colour: SessionColour | null): GroupModel {
+  return contentOf(
+    model,
+    model.groups.map((g) => {
+      if (g.id !== id) return g;
+      const next: CustomGroup = { ...g };
+      if (colour === null) delete next.colour;
+      else next.colour = colour;
+      return next;
+    }),
+  );
+}
+
+/** Collapses or expands a custom group or an automatic bucket (by its `auto:` ID). */
+export function setGroupCollapsed(model: GroupModel, id: string, collapsed: boolean): GroupModel {
+  if (isBucketId(id)) {
+    const key = id.slice('auto:'.length);
+    const rest = model.collapsedBuckets.filter((k) => k !== key);
+    return contentOf(model, model.groups, collapsed ? [...rest, key] : rest);
+  }
+  return contentOf(
+    model,
+    model.groups.map((g) => {
+      if (g.id !== id) return g;
+      const next: CustomGroup = { ...g };
+      if (collapsed) next.collapsed = true;
+      else delete next.collapsed;
+      return next;
+    }),
+  );
+}
+
+/** Moves a custom group to `index` (clamped) among the custom groups; automatic buckets keep their own order. */
+export function moveGroup(model: GroupModel, id: string, index: number): GroupModel {
+  const from = model.groups.findIndex((g) => g.id === id);
+  if (from < 0) return contentOf(model, model.groups);
+  const groups = model.groups.slice();
+  const [group] = groups.splice(from, 1);
+  groups.splice(Math.max(0, Math.min(index, groups.length)), 0, group!);
+  return contentOf(model, groups);
+}
+
+/**
+ * Where a session can be moved, in sidebar order: every custom group (they span repositories), then its own
+ * automatic bucket. Another repository's bucket is never a target (resolveMoveTarget refuses it).
+ */
+export function moveTargets(session: GroupedSession, model: GroupModel): string[] {
+  return [...model.groups.map((g) => g.id), bucketId(session.bucketKey)];
+}
+
+/** The target one step up (-1) or down (+1) from where the session shows now, or undefined at either end. */
+export function stepMoveTarget(session: GroupedSession, model: GroupModel, step: -1 | 1): string | undefined {
+  const targets = moveTargets(session, model);
+  const at = targets.indexOf(effectiveGroupId(session, model));
+  return targets[at + step];
+}

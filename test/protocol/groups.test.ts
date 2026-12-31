@@ -6,7 +6,16 @@ import {
   bucketKeyFor,
   bucketLabel,
   checkRevision,
+  createGroup,
+  deleteGroup,
+  groupNameError,
   layoutGroups,
+  moveGroup,
+  moveTargets,
+  renameGroup,
+  setGroupCollapsed,
+  setGroupColour,
+  stepMoveTarget,
   replaceGroupModel,
   resolveMoveTarget,
   sanitizeGroupModel,
@@ -131,5 +140,67 @@ describe('sanitizeGroupModel', () => {
   it('returns an empty model for garbage', () => {
     assert.deepEqual(sanitizeGroupModel('nope'), EMPTY_GROUP_MODEL);
     assert.deepEqual(sanitizeGroupModel({ revision: -1, groups: 'x' }), EMPTY_GROUP_MODEL);
+  });
+});
+
+describe('editing groups', () => {
+  const G3 = 'g_01JH0000000000000000000003';
+  const base: GroupModel = { revision: 7, groups: [{ id: G1, name: 'Focus' }, { id: G2, name: 'Later', colour: 'teal' }], collapsedBuckets: [] };
+
+  it('names: required, at most 60 characters, no controls, unique ignoring case (except the group itself)', () => {
+    assert.equal(groupNameError('  ', base), 'A group needs a name.');
+    assert.equal(groupNameError('x'.repeat(61), base), 'At most 60 characters.');
+    assert.equal(groupNameError('é'.repeat(60), base), undefined);
+    assert.equal(groupNameError('a\u202Eb', base), 'Use letters, digits and punctuation only.');
+    assert.equal(groupNameError('focus', base), 'Another group has this name.');
+    assert.equal(groupNameError('FOCUS', base, G1), undefined, 'renaming a group to itself in another case');
+  });
+
+  it('create appends, trims and keeps the revision for If-Match; refuses bad names, reused IDs and the 101st group', () => {
+    const next = createGroup(base, G3, '  Reviews  ', 'violet');
+    assert.deepEqual(next.groups.at(-1), { id: G3, name: 'Reviews', colour: 'violet' });
+    assert.equal(next.revision, 7);
+    assert.throws(() => createGroup(base, G3, 'later'), /Another group/);
+    assert.throws(() => createGroup(base, G1, 'New'), /new g_ ID/);
+    assert.throws(() => createGroup(base, 'not-an-id', 'New'), /new g_ ID/);
+    const full: GroupModel = { ...base, groups: Array.from({ length: 100 }, (_, i) => ({ id: `g_01JH00000000000000000${String(i).padStart(5, '0')}`, name: `g${i}` })) };
+    assert.throws(() => createGroup(full, 'g_01JH0000000000000000000ZZZ', 'one more'), /at most 100/);
+    assert.deepEqual(sanitizeGroupModel(next).groups, next.groups, 'what it makes survives the server');
+  });
+
+  it('rename, colour and collapse change one group; delete sends its sessions back to their buckets', () => {
+    assert.equal(renameGroup(base, G1, ' Now ').groups[0]!.name, 'Now');
+    assert.throws(() => renameGroup(base, G1, 'Later'), /Another group/);
+    assert.deepEqual(setGroupColour(base, G2, null).groups[1], { id: G2, name: 'Later' });
+    assert.deepEqual(setGroupColour(base, G1, 'orange').groups[0], { id: G1, name: 'Focus', colour: 'orange' });
+    assert.deepEqual(setGroupCollapsed(base, G1, true).groups[0], { id: G1, name: 'Focus', collapsed: true });
+    assert.deepEqual(setGroupCollapsed(setGroupCollapsed(base, G1, true), G1, false).groups[0], { id: G1, name: 'Focus' });
+    const bucket = bucketId('git:/src/a/.git');
+    assert.deepEqual(setGroupCollapsed(base, bucket, true).collapsedBuckets, ['git:/src/a/.git']);
+    assert.deepEqual(setGroupCollapsed(setGroupCollapsed(base, bucket, true), bucket, false).collapsedBuckets, []);
+    const gone = deleteGroup(base, G1);
+    assert.deepEqual(gone.groups.map((g) => g.id), [G2]);
+    const s = { id: 's_1', bucketKey: 'git:/src/a/.git', groupId: G1, createdAt: '2026-12-30T10:00:00.000Z' };
+    assert.deepEqual(layoutGroups([s], gone).map((g) => [g.id, g.sessionIds]), [[G2, []], [bucket, ['s_1']]]);
+  });
+
+  it('moveGroup reorders custom groups, clamped at both ends', () => {
+    const three = createGroup(base, G3, 'Third');
+    assert.deepEqual(moveGroup(three, G3, 0).groups.map((g) => g.id), [G3, G1, G2]);
+    assert.deepEqual(moveGroup(three, G1, 99).groups.map((g) => g.id), [G2, G3, G1]);
+    assert.deepEqual(moveGroup(three, G2, -5).groups.map((g) => g.id), [G2, G1, G3]);
+    assert.deepEqual(moveGroup(three, 'g_01JH000000000000000000GONE', 0).groups, three.groups);
+  });
+
+  it('a session moves between the custom groups and its own bucket, one step at a time, and stops at the ends', () => {
+    const s = { id: 's_1', bucketKey: 'git:/src/a/.git', createdAt: '2026-12-30T10:00:00.000Z' };
+    const bucket = bucketId(s.bucketKey);
+    assert.deepEqual(moveTargets(s, base), [G1, G2, bucket]);
+    assert.equal(stepMoveTarget(s, base, 1), undefined, 'already last (its bucket)');
+    assert.equal(stepMoveTarget(s, base, -1), G2);
+    assert.equal(stepMoveTarget({ ...s, groupId: G1 }, base, -1), undefined, 'already first');
+    assert.equal(stepMoveTarget({ ...s, groupId: G1 }, base, 1), G2);
+    // Every target is one the server accepts.
+    for (const target of moveTargets(s, base)) assert.equal(resolveMoveTarget(s, target, base).ok, true, target);
   });
 });

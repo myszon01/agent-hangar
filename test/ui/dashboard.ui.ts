@@ -215,7 +215,7 @@ describe('dashboard (browser)', () => {
     await page.reload();
     await page.getByText('This tab is not signed in').waitFor();
     await page.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
-    await page.getByRole('button', { name: /ui-test/ }).click();
+    await page.getByRole('button', { name: /^ui-test/ }).click();
     await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got stop'));
 
     // try-it step 6: every tab closed, then a sign-in link (`agent-hangar open`) in a new tab of the same browser
@@ -241,7 +241,7 @@ describe('dashboard (browser)', () => {
     await stranger.getByText('This tab is not signed in').waitFor();
     const fresh = await openDashboard(paths, (await findCoordinator(paths))!, { print: true });
     await stranger.goto(fresh.codeUrl!);
-    await stranger.getByRole('button', { name: /ui-test/ }).waitFor();
+    await stranger.getByRole('button', { name: /^ui-test/ }).waitFor();
     await stranger.close();
 
     // Stop, then Close & remove asks first; the last output stays on screen meanwhile.
@@ -250,7 +250,7 @@ describe('dashboard (browser)', () => {
     assert.match(await terminalText(page), /got stop/, 'the last output is still shown');
     await page.getByRole('button', { name: 'Close & remove' }).click();
     await page.getByRole('group', { name: 'Confirm removal' }).getByRole('button', { name: 'Keep' }).click();
-    await page.getByRole('button', { name: /ui-test/ }).waitFor();
+    await page.getByRole('button', { name: /^ui-test/ }).waitFor();
 
     assert.deepEqual([...firstViolations, ...(await watched.violations())], [], 'no CSP violations');
     assert.deepEqual([...errors, ...watched.errors], [], 'no page errors');
@@ -303,6 +303,193 @@ describe('dashboard (browser)', () => {
       const id = coordinator.sessions.views().find((v) => v.name === 'crashes')!.id;
       await coordinator.sessions.stop(id);
       assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('groups: create, rename (F2 and double-click), colour, collapse across a reload, reorder, move sessions by menu, keyboard and drag, delete', async () => {
+    const dirA = realpathSync.native(mkdtempSync(path.join(root, 'alpha-')));
+    const dirB = realpathSync.native(mkdtempSync(path.join(root, 'beta-')));
+    const one = await coordinator.sessions.launch({ kind: 'claude', cwd: dirA, name: 'g-one', cols: 80, rows: 24 });
+    const two = await coordinator.sessions.launch({ kind: 'claude', cwd: dirA, name: 'g-two', cols: 80, rows: 24 });
+    const three = await coordinator.sessions.launch({ kind: 'claude', cwd: dirB, name: 'g-three', cols: 80, rows: 24 });
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      const { errors } = await watch(page);
+      await page.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
+      const side = page.locator('.sidebar');
+      const group = (name: string) => side.getByRole('region', { name, exact: true });
+      const row = (name: string) => side.getByRole('button', { name: new RegExp(`^${name}\\b`) });
+      const said = (text: string) => side.getByRole('status').filter({ hasText: text }).waitFor();
+      const bucketA = path.basename(dirA);
+      const bucketB = path.basename(dirB);
+      await group(bucketA).locator('.group-summary').filter({ hasText: /2 (working|idle)|working|idle/ }).waitFor();
+      await row('g-one').waitFor();
+
+      // Create: the counter and the reason a name can't be used show as you type.
+      await side.getByRole('button', { name: '+ New group' }).click();
+      const field = side.getByLabel('New group name');
+      await field.fill('x'.repeat(61));
+      await side.getByText(/At most 60 characters\. 61\/60/).waitFor();
+      await field.fill('Focus');
+      await field.press('Enter');
+      await said('Created group Focus.');
+      await group('Focus').getByText('Drag a session here').waitFor();
+      assert.equal(await side.locator('[data-group-toggle]').first().evaluate((el) => el === document.activeElement), true, 'focus is on the new group');
+      await side.getByRole('button', { name: '+ New group' }).click();
+      await side.getByLabel('New group name').fill('Later');
+      await side.getByLabel('New group name').press('Enter');
+      await group('Later').waitFor();
+
+      // Rename with F2: a taken name is refused in place, Esc keeps the old one, Enter saves.
+      const toggleOf = (name: string) => group(name).locator('.group-toggle');
+      await toggleOf('Later').focus();
+      await page.keyboard.press('F2');
+      const rename = side.getByLabel('Rename Later');
+      await rename.fill('focus');
+      await side.getByText('Another group has this name.').waitFor();
+      await rename.press('Enter');
+      assert.equal(await rename.isVisible(), true, 'a refused name stays in the field');
+      await rename.press('Escape');
+      await group('Later').waitFor();
+      await toggleOf('Later').press('F2');
+      await side.getByLabel('Rename Later').fill('Soon');
+      await side.getByLabel('Rename Later').press('Enter');
+      await said('Renamed Later to Soon.');
+      // Double-click renames, and doesn't collapse the group on the way.
+      await toggleOf('Soon').dblclick();
+      await side.getByLabel('Rename Soon').fill('Next');
+      await side.getByLabel('Rename Soon').press('Enter');
+      await group('Next').waitFor();
+      assert.equal(await toggleOf('Next').getAttribute('aria-expanded'), 'true');
+
+      // Colour from the group's ⋯ menu, keyboard only.
+      await side.getByRole('button', { name: 'Actions for group Next' }).press('Enter');
+      await side.getByRole('menuitem', { name: 'Colour…' }).press('Enter');
+      await side.getByRole('menuitem', { name: 'Teal' }).press('Enter');
+      await said('Next is teal now.');
+      assert.match((await group('Next').getAttribute('class')) ?? '', /colour-teal/);
+
+      // Sessions move: by the row's ⋯ menu, by Alt+↑/↓ (one group at a time, never into another repository's), by drag.
+      await side.getByRole('button', { name: 'Actions for g-one' }).click();
+      await side.getByRole('menuitem', { name: 'Move to Focus' }).click();
+      await said('Moved g-one to Focus.');
+      await group('Focus').getByRole('button', { name: /^g-one/ }).waitFor();
+      assert.equal(await group('Focus').getByRole('button', { name: /^g-one/ }).evaluate((el) => el === document.activeElement), true, 'focus follows the row');
+      await page.keyboard.press('Alt+ArrowDown');
+      await said('Moved g-one to Next.');
+      await page.keyboard.press('Alt+ArrowDown');
+      await said(`Moved g-one to ${bucketA}.`);
+      await page.keyboard.press('Alt+ArrowDown');
+      await said('g-one is already in the last group it can go to.');
+      await group(bucketA).getByRole('button', { name: /^g-one/ }).waitFor();
+      await row('g-three').dragTo(group('Focus'));
+      await said('Moved g-three to Focus.');
+      await group('Focus').getByRole('button', { name: /^g-three/ }).waitFor();
+      // Another repository's group is no drop target: g-three stays where it is.
+      await group('Focus').getByRole('button', { name: /^g-three/ }).dragTo(group(bucketA));
+      await new Promise((r) => setTimeout(r, 300));
+      await group('Focus').getByRole('button', { name: /^g-three/ }).waitFor();
+      // "Move to new group…" makes the group and moves the session there.
+      await side.getByRole('button', { name: 'Actions for g-two' }).click();
+      await side.getByRole('menuitem', { name: 'Move to new group…' }).click();
+      await side.getByLabel('New group for g-two').fill('Reviews');
+      await side.getByLabel('New group for g-two').press('Enter');
+      await said('Moved g-two to Reviews.');
+
+      // Reorder: Alt+↑ on a group's head, and drag.
+      const order = async () => (await side.locator('.group[data-group^="g_"] .group-name').allTextContents()).filter((n) => ['Focus', 'Next', 'Reviews'].includes(n));
+      assert.deepEqual(await order(), ['Focus', 'Next', 'Reviews']);
+      await toggleOf('Reviews').press('Alt+ArrowUp');
+      await said('Moved group Reviews up.');
+      assert.deepEqual(await order(), ['Focus', 'Reviews', 'Next']);
+      await group('Next').locator('.group-head').dragTo(group('Focus').locator('.group-head'));
+      await said('Moved group Next before Focus.');
+      assert.deepEqual(await order(), ['Next', 'Focus', 'Reviews']);
+
+      // Collapse: the summary stays, the rows go, and it stays collapsed after a reload (it is saved).
+      await toggleOf('Focus').click();
+      await said('Focus collapsed.');
+      assert.equal(await toggleOf('Focus').getAttribute('aria-expanded'), 'false');
+      assert.equal(await group('Focus').getByRole('button', { name: /^g-three/ }).count(), 0);
+      // An automatic bucket too.
+      await toggleOf(bucketA).click();
+      await said(`${bucketA} collapsed.`);
+      await page.reload();
+      await page.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
+      await toggleOf('Focus').waitFor();
+      assert.equal(await toggleOf('Focus').getAttribute('aria-expanded'), 'false');
+      assert.match(await group('Focus').locator('.group-summary').innerText(), /1 (working|idle)/);
+      assert.equal(await toggleOf(bucketA).getAttribute('aria-expanded'), 'false');
+      await toggleOf(bucketA).click();
+      await toggleOf('Focus').click();
+      await group('Focus').getByRole('button', { name: /^g-three/ }).waitFor();
+
+      // Delete: an empty group goes at once; one with sessions asks first, and its sessions go back to their buckets.
+      await side.getByRole('button', { name: 'Actions for group Next' }).click();
+      await side.getByRole('menuitem', { name: 'Delete group', exact: true }).click();
+      await said('Deleted group Next.');
+      await side.getByRole('button', { name: 'Actions for group Focus' }).click();
+      await side.getByRole('menuitem', { name: 'Delete group…' }).click();
+      const confirm = side.getByRole('alertdialog', { name: 'Delete group Focus?' });
+      await confirm.getByText('Its session goes back to its repository group; nothing is stopped.').waitFor();
+      await confirm.getByRole('button', { name: 'Cancel' }).click();
+      await group('Focus').waitFor();
+      await side.getByRole('button', { name: 'Actions for group Focus' }).click();
+      await side.getByRole('menuitem', { name: 'Delete group…' }).click();
+      await confirm.getByRole('button', { name: 'Delete group' }).click();
+      await said('Deleted group Focus; its session is back in its repository group.');
+      await group(bucketB).waitFor();
+      assert.equal(coordinator.sessions.views().find((v) => v.id === three.id)?.status, 'running', 'nothing was stopped');
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+      for (const s of [one, two, three]) await coordinator.sessions.stop(s.id).catch(() => {});
+    }
+  });
+
+  it('groups: an edit made after another window changed them is refused and says so; the launcher puts a session in a group, a new one too', async () => {
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await page.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
+      const side = page.locator('.sidebar');
+      await side.getByRole('button', { name: '+ New group' }).waitFor();
+      // Another window renames a group between this tab's last refresh and its edit: hold back the refresh.
+      await coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [...coordinator.sessions.groups.groups, { id: 'g_01JH0000000000000000000ABC', name: 'Shared' }], collapsedBuckets: coordinator.sessions.groups.collapsedBuckets });
+      await side.getByRole('region', { name: 'Shared', exact: true }).waitFor();
+      await page.route('**/api/state', (route) => route.abort());
+      coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [{ id: 'g_01JH0000000000000000000ABC', name: 'Theirs' }], collapsedBuckets: [] });
+      await new Promise((r) => setTimeout(r, 300));
+      await page.unroute('**/api/state');
+      await side.getByRole('region', { name: 'Shared', exact: true }).locator('.group-toggle').press('F2');
+      await side.getByLabel('Rename Shared').fill('Mine');
+      await side.getByLabel('Rename Shared').press('Enter');
+      await side.getByRole('alert').filter({ hasText: 'The groups were changed in another window, so that change was not saved.' }).waitFor();
+      await side.getByRole('region', { name: 'Theirs', exact: true }).waitFor();
+      assert.equal(coordinator.sessions.groups.groups[0]!.name, 'Theirs', 'the other window\'s change stands');
+
+      // The launcher: an existing group, then a new one made on the way.
+      const dir = realpathSync.native(mkdtempSync(path.join(root, 'gamma-')));
+      await side.getByRole('button', { name: 'New session' }).click();
+      await page.getByLabel(/^Folder/).fill(dir);
+      await page.getByLabel('Name (optional)').fill('in-theirs');
+      await page.getByLabel(/^Group/).selectOption({ label: 'Theirs' });
+      await page.getByRole('button', { name: 'Start session' }).click();
+      await side.getByRole('region', { name: 'Theirs', exact: true }).getByRole('button', { name: /^in-theirs/ }).waitFor();
+      await side.getByRole('button', { name: 'New session' }).click();
+      await page.getByLabel(/^Folder/).fill(dir);
+      await page.getByLabel('Name (optional)').fill('in-new');
+      await page.getByLabel(/^Group/).selectOption({ label: 'New group…' });
+      await page.getByLabel('New group name').fill('theirs');
+      await page.getByText('Another group has this name.').waitFor();
+      await page.getByLabel('New group name').fill('Launched');
+      await page.getByRole('button', { name: 'Start session' }).click();
+      await side.getByRole('region', { name: 'Launched', exact: true }).getByRole('button', { name: /^in-new/ }).waitFor();
+      for (const v of coordinator.sessions.views().filter((s) => s.name === 'in-theirs' || s.name === 'in-new')) await coordinator.sessions.stop(v.id).catch(() => {});
+      coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [], collapsedBuckets: [] });
     } finally {
       await context.close();
     }
@@ -425,7 +612,7 @@ describe('dashboard (browser)', () => {
     // A new sign-in in this tab (a reload signs out), select A from the sidebar: A follows the window (it was
     // already this size), B keeps its own.
     await page.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
-    await page.getByRole('button', { name: /wide-a/ }).click();
+    await page.getByRole('button', { name: /^wide-a/ }).click();
     await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
     await page.locator('[data-testid="terminal"]').click();
     await page.keyboard.type('x');
@@ -447,7 +634,7 @@ describe('dashboard (browser)', () => {
     }
     assert.notEqual(smaller, a, 'the shown session follows a window resize');
     assert.equal(await ptySize('wide-b'), b, 'the other session does not');
-    await page.getByRole('button', { name: /wide-b/ }).click();
+    await page.getByRole('button', { name: /^wide-b/ }).click();
     await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
 
     // Resume reattaches the terminal: once B has reported (its conversation is known), stop it, resume it, and

@@ -167,7 +167,7 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal(view.name, 'first');
       assert.equal(view.cwd, work);
       assert.equal(view.resumable, false);
-      assert.deepEqual(Object.keys(view).sort(), ['attention', 'colour', 'createdAt', 'cwd', 'exitCode', 'exitSignal', 'groupId', 'hooksSilent', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status', 'stoppedByHangar'].sort());
+      assert.deepEqual(Object.keys(view).sort(), ['attention', 'bucketId', 'colour', 'createdAt', 'cwd', 'exitCode', 'exitSignal', 'groupId', 'hooksSilent', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status', 'stoppedByHangar'].sort());
       // The automatic bucket of a cwd outside any repository (case-folded on Windows, whose paths compare that way).
       assert.equal(view.groupId, bucketId(bucketKeyFor({ cwd: work, platform: process.platform })));
 

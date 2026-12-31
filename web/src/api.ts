@@ -6,7 +6,7 @@
  */
 import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
-import type { SidebarGroup } from '../../src/protocol/groups.ts';
+import type { GroupModel, SidebarGroup } from '../../src/protocol/groups.ts';
 import { SPA_ID_PATTERN, spaProofInput } from '../../src/protocol/http.ts';
 
 const CREDENTIAL = /^[A-Za-z0-9_-]{43}$/;
@@ -14,6 +14,8 @@ const CREDENTIAL = /^[A-Za-z0-9_-]{43}$/;
 export interface DashboardState {
   sessions: SessionView[];
   sidebar: SidebarGroup[];
+  /** The custom groups and collapsed buckets, with the revision a `PUT /api/groups` must name (If-Match). */
+  groups: GroupModel;
   inbox: InboxItem[];
   review: InboxItem[];
   host: { connected: boolean };
@@ -143,14 +145,14 @@ export function resetServerCheck(): void {
   verified = undefined;
 }
 
-export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function api<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
   if (credential === undefined) throw new ApiError(401, 'unauthorized', 'not signed in');
   await ensureServer();
   let res: Response;
   try {
     res = await fetch(path, {
     method,
-    headers: { Authorization: `Bearer ${credential}`, ...(body !== undefined && { 'Content-Type': 'application/json' }) },
+    headers: { ...headers, Authorization: `Bearer ${credential}`, ...(body !== undefined && { 'Content-Type': 'application/json' }) },
     ...(body !== undefined && { body: JSON.stringify(body) }),
   });
   } catch (error) {
