@@ -8,21 +8,59 @@ on:
 
 permissions:
   contents: read
+  # The `changes` job reads the PR's current labels (`full-ci`), so a re-run sees a label added since the push.
+  pull-requests: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# What runs when (docs/architecture.md §13, "CI"). The repository is private, so macOS minutes bill at 10x and
+# Windows at 2x, rounded up per job:
+# - pull_request: ubuntu on Node 24 and 26, plus ui. Windows and macOS on Node 24 only when the PR touches a
+#   platform-sensitive path (scripts/ci-changes.mjs) or has the `full-ci` label. Docs only (docs/**, *.md):
+#   neither test nor ui; ci-ok still passes.
+# - push to main and workflow_dispatch: the full matrix, 3 OS x Node 24 and 26, plus ui.
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          # The PR's merge commit and its first parent (the base it merges into): their diff is the PR's change.
+          fetch-depth: 2
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_FULL: ${{ github.event_name != 'pull_request' }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$CI_FULL" = "true" ]; then
+            labels='[]'
+            files=''
+          else
+            labels=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '[.[].name]')
+            files=$(git diff --name-only HEAD^1 HEAD)
+          fi
+          echo "labels: $labels"
+          printf '%s\n' "$files"
+          printf '%s\n' "$files" | node scripts/ci-changes.mjs "$labels" | tee -a "$GITHUB_OUTPUT"
+
   test:
     name: test (${{ matrix.os }}, Node ${{ matrix.node }})
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [24, 26]
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -44,6 +82,8 @@ jobs:
   # The dashboard in a real browser (test/ui): sign-in, a session end to end, the inbox and the CSP.
   ui:
     name: ui (ubuntu-latest, Chromium)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -65,18 +105,27 @@ jobs:
         with:
           name: agent-hangar-tarball
           path: artifacts/*.tgz
-          retention-days: 14
+          retention-days: 7
 
-  # Single required status check for branch protection on main.
+  # Single required status check for branch protection on main. A docs-only PR skips test and ui, and that
+  # counts as passing; a skip for any other reason (changes failed) does not.
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [test, ui]
+    needs: [changes, test, ui]
     runs-on: ubuntu-latest
     steps:
       - name: All jobs passed
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUN: ${{ needs.changes.outputs.run }}
+          TEST: ${{ needs.test.result }}
+          UI: ${{ needs.ui.result }}
         run: |
-          if [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.ui.result }}" != "success" ]; then
-            echo "test matrix result: ${{ needs.test.result }}; ui result: ${{ needs.ui.result }}"
-            exit 1
+          echo "changes: $CHANGES (run tests: $RUN); test matrix: $TEST; ui: $UI"
+          if [ "$CHANGES" != "success" ]; then exit 1; fi
+          if [ "$RUN" = "true" ]; then
+            [ "$TEST" = "success" ] && [ "$UI" = "success" ] || exit 1
+          else
+            [ "$TEST" = "skipped" ] && [ "$UI" = "skipped" ] || exit 1
           fi

@@ -1275,8 +1275,33 @@ only `protocol` and `platform`; `host` doesn't import `coordinator` or `agents`;
 - **Isolation**: every test that touches disk uses a temporary `AGENT_HANGAR_HOME`; nothing touches the user's
   live coordinator.
 - **Reporting**: each PR says what was actually run and on which OS, and what remains unproven (per the brief).
-- **CI**: GitHub Actions on `ubuntu-latest`, `macos-latest` and `windows-latest` with Node 24 and 26; one
-  aggregate `ci-ok` check for branch protection.
+- **CI**: GitHub Actions; one aggregate `ci-ok` check for branch protection. The repository is private, so macOS
+  minutes bill at 10x and Windows at 2x, rounded up per job, and what runs depends on what changed:
+
+  | Event | test | ui |
+  |---|---|---|
+  | Pull request, docs only (`docs/**`, `*.md`) | skipped (`ci-ok` passes) | skipped |
+  | Pull request, other code | `ubuntu-latest` on Node 24 and 26 | yes |
+  | Pull request touching a platform-sensitive path, or labelled `full-ci` | as above, plus `windows-latest` and `macos-latest` on Node 24 | yes |
+  | Push to `main`, `workflow_dispatch` | `ubuntu-latest`, `macos-latest` and `windows-latest` on Node 24 and 26 | yes |
+
+  Platform-sensitive paths: `src/host/**`, `src/platform/**`, `src/agents/**`, `src/cli/**`,
+  `src/coordinator/terminal*`, their tests, `test/coordinator/fixtures/**` (the stand-in agents), `scripts/**`,
+  `.github/workflows/**`, `package.json`, `package-lock.json` and `npm-shrinkwrap.json`. A first `changes` job
+  decides, from `git diff` of the PR's merge commit against its base, with `scripts/ci-changes.mjs`
+  (tested in `test/scripts`). It reads the PR's labels when it runs, so to get the full PR matrix add `full-ci`
+  and then push or use **Re-run all jobs**. Anything the PR matrix skipped still runs after merge, on `main`.
+  The `ui` job uploads the `npm pack` tarball as the `agent-hangar-tarball` artifact, kept 7 days.
+
+  Billed minutes per push, from job times at step 7a (a test job takes about 2 min on ubuntu, 3 on Windows and
+  1 on macOS; `changes`, `ui` and `ci-ok` 1 each):
+
+  | Push | Before | Now |
+  |---|---|---|
+  | Docs only | 38 | 2 (`changes`, `ci-ok`) |
+  | `src/` or `web/` code that isn't platform-sensitive (e.g. `web/src`, `src/protocol`) | 38 | 7 (adds 2 ubuntu, `ui`) |
+  | `src/host` (platform-sensitive) | 38 | 23 (adds Windows 3x2 and macOS 1x10, Node 24) |
+  | Push to `main` | 38 | 39 |
 
 ## 14. Delivery plan
 
