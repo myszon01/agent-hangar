@@ -944,11 +944,10 @@ interface Viewer {
   closed: Promise<{ code: number; reason: string }>;
 }
 
-function viewer(h: Harness, id: string, options: { offset?: number; origin?: string; credential?: string | null; protocol?: string; launched?: boolean } = {}): Promise<Viewer> {
+function viewer(h: Harness, id: string, options: { offset?: number; origin?: string; credential?: string | null; protocol?: string; launch?: string } = {}): Promise<Viewer> {
   const port = h.coordinator.port;
   const query = new URLSearchParams();
   if (options.offset !== undefined) query.set('offset', String(options.offset));
-  if (options.launched === true) query.set('launched', '1');
   const url = `ws://127.0.0.1:${port}/api/sessions/${id}/terminal${query.size > 0 ? `?${query}` : ''}`;
   const ws = new WebSocket(url, options.protocol ?? 'agent-hangar.terminal.v1', { origin: options.origin ?? `http://127.0.0.1:${port}` });
   const messages: Record<string, unknown>[] = [];
@@ -971,7 +970,7 @@ function viewer(h: Harness, id: string, options: { offset?: number; origin?: str
   });
   return new Promise((resolve, reject) => {
     ws.once('open', () => {
-      if (options.credential !== null) ws.send(JSON.stringify({ type: 'auth', credential: options.credential ?? h.credential }));
+      if (options.credential !== null) ws.send(JSON.stringify({ type: 'auth', credential: options.credential ?? h.credential, ...(options.launch !== undefined && { launch: options.launch }) }));
       resolve({ ws, messages, output: () => Buffer.concat(chunks).toString('utf8'), offset: () => next ?? 0, closed });
     });
     ws.once('unexpected-response', (_req, res) => reject(new Error(`upgrade refused: ${res.statusCode}`)));
@@ -983,7 +982,7 @@ function viewer(h: Harness, id: string, options: { offset?: number; origin?: str
  * A tab as xterm.js is one: it owns the terminal (it sends its size) and answers the queries in its live output
  * (from `hello.liveFrom`), in order. It records which queries it saw at all.
  */
-async function answeringTab(h: Harness, id: string, options: { launched?: boolean } = {}) {
+async function answeringTab(h: Harness, id: string, options: { launch?: string } = {}) {
   const v = await viewer(h, id, options);
   let liveFrom = Number.POSITIVE_INFINITY;
   const seen: string[] = [];
@@ -1031,8 +1030,9 @@ describe('sessions: terminal queries (section 5.4)', () => {
   it('the launching tab answers the startup queries; closed later, nothing answers them again (nor a probe it answered)', async () => {
     const h = await harness();
     try {
-      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
-      const tab = await answeringTab(h, s.id, { launched: true });
+      const launched = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work });
+      const s = sessionOf(launched);
+      const tab = await answeringTab(h, s.id, { launch: launched.body['launchToken'] as string });
       await h.coordinator.sessions.flush();
       await eventually(() => tab.output().includes('fake agent ready'));
       await new Promise((r) => setTimeout(r, LAUNCH_GRACE_MS + 1000)); // past the grace, as the reviewer did
@@ -1061,6 +1061,85 @@ describe('sessions: terminal queries (section 5.4)', () => {
       if (!conpty) assert.equal(after.osc11, 1);
     } finally {
       await h.close();
+    }
+  });
+
+  it('the launch token: once, for its session only; a resume gets a new one; `launched=1` is gone', async () => {
+    const h = await harness();
+    try {
+      const launched = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work });
+      const s = sessionOf(launched);
+      const token = launched.body['launchToken'] as string;
+      assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+      const other = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work });
+      const helloOf = async (id: string, launch?: string) => {
+        const v = await viewer(h, id, launch === undefined ? {} : { launch });
+        await eventually(() => v.messages.some((m) => m['type'] === 'hello'));
+        const hello = v.messages.find((m) => m['type'] === 'hello')!;
+        v.ws.close();
+        await v.closed;
+        return hello['liveFrom'] === 0 ? 'launched' : 'not launched';
+      };
+      await h.coordinator.sessions.flush();
+      await eventually(async () => (await viewer(h, s.id).then(async (v) => { await eventually(() => v.output().length > 0); v.ws.close(); await v.closed; return true; })));
+      assert.equal(await helloOf(sessionOf(other).id, token), 'not launched', "another session's token");
+      assert.equal(await helloOf(s.id, token), 'launched');
+      assert.equal(await helloOf(s.id, token), 'not launched', 'used once');
+      assert.equal((await raw(h.coordinator.port, { path: `/api/sessions/${s.id}/terminal?launched=1`, headers: { Origin: `http://127.0.0.1:${h.coordinator.port}`, Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', 'Sec-WebSocket-Protocol': 'agent-hangar.terminal.v1' } })).status, 400);
+      // A resume: a fresh token, the old one stays used.
+      await h.api('POST', `/api/sessions/${s.id}/stop`, {});
+      await eventually(async () => (await statusOf(h, s.id)) !== 'running');
+      const resumed = await h.api('POST', `/api/sessions/${s.id}/resume`, {});
+      if (resumed.status === 200) {
+        const again = resumed.body['launchToken'] as string;
+        assert.notEqual(again, token);
+        assert.equal(await helloOf(s.id, again), 'launched');
+      }
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('the coordinator stops during the launch grace with no tab: the next one has the host answer the startup DA1', async () => {
+    const paths = fresh();
+    const first = await harness(paths);
+    let s: SessionView;
+    try {
+      s = sessionOf(await first.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await first.coordinator.sessions.flush();
+      // The startup queries are out, written with "ready" (a viewer that doesn't size the terminal neither owns
+      // nor answers it)...
+      const watching = await viewer(first, s.id);
+      await eventually(() => watching.output().includes('ready'));
+      watching.ws.close();
+      await watching.closed;
+    } catch (error) {
+      await first.close();
+      throw error;
+    }
+    // ...and the coordinator stops within the grace: no tab answered them, and the host was never told to.
+    await first.close();
+    const h = await harness(paths);
+    try {
+      await eventually(async () => (await statusOf(h, s.id)) === 'running');
+      await new Promise((r) => setTimeout(r, 500));
+      await flush(h, s.id, 'one');
+      const got = answersOf(h, s.id);
+      assert.equal(got.da1, 1, `the startup DA1, once: ${JSON.stringify(got.all)}`);
+      // And a third coordinator leaves it: it has been dealt with.
+      await h.close();
+      const third = await harness(paths);
+      try {
+        await eventually(async () => (await statusOf(third, s.id)) === 'running');
+        await new Promise((r) => setTimeout(r, 500));
+        await flush(third, s.id, 'two');
+        assert.equal(answersOf(third, s.id).da1, 1, 'not answered again');
+      } finally {
+        await third.close();
+      }
+    } catch (error) {
+      await h.close().catch(() => {});
+      throw error;
     }
   });
 

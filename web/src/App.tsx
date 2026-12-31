@@ -158,7 +158,9 @@ export function App() {
   const runs = useRef(new Map<string, { live: boolean; run: number }>());
   // Sessions this tab launched or resumed: its terminal treats that run's output from the start as live, so the
   // agent's startup queries (cursor position, device attributes) get their one answer from here.
-  const launchedHere = useRef(new Set<string>());
+  // Each holds the run's one-time launch token (section 5.4), from the launch or resume response; a resumed run's
+  // terminal may mount before that response, so it waits for it.
+  const launchedHere = useRef(new Map<string, Promise<string | undefined>>());
   for (const s of sessions.values()) {
     const live = s.status === 'running' || s.status === 'starting';
     const seen = runs.current.get(s.id);
@@ -247,8 +249,8 @@ export function App() {
           </div>
         )}
         {launching && <Launcher onCancel={() => setLaunching(false)} onLaunch={(body) => run(async () => {
-          const res = await api<{ session: SessionView }>('POST', '/api/sessions', body);
-          launchedHere.current.add(res.session.id);
+          const res = await api<{ session: SessionView; launchToken?: string }>('POST', '/api/sessions', body);
+          launchedHere.current.set(res.session.id, Promise.resolve(res.launchToken));
           setLaunching(false);
           setSelected(res.session.id);
         })} />}
@@ -266,8 +268,9 @@ export function App() {
               <span className="badge">{statusText(current)}</span>
               {current.status === 'running' && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/stop`, {}))}>Stop</button>}
               {current.resumable && <button type="button" onClick={() => void run(async () => {
-                launchedHere.current.add(current.id);
-                await api('POST', `/api/sessions/${current.id}/resume`, {});
+                const resumed = api<{ launchToken?: string }>('POST', `/api/sessions/${current.id}/resume`, {});
+                launchedHere.current.set(current.id, resumed.then((r) => r.launchToken, () => undefined));
+                await resumed;
               })}>Resume</button>}
               {!running && !current.resumable && (
                 <p className="note no-resume">{agents?.find((a) => a.kind === current.kind)?.noResumeReason ?? 'Nothing to resume: the agent hadn\'t reported a conversation.'}</p>
@@ -302,7 +305,11 @@ export function App() {
               </p>
             )}
             {!running && <p className="note">This session has ended{exitText(current)}. Its last output, as Hangar kept it, is below.</p>}
-            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} claimLaunch={() => launchedHere.current.delete(current.id)} />
+            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} claimLaunch={() => {
+              const token = launchedHere.current.get(current.id);
+              launchedHere.current.delete(current.id);
+              return token;
+            }} />
           </>
         )}
       </main>

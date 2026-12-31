@@ -182,6 +182,9 @@ interface Live {
   onExit?: () => void;
 }
 
+/** How a session came to be running in this coordinator (section 5.4 and 6.7). */
+export type RunningHow = 'spawned' | 'adopted' | 'adopted-startup-pending';
+
 export class SessionManager {
   readonly #o: SessionManagerOptions;
   readonly #records = new Map<string, SessionRecord>();
@@ -199,7 +202,7 @@ export class SessionManager {
   /** Sessions being resumed right now: adoption leaves them alone, and Stop, Resume and Remove refuse them. */
   readonly #resuming = new Set<string>();
   /** Told when a session runs in the host (spawned, or adopted after a restart): the terminal hub watches it. */
-  readonly #runningListeners = new Set<(id: string, fromStart: boolean) => void>();
+  readonly #runningListeners = new Set<(id: string, how: RunningHow) => void>();
   #unknown: UnknownSession[] = [];
   readonly #warnings: RestoreWarning[] = [];
   #groups: GroupModel = EMPTY_GROUP_MODEL;
@@ -404,6 +407,7 @@ export class SessionManager {
     // Before the spawn: the new agent's first hook may arrive before the host answers.
     this.#o.inbox.restarted(record.id);
     delete record.hooksSilent;
+    record.startupQueriesPending = true;
     // A new run of the agent reports its spend from zero again.
     if (record.spend !== undefined) record.spend = { microUsd: record.spend.microUsd, earlierRunsMicroUsd: record.spend.microUsd };
     let info: HostSessionInfo;
@@ -421,7 +425,7 @@ export class SessionManager {
     this.#byHostId.set(info.hostId, record.id);
     this.#track(record.id);
     // After the caller has registered the record, as for an early exit below.
-    setImmediate(() => this.#announceRunning(record.id, true));
+    setImmediate(() => this.#announceRunning(record.id, 'spawned'));
     const early = this.#earlyExits.get(info.hostId);
     if (early !== undefined) {
       this.#earlyExits.delete(info.hostId);
@@ -779,21 +783,33 @@ export class SessionManager {
       .map((s) => ({ hostId: s.hostId, pid: s.pid, startedAt: s.startedAt, running: s.running }));
     if (this.#unknown.length > 0) this.#o.log(`the session host runs ${this.#unknown.length} session(s) with no record; they are listed as unknown and left running`);
     this.#persistSessions();
-    // Watched from where its output is now: what it printed before this coordinator started was handled then.
-    for (const id of referenced) this.#announceRunning(id, false);
+    // Watched from where its output is now: what it printed before this coordinator started was handled then,
+    // except startup queries nobody dealt with (the last coordinator stopped during the launch grace, 5.4).
+    for (const id of referenced) this.#announceRunning(id, this.#records.get(id)?.startupQueriesPending === true ? 'adopted-startup-pending' : 'adopted');
     for (const id of referenced) await recordRef(this.#o.paths, host.info.versionId, `session:${id}`, this.#o.log);
   }
 
-  /** `listener(id, fromStart)` for every session that starts running in the host, and every adopted one. */
-  onRunning(listener: (id: string, fromStart: boolean) => void): () => void {
+  /** The run's startup terminal queries have been dealt with (section 5.4): an adopting coordinator leaves them. */
+  startupQueriesHandled(id: string): void {
+    const record = this.#records.get(id);
+    if (record?.startupQueriesPending !== true) return;
+    delete record.startupQueriesPending;
+    this.#persistSessions();
+  }
+
+  /**
+   * `listener(id, how)` for every session that starts running in the host (`spawned`), and every adopted one
+   * (`adopted-startup-pending` when its startup queries were dealt with by nobody).
+   */
+  onRunning(listener: (id: string, how: RunningHow) => void): () => void {
     this.#runningListeners.add(listener);
     return () => this.#runningListeners.delete(listener);
   }
 
-  #announceRunning(id: string, fromStart: boolean): void {
+  #announceRunning(id: string, how: RunningHow): void {
     for (const listener of this.#runningListeners) {
       try {
-        listener(id, fromStart);
+        listener(id, how);
       } catch (error) {
         this.#o.log(`could not watch session ${id}: ${error instanceof Error ? error.message : String(error)}`);
       }

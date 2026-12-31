@@ -38,7 +38,7 @@ import { TERMINAL_SUBPROTOCOL } from '../protocol/version.ts';
 import { CREDENTIAL_PATTERN, TERMINAL_CLOSE, parseResumeOffset, parseTerminalAuthFrame } from '../protocol/terminal.ts';
 import { TerminalHub } from './terminal.ts';
 import { defaultWebRoot, serveStatic } from './static.ts';
-import { ChallengeRate, ControlChallenges, type CredentialStore, type HookTokens, type LaunchCodes } from './auth.ts';
+import { ChallengeRate, ControlChallenges, type CredentialStore, type HookTokens, type LaunchCodes, LaunchTokens } from './auth.ts';
 import type { EventLog } from './events.ts';
 import { InboxError, type InboxManager } from './inbox.ts';
 import { parseResolveRequest } from '../protocol/inbox.ts';
@@ -169,6 +169,7 @@ function readBodyText(req: IncomingMessage): Promise<string> {
 
 export class CoordinatorServer {
   readonly #options: CoordinatorServerOptions;
+  readonly #launchTokens = new LaunchTokens();
   readonly #server: Server;
   readonly #streams = new Map<ServerResponse, string>();
   readonly #challenges: ControlChallenges;
@@ -345,7 +346,8 @@ export class CoordinatorServer {
           if (model !== undefined && model !== '' && !isModelName(model)) throw new HttpError(400, 'bad_request', `Model: ${MODEL_RULE}`);
           throw new HttpError(400, 'bad_request', 'expected {kind, cwd, name?, groupId?, model?, cols?, rows?}');
         }
-        return sendJson(res, 201, { session: await sessions.launch(request) });
+        const launched = await sessions.launch(request);
+        return sendJson(res, 201, { session: launched, launchToken: this.#launchTokens.issue(launched.id) });
       }
       const id = sessionIdFromPath(parts[3]);
       if (id === undefined) throw notFound();
@@ -369,7 +371,9 @@ export class CoordinatorServer {
         sessions.acknowledge(id);
         return sendJson(res, 200, { session: sessions.view(id) });
       }
-      return sendJson(res, 200, { session: action === 'stop' ? await sessions.stop(id) : await sessions.resume(id) });
+      if (action === 'stop') return sendJson(res, 200, { session: await sessions.stop(id) });
+      const resumed = await sessions.resume(id);
+      return sendJson(res, 200, { session: resumed, launchToken: this.#launchTokens.issue(resumed.id) });
     } catch (error) {
       if (error instanceof SessionError) throw new HttpError(SESSION_ERRORS[error.code], error.code, error.message);
       throw error;
@@ -396,18 +400,16 @@ export class CoordinatorServer {
     const protocols = (req.headers['sec-websocket-protocol'] ?? '').split(',').map((p) => p.trim());
     if (!protocols.includes(TERMINAL_SUBPROTOCOL)) return refuse(400, 'Bad Request');
     const offset = parseResumeOffset(url.searchParams.get('offset'));
-    // `launched=1`: the tab that launched or resumed the run, on its first connection (section 5.4).
-    const launched = url.searchParams.get('launched');
-    if (offset === undefined || (launched !== null && launched !== '1') || [...url.searchParams.keys()].some((k) => k !== 'offset' && k !== 'launched')) return refuse(400, 'Bad Request');
+    if (offset === undefined || [...url.searchParams.keys()].some((k) => k !== 'offset')) return refuse(400, 'Bad Request');
     if (this.#unauthenticated >= TERMINAL_WS_LIMITS.maxUnauthenticated) {
       this.#log('terminal: refused an upgrade, too many sockets waiting to authenticate');
       return refuse(503, 'Service Unavailable');
     }
     socket.setTimeout(0);
-    this.#wss.handleUpgrade(req, socket, head, (ws) => this.#authenticate(ws, id, offset.offset, launched === '1'));
+    this.#wss.handleUpgrade(req, socket, head, (ws) => this.#authenticate(ws, id, offset.offset));
   }
 
-  #authenticate(ws: WebSocket, id: string, offset: number | null, launched: boolean): void {
+  #authenticate(ws: WebSocket, id: string, offset: number | null): void {
     this.#unauthenticated++;
     let waiting = true;
     const done = () => {
@@ -428,6 +430,8 @@ export class CoordinatorServer {
       if (auth === undefined || !auth.ok || !this.#options.credentials.verify(auth.credential)) return ws.close(TERMINAL_CLOSE.policy, 'a dashboard credential is required');
       this.#sockets.set(ws, auth.credential);
       ws.on('close', () => this.#sockets.delete(ws));
+      // The tab that launched or resumed the run says so with its one-time token (5.4); a wrong one just doesn't.
+      const launched = auth.launch !== undefined && this.#launchTokens.consume(id, auth.launch);
       this.#terminals!.open(id, ws, offset, launched).catch((error: unknown) => {
         this.#log(`terminal: ${error instanceof Error ? error.message : String(error)}`);
         ws.close(TERMINAL_CLOSE.restart, 'internal error');

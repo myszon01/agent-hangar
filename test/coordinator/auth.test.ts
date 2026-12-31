@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
-import { ControlChallenges, CredentialStore, LaunchCodes, controlProof } from '../../src/coordinator/auth.ts';
+import { ControlChallenges, CredentialStore, LAUNCH_TOKEN_TTL_MS, LaunchCodes, LaunchTokens, controlProof } from '../../src/coordinator/auth.ts';
 import { EventLog } from '../../src/coordinator/events.ts';
 import { CONTROL_LIMITS, HTTP_LIMITS } from '../../src/protocol/http.ts';
 
@@ -213,5 +213,26 @@ describe('the event log', () => {
     log.subscribe((e) => seen.push(e.id));
     log.publish('warning', {});
     assert.deepEqual(seen, [1]);
+  });
+});
+
+describe('LaunchTokens', () => {
+  it('a token works once, for its session, until it expires; a new one replaces the old', () => {
+    let now = 1_000;
+    const tokens = new LaunchTokens(() => now);
+    const a = tokens.issue('s_A');
+    assert.match(a, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal(tokens.consume('s_B', a), false, 'another session');
+    assert.equal(tokens.consume('s_A', 'x'.repeat(43)), false, 'a wrong one');
+    assert.equal(tokens.consume('s_A', a), true);
+    assert.equal(tokens.consume('s_A', a), false, 'used once');
+    const b = tokens.issue('s_A');
+    const c = tokens.issue('s_A');
+    assert.equal(tokens.consume('s_A', b), false, 'replaced');
+    now += LAUNCH_TOKEN_TTL_MS + 1;
+    assert.equal(tokens.consume('s_A', c), false, 'expired');
+    const d = tokens.issue('s_A');
+    now += LAUNCH_TOKEN_TTL_MS;
+    assert.equal(tokens.consume('s_A', d), true, 'until the end of its life');
   });
 });

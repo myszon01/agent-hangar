@@ -84,6 +84,12 @@ export interface SessionRecord {
   recreatedFromId?: string;
   /** This run sent no hook within the silence limit (cleared by the first hook, and by a new run). */
   hooksSilent?: true;
+  /**
+   * This run's startup terminal queries (DA1) have been dealt with by nobody yet: set when the run starts, cleared
+   * once the host or a tab has (section 5.4). A coordinator that adopts the session with it set has the host
+   * answer them.
+   */
+  startupQueriesPending?: true;
   hostTarget?: HostTarget;
   conversationRef?: ConversationRef;
   exit?: SessionExit;

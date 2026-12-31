@@ -66,7 +66,11 @@ function isIntInRange(value: unknown, min: number, max: number): value is number
  */
 export const CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
-export type AuthFrameResult = { ok: true; credential: string } | { ok: false; reason: FrameRejection };
+/**
+ * `launch`: the one-time launch token the launch or resume response gave the tab that asked (section 5.4), on its
+ * first connection; it says this tab launched the run. Same shape as a credential.
+ */
+export type AuthFrameResult = { ok: true; credential: string; launch?: string } | { ok: false; reason: FrameRejection };
 
 /**
  * Validates the first frame on a terminal WebSocket, which must be exactly {"type":"auth","credential":"..."}
@@ -90,10 +94,14 @@ export function parseTerminalAuthFrame(raw: string): AuthFrameResult {
   const record = value as Record<string, unknown>;
   if (record['type'] !== 'auth') return { ok: false, reason: 'unknown_type' };
   const keys = Object.keys(record);
-  if (keys.length !== 2 || !keys.includes('credential')) return { ok: false, reason: 'unexpected_keys' };
+  const withLaunch = keys.includes('launch');
+  if (keys.length !== (withLaunch ? 3 : 2) || !keys.includes('credential')) return { ok: false, reason: 'unexpected_keys' };
   const credential = record['credential'];
   if (typeof credential !== 'string' || !CREDENTIAL_PATTERN.test(credential)) return { ok: false, reason: 'bad_field' };
-  return { ok: true, credential };
+  if (!withLaunch) return { ok: true, credential };
+  const launch = record['launch'];
+  if (typeof launch !== 'string' || !CREDENTIAL_PATTERN.test(launch)) return { ok: false, reason: 'bad_field' };
+  return { ok: true, credential, launch };
 }
 
 /**

@@ -515,11 +515,20 @@ is from another instance or older than the buffer, the server sends a single `re
     after it: a query the tab answered is never answered again, however long after it closes.
   - When a tab takes ownership and its live output starts above that offset, the queries in between were seen by
     nobody (no tab owned the terminal, and the host was waiting): the host answers them then, once.
-  - A new session starts with the host not answering, for `LAUNCH_GRACE_MS` (1.5 s). The tab that launched it says
-    so (`launched=1` on its first connection) and is live from offset 0, so it answers the startup queries in
-    order. If no tab owns the terminal when the grace ends, the host answers the DA1 queries read so far, then
-    each as it comes; if one does, nothing changes. A tab that attaches during the grace without having launched
-    the run sees the startup queries as replay, so the host answers their DA1 when that tab takes ownership.
+  - A new session starts with the host not answering, for `LAUNCH_GRACE_MS` (1.5 s). The tab that launched it is
+    live from offset 0, so it answers the startup queries in order. It proves that it launched the run with the
+    one-time **launch token** from the launch or resume response, sent in its first terminal connection's auth
+    frame (never in a URL, so never in history or logs). The token is 256 random bits, bound to the session, used
+    at most once, expires after 60 s, and is kept only as a hash in the coordinator's memory. A wrong, used or
+    expired token makes the tab an ordinary one, which treats what the host had as replay. If no tab owns the
+    terminal when the grace ends, the host answers the DA1 queries read so far, then each as it comes; if one
+    does, nothing changes. A tab that attaches during the grace without having launched the run sees the startup
+    queries as replay, so the host answers their DA1 when that tab takes ownership.
+  - A coordinator restart during the grace: the session record says whether the run's startup queries have been
+    dealt with (`startupQueriesPending`, set at spawn, cleared once the host or a tab has). A coordinator that
+    adopts a session with it still set has the host answer them; otherwise only queries from then on.
+  - An owner tab that never answers (a frozen or suspended browser tab) holds DA1 unanswered until it leaves, as
+    a hung terminal would; the host answers only once no tab owns the terminal.
   - Handover: the switch is one request to the host, sent when ownership changes, so a DA1 that arrives in the few
     milliseconds between the owner tab's change and the host's can be answered twice or not at all. A program
     that waits on DA1 at that moment is rare (it is at start, or when someone opens or closes the terminal).

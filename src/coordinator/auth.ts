@@ -367,6 +367,41 @@ export class ControlChallenges {
  * SHA-256 is kept, in `tokens/hooks.json` (0600), so an agent still running after a coordinator restart keeps
  * reporting. A token reaches only its own session's hook route (section 6.11).
  */
+/** How long a launch token can be used: the launching tab opens the terminal at once (section 5.4). */
+export const LAUNCH_TOKEN_TTL_MS = 60_000;
+
+/**
+ * One-time launch tokens (section 5.4): the launch or resume response gives one to the tab that asked, and that
+ * tab's first terminal connection presents it in the auth frame, never in a URL. Single use, short-lived, bound
+ * to the session; kept as hashes, in memory only (a coordinator restart ends the launch grace anyway).
+ */
+export class LaunchTokens {
+  readonly #tokens = new Map<string, { hash: string; expires: number }>();
+  readonly #now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.#now = now;
+  }
+
+  /** A new token for the session's run just started; an earlier one for it stops working. */
+  issue(sessionId: string): string {
+    const token = randomBytes(32).toString('base64url');
+    this.#tokens.set(sessionId, { hash: sha256(token), expires: this.#now() + LAUNCH_TOKEN_TTL_MS });
+    return token;
+  }
+
+  /** Whether `token` is the session's, unused and unexpired; constant time. A token is used once, at most. */
+  consume(sessionId: string, token: string): boolean {
+    const stored = this.#tokens.get(sessionId);
+    const presented = Buffer.from(sha256(token), 'hex');
+    const expected = Buffer.from(stored?.hash ?? '0'.repeat(64), 'hex');
+    const same = timingSafeEqual(presented, expected) && stored !== undefined;
+    const live = stored !== undefined && this.#now() <= stored.expires;
+    if (same || !live) this.#tokens.delete(sessionId);
+    return same && live;
+  }
+}
+
 export class HookTokens {
   readonly #file: string;
   readonly #hashes = new Map<string, string>();
