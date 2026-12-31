@@ -1,8 +1,10 @@
 # Try Agent Hangar on your own machine
 
-This checklist is for trying the **step 5** build: the dashboard with **Claude Code**, its terminal, and the
-attention inbox. Codex, OpenCode and pi, project-group editing, the command palette, settings and `doctor` come in
-later steps. Anything below that doesn't work yet says so.
+This checklist is for trying the **step 7a** build: the dashboard with **Claude Code, Codex, OpenCode and pi**,
+their terminals, and the attention inbox. Section 4 walks through Claude Code; section 4b does the same for the
+other three; section 4c runs all four with stand-ins, without installing any agent. Project-group editing, the
+command palette, the spend cap, settings and `doctor` come in later steps. Anything below that doesn't work yet
+says so.
 
 Each section says what you should see, and what to do if you don't.
 
@@ -18,13 +20,18 @@ Each section says what you should see, and what to do if you don't.
    ```
 
    You should see `v24` or higher. If not, install Node 24 LTS from <https://nodejs.org>.
-3. **Claude Code**, installed and logged in. Check with:
+3. **At least one agent**, installed and logged in (or none, with the stand-ins of section 4c). Hangar was checked
+   against these versions:
 
-   ```
-   claude --version
-   ```
+   | Agent | Check | Tested version |
+   |---|---|---|
+   | Claude Code | `claude --version` | 2.1.358 |
+   | Codex | `codex --version` | 0.180.0 (`npm install -g @openai/codex@0.180.0`) |
+   | OpenCode | `opencode --version` | 1.19.6 (`npm install -g opencode-ai@1.19.6`) |
+   | pi | `pi --version` | 0.73.1 (`npm install -g @mariozechner/pi-coding-agent@0.73.1`) |
 
-   If the command isn't found, install Claude Code and log in once in a normal terminal first.
+   If a command isn't found, install the agent and log in (or set up a provider) once in a normal terminal
+   first. Other versions may work; say which one you used when you report.
 4. **Time**: about 15 minutes.
 
 ## 2. Install (nothing is published to npm)
@@ -146,6 +153,109 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    longer works (Hangar restarted elsewhere, or something else answers), it says so and signs out. When Hangar starts on another port, it signs out every tab of the old
    one. Sessions you didn't stop keep running in the background, and `agent-hangar start` picks them up again.
 
+## 4b. Codex, OpenCode and pi
+
+Same Hangar, same folder. Start Hangar (section 4, step 1) if it isn't running. Each agent has its own
+**New session** run; the **Agent** list shows "(not found on PATH)" next to an agent Hangar can't find. Pick a
+different trial folder per agent if you like; the same one is fine.
+
+### Codex
+
+1. **Launch**: click **New session**, choose **Codex** in **Agent**. You should see a note under it: "Hangar shows
+   when Codex finishes a turn. It doesn't show Codex's approval requests yet: those arrive with step 7b…". If your
+   Codex `config.toml` sets its own `notify` program, a second note says Hangar's takes its place in sessions
+   Hangar starts. Leave **Model** empty (or type one, e.g. `gpt-5-codex`), fill in **Folder**, and click
+   **Start session**. You should see Codex start in the terminal.
+2. **Ask for a change**: type `Create a file called hello.txt containing hi` and Enter. If Codex asks for
+   approval in the terminal, **nothing appears in the Inbox: that is expected in this build** (step 7b). Approve
+   it in the terminal.
+3. **Turn finished**: when Codex finishes, **Ready for review** shows "Codex finished its turn" with Codex's last
+   message.
+4. **Stop and resume**: click **Stop**, then **Resume**. You should see Codex continue the same conversation (it
+   shows the earlier messages). A session stopped before its first turn finished can't be resumed: Hangar only
+   learns the conversation's ID when a turn ends.
+
+### OpenCode
+
+1. **Make OpenCode ask before running commands and editing files** (depending on your OpenCode settings it may
+   not ask by default): stop Hangar (`agent-hangar stop`), then
+   start it again with OpenCode's permission setting in the environment:
+   - macOS / Linux: `OPENCODE_PERMISSION='{"bash":"ask","edit":"ask"}' agent-hangar start`
+   - Windows PowerShell: `$env:OPENCODE_PERMISSION = '{"bash":"ask","edit":"ask"}'; agent-hangar start`
+2. **Launch**: **New session**, **Agent** **OpenCode**. **Model** is optional and written `provider/model`, e.g.
+   `anthropic/claude-sonnet-4-5`. A model without a `/` is refused with "OpenCode models are written
+   provider/model…". Click **Start session**. If `OPENCODE_PURE` is set in your environment, the launcher warns
+   that it turns off plugins: Hangar would see nothing, so unset it.
+3. **Ask for a change**: type `Create a file called hello.txt containing hi`. When OpenCode asks, you should see
+   **◆ Needs you** and an Inbox item "OpenCode asks to use edit" (or `bash`), with what it wants to do. Allow it
+   in the terminal: the item leaves the Inbox.
+4. **Turn finished**: **Ready for review** shows "OpenCode finished its turn".
+5. **Stop and resume**: **Stop**, then **Resume**: OpenCode reopens the same session.
+
+### pi
+
+1. **Launch**: **New session**, **Agent** **pi**. **Model** is optional, e.g. `anthropic/claude-sonnet-4-5` (or
+   with a thinking level, `anthropic/claude-sonnet-4-5:high`). Click **Start session**.
+2. **Ask something**: type `Say hi` and Enter. You should see **Running** while pi answers, then **Ready for
+   review** "pi finished its turn". pi itself never asks for permission, so there is no permission item. If you
+   have the `pi-ask-user` extension, a question pi asks you shows in the Inbox until you answer it in the
+   terminal.
+3. **Stop and resume**: **Stop**, then **Resume**: pi reopens the same session file. A session stopped before pi's
+   first answer can't be resumed ("pi saved nothing yet"): pi writes its session file only after it answers.
+
+**Spend**: for OpenCode and pi, Hangar now records the spend they report for each session, in the session's
+entry in `sessions.json` (state folder, section 5) as `"spend"`. It isn't shown in the dashboard yet, and there
+is no cap yet: both come in step 8. Claude Code and Codex don't report spend Hangar can read, so they have
+none.
+
+## 4c. Without the real agents: stand-ins
+
+This needs the repository (install option A, or clone it). Stand-ins are small scripts named `claude`, `codex`,
+`opencode` and `pi` that start like the real agents, use the hooks Hangar sets up for each one, and do what you
+type.
+
+1. **Stop Hangar** if it is running: `agent-hangar stop`.
+2. **Install the stand-ins** into a new folder, from the `agent-hangar` folder, and put it first on PATH in this
+   terminal only:
+   - macOS / Linux:
+
+     ```sh
+     node scripts/stand-ins.mjs "$HOME/hangar-stand-ins"
+     export PATH="$HOME/hangar-stand-ins:$PATH"
+     export PI_CODING_AGENT_DIR="$HOME/hangar-stand-ins/pi-agent"
+     agent-hangar start
+     ```
+
+   - Windows PowerShell:
+
+     ```powershell
+     node scripts\stand-ins.mjs "$HOME\hangar-stand-ins"
+     $env:Path = "$HOME\hangar-stand-ins;$env:Path"
+     $env:PI_CODING_AGENT_DIR = "$HOME\hangar-stand-ins\pi-agent"
+     agent-hangar start
+     ```
+
+   `PI_CODING_AGENT_DIR` keeps the pi stand-in's session files out of a real `~/.pi`. The Claude Code stand-in
+   runs its hooks through `sh` (Git Bash on Windows), like Claude Code.
+3. **Launch each kind** as in sections 4 and 4b. The terminal shows `fake <agent> (model …) ready`, and
+   `resuming …` after **Resume**.
+4. **Type these words** in its terminal, each followed by Enter. You should see:
+
+   | Word | Claude Code | Codex | OpenCode | pi |
+   |---|---|---|---|---|
+   | `prompt` | Running | (nothing: Codex has no such hook) | Running | Running |
+   | `permission` | Inbox: permission | (nothing until 7b) | Inbox: "OpenCode asks to use bash" | (nothing: pi has none) |
+   | `allow` | | | the permission item leaves | |
+   | `idle` | Inbox: question | | | |
+   | `question` / `answer` | | | | Inbox: question / it leaves |
+   | `error` | | | Error | Error |
+   | `stop` | Ready for review | Ready for review | Ready for review | Ready for review |
+
+   For OpenCode and pi, each `stop` adds $0.0125 to the session's `"spend"` in `sessions.json`, and the total
+   carries on across **Resume**.
+5. **Afterwards**: `agent-hangar stop`, close the terminal (the PATH change was for it only) and delete the
+   stand-ins folder.
+
 ## 5. What Hangar writes, and how to remove everything
 
 Hangar writes only into its own folders:
@@ -160,10 +270,16 @@ The state folder also holds `versions/`: a copy of the program (including its te
 each version you have run, so an upgrade never breaks a running session. Old copies are removed once nothing uses
 them.
 
-Each Claude Code session gets its own folder, `sessions/<id>`, inside the state folder: a settings file passed
-to Claude Code with `--settings`, and, once the session ends, `last-output.json` with its last output. Hangar
-does **not** change your `~/.claude` settings or your project. The only files in the trial folder are the ones
-Claude Code made.
+Each session gets its own folder, `sessions/<id>`, inside the state folder, with what Hangar passes the agent
+and, once the session ends, `last-output.json` with its last output:
+
+- Claude Code: a settings file, passed with `--settings`;
+- Codex: nothing (Hangar's `notify` is passed on the command line with `-c`);
+- OpenCode: a plugin and a config file listing it, named by `OPENCODE_CONFIG`;
+- pi: an extension, passed with `--extension`.
+
+Hangar does **not** change your `~/.claude`, `~/.codex`, OpenCode or `~/.pi` settings, or your project. The only
+files in the trial folder are the ones the agent made.
 
 **To uninstall**:
 
@@ -186,7 +302,7 @@ Claude Code made.
 Please include:
 
 - what you did, what you expected, and what you saw;
-- `agent-hangar --version`, your OS and version, `node --version` and `claude --version`;
+- `agent-hangar --version`, your OS and version, `node --version`, and the agent's `--version`;
 - the coordinator's output from the terminal where you ran `agent-hangar start`;
 - the session host log: `logs/host-v1.log` in the state folder (table above).
 
@@ -196,7 +312,12 @@ collect this for you, comes in step 10.)
 
 ## 7. Known gaps in this build
 
-- Only Claude Code. Others arrive in step 7.
+- Codex: Hangar shows finished turns, not approval requests; those arrive with step 7b. Hangar's `notify`
+  replaces your own Codex `notify` in sessions Hangar starts.
+- Spend is recorded for OpenCode and pi but not shown, and there is no spend cap yet (step 8). Claude Code and
+  Codex report no spend Hangar can read.
+- Codex, OpenCode and pi were checked against their sources at the versions in section 1 and tested with
+  stand-ins, not yet with live logins; please report anything that differs.
 - You answer permission prompts in the terminal, not in the Inbox (deciding from Hangar is planned for v0.2).
 - Not yet: renaming sessions or moving them between groups in the UI, the command palette, settings and themes.
 - After a session ends you see its last 64 KiB of output; a full log and **Open full log** come in step 8. If the

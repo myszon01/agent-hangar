@@ -143,10 +143,14 @@ describe('dashboard (browser)', () => {
     await page.keyboard.press('Escape');
     await page.getByRole('form', { name: 'New session' }).waitFor({ state: 'detached' });
     await page.getByRole('button', { name: 'New session' }).click();
+    // The agents the coordinator offers, and a model for the agent's own flag.
+    assert.deepEqual(await page.getByLabel('Agent').locator('option').allTextContents(), ['Claude Code']);
     await page.getByLabel(/^Folder/).fill(work);
     await page.getByLabel('Name (optional)').fill('ui-test');
+    await page.getByLabel('Model (optional)').fill('opus');
     await page.getByRole('button', { name: 'Start session' }).click();
     await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    assert.ok(coordinator.sessions.views().some((v) => v.name === 'ui-test' && coordinator.sessions.record(v.id)?.model === 'opus'), 'the model reached the session');
     await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
 
     // xterm.js's own <style> elements carry the page's nonce, so the CSP lets them apply.
