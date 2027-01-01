@@ -52,6 +52,48 @@ coordinator's state. CI runs on Ubuntu, macOS and Windows with Node 24 and 26.
 See [docs/architecture.md](docs/architecture.md) for components, protocols, the hook flow per agent and the threat
 model. Contributor notes for humans and coding agents are in [AGENTS.md](AGENTS.md).
 
+### Releasing
+
+Releases are done by the maintainer. `package.json` stays `"private": true` until the packaging step (delivery
+step 10 in [docs/architecture.md](docs/architecture.md#14-delivery-plan)) makes the package publishable and
+settles its npm name; until then a release tag fails at the Release workflow's first step.
+
+`main` only accepts pull requests, so a release is a version PR followed by a tag:
+
+```bash
+# 1. Bump the version on a branch and merge it through a pull request
+git switch -c release/v0.1.0 origin/main
+npm version 0.1.0 --no-git-tag-version     # package.json and npm-shrinkwrap.json
+git commit -am "Release v0.1.0"
+git push -u origin release/v0.1.0          # open a PR, merge it
+
+# 2. Tag main (or publish a GitHub release with that tag); the tag starts the Release workflow
+git switch main && git pull
+git tag v0.1.0 && git push origin v0.1.0
+
+# 3. Approve the staged version with 2FA (npm prompts for the code)
+npm install -g npm@12 && npm login
+npm run approve                            # `npm run approve -- --dry-run` only shows what's staged
+```
+
+The [Release workflow](.github/workflows/release.yml) checks that the tag is `v` plus the `package.json` version,
+runs `npm run check`, packs the tarball, runs the pack smoke test, keeps the tarball as the run's
+`agent-hangar-tarball` artifact, and then *stages* it with `npm stage publish`: it stays off npm until you approve
+it. A version that is already published or staged is skipped, so re-running a release is safe. *Actions → Release →
+Run workflow* does a dry run (once the workflow is on `main`).
+
+One-time npm setup:
+
+1. Turn on 2FA for your npm account. Create a granular access token with read and write access that can publish
+   the new package (a name not yet on npm can't be selected, so allow all packages, or the scope for a scoped
+   name); it doesn't need to bypass 2FA. Add it as the repository secret `NPM_TOKEN` (*Settings → Secrets and
+   variables → Actions*).
+2. After the first release, you can switch to npm Trusted Publishing: on npmjs.com, in the package's *Settings →
+   Trusted Publisher → GitHub Actions*, enter this repository and `release.yml`. Then set the repository variable
+   `NPM_PUBLISH_MODE` to `publish` (*Settings → Secrets and variables → Actions → Variables*) and delete the
+   `NPM_TOKEN` secret: releases then go live when the tag is pushed, with provenance. To keep the 2FA approval
+   step instead, leave `NPM_PUBLISH_MODE` unset.
+
 ## Security
 
 Agent Hangar gives whoever controls the dashboard the ability to type into your agents' terminals, which means
