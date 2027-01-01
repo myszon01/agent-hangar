@@ -35,6 +35,8 @@ import type { GitCheck } from '../protocol/git.ts';
 import type { EventLog } from './events.ts';
 import type { FallbackSignal } from './fallback.ts';
 import type { InboxManager } from './inbox.ts';
+import type { UsageManager } from './usage.ts';
+import { accountKey } from '../protocol/usage.ts';
 import type { HookIngress } from '../protocol/events.ts';
 import type { AttentionSignal } from '../protocol/inbox.ts';
 import { CURRENT_HOST_MAJOR, HostUnavailableError, recordRef, type ConnectedHost, type HostLink } from './hosts.ts';
@@ -86,6 +88,8 @@ export interface SessionManagerOptions {
   now?: () => number;
   /** The repository's git common dir for a canonical cwd; undefined outside a repository. */
   gitCommonDir?: (cwd: string) => Promise<string | undefined>;
+  /** Account usage (section 6.13); absent in tests that don't need it. */
+  usage?: UsageManager;
   /** How long a stop at the spend cap waits for the agent to exit before saying it couldn't stop it. */
   capStopWaitMs?: number;
   /** The launcher's git check (git-check.ts), replaceable in tests. */
@@ -468,8 +472,25 @@ export class SessionManager {
     this.#o.inbox.restarted(record.id);
     delete record.hooksSilent;
     record.startupQueriesPending = true;
-    // A new run of the agent reports its spend from zero again.
-    if (record.spend !== undefined) record.spend = { microUsd: record.spend.microUsd, earlierRunsMicroUsd: record.spend.microUsd };
+    // A new run of the agent reports its spend from zero again. An estimate (Claude Code's) is this run's alone:
+    // it starts again at /clear too, so there is nothing to add up (section 6.12).
+    if (record.spend !== undefined) {
+      if (adapter.spend.figure === 'estimate') delete record.spend;
+      else record.spend = { microUsd: record.spend.microUsd, earlierRunsMicroUsd: record.spend.microUsd };
+    }
+    // The account this run uses (section 6.13), from the environment it gets; it has a card from now on.
+    const signIn = adapter.account?.(this.#env()) ?? { configDir: '', defaultDir: true, provider: { kind: 'plan' as const } };
+    record.account = { key: accountKey(record.kind, signIn.configDir, signIn.provider), agent: record.kind, ...signIn };
+    if (adapter.version !== undefined) {
+      // Off the launch path: it may run the agent's --version (at most 2 s).
+      setImmediate(() => {
+        const version = adapter.version?.(install);
+        const current = this.#records.get(record.id);
+        if (version === undefined || current === undefined || current.agentVersion === version) return;
+        current.agentVersion = version;
+        this.#persistSessions();
+      });
+    }
     // A Resume (or Restart fresh) after a stop at the cap is the person allowing another cap's worth: the budget
     // counts from the spend so far. After any other stop it keeps counting from where it did (spend.ts).
     if (record.spendCap?.reached === true) record.spendCap = { microUsd: record.spendCap.microUsd, basisMicroUsd: record.spend?.microUsd ?? 0 };
@@ -481,6 +502,7 @@ export class SessionManager {
     }
     record.hostTarget = { backend: 'pty', hostId: info.hostId, hostMajor: CURRENT_HOST_MAJOR };
     record.status = 'running';
+    this.#o.usage?.register(record.account);
     // An agent with no start hook (Codex) is Idle once started: its silence until the first turn is expected.
     if (adapter.startHook === false) this.#o.inbox.apply(record.id, [{ type: 'session-started' }]);
     this.#watchHooks(record.id, info.hostId);
@@ -547,7 +569,15 @@ export class SessionManager {
     if (result === undefined) return true;
     if (result.conversation !== undefined) this.setConversationRef(id, result.conversation);
     // An agent whose figure is `none` (Codex) is never shown in dollars, whatever a payload says.
-    if (result.spendUsd !== undefined && adapter?.spend.figure !== 'none') {
+    if (result.spendUsd !== undefined && adapter?.spend.figure === 'estimate') {
+      // An estimate is shown as it is now: it goes down at /clear, and no cap counts it.
+      const now = Math.round(result.spendUsd * 1e6);
+      if (now !== record.spend?.microUsd) {
+        record.spend = { microUsd: now, earlierRunsMicroUsd: 0 };
+        this.#persistSessions();
+        this.#o.events.publish('session.updated', { session: this.#view(record) });
+      }
+    } else if (result.spendUsd !== undefined && adapter?.spend.figure !== 'none') {
       // The agent reports this run's spend, cumulative; earlier runs of the session (before a resume) are added
       // (6.12). A run's spend never goes down: a lower report (forged, or out of order) is ignored.
       // In integer micro-dollars, so sums and the step-8 cap comparison don't drift.
@@ -559,10 +589,26 @@ export class SessionManager {
         this.#o.events.publish('session.updated', { session: this.#view(record) });
       }
     }
+    if (result.usage !== undefined && record.account !== undefined) this.#o.usage?.report(record.account, result.usage, id);
+    this.#readUsage(record, adapter);
     // Only Hangar's own items are marked as Hangar's: an adapter's signal never carries the mark.
-    this.#o.inbox.apply(id, result.signals.map(withoutHangarMark));
+    // A usage warning is Hangar's alone (section 6.13): one from an adapter is dropped.
+    this.#o.inbox.apply(id, result.signals.filter((signal) => signal.type !== 'usage-warning').map(withoutHangarMark));
     this.#checkCap(record, adapter);
     return true;
+  }
+
+  /**
+   * Account usage from the agent's own files after a hook (Codex plan limits): only when the person turned it on,
+   * for an account with a plan, once the conversation is known. Bounded reads; nothing but the numbers is kept.
+   */
+  #readUsage(record: SessionRecord, adapter: AgentAdapter | undefined): void {
+    const usage = this.#o.usage;
+    if (usage === undefined || adapter?.readUsage === undefined || record.account === undefined || record.conversationRef === undefined) return;
+    if (!usage.prefs.codexPlanLimits || record.account.provider.kind !== 'plan') return;
+    const report = adapter.readUsage({ env: this.#env(), conversation: record.conversationRef, version: record.agentVersion, now: Date.now() });
+    if (report === 'untested') usage.report(record.account, { windows: [], untestedVersion: record.agentVersion ?? 'unknown' }, record.id);
+    else if (report !== undefined) usage.report(record.account, report, record.id);
   }
 
   /**

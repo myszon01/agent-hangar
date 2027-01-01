@@ -5,6 +5,7 @@
 import type { SpendFigure } from '../protocol/spend.ts';
 import type { AttentionSignal } from '../protocol/inbox.ts';
 import type { AgentKind, ConversationRef } from '../protocol/session.ts';
+import type { AccountProvider, UsageReport } from '../protocol/usage.ts';
 
 export interface AgentInstall {
   /** Absolute path of the executable, resolved on PATH (PATHEXT on Windows). */
@@ -49,6 +50,24 @@ export interface HookResult {
    * cumulative. Never an estimate by Hangar (maintainer decision 2026-12-31); absent when the event carries none.
    */
   spendUsd?: number;
+  /** Account usage the event carried (Claude Code's status line), validated (protocol/usage.ts). */
+  usage?: UsageReport;
+}
+
+/** The agent's sign-in as far as Hangar can tell without credentials (section 6.13). */
+export interface AccountInfo {
+  configDir: string;
+  defaultDir: boolean;
+  provider: AccountProvider;
+}
+
+/** Reading account usage from the agent's own files after a hook (Codex, opt-in). */
+export interface UsageReadInput {
+  env: NodeJS.ProcessEnv;
+  conversation: ConversationRef;
+  /** The agent's version at launch, if known. */
+  version: string | undefined;
+  now: number;
 }
 
 /** A launch the adapter refuses (an unsafe path, an invalid conversation reference); the message is for the user. */
@@ -103,6 +122,15 @@ export interface AgentAdapter {
    * first answer). Absent means it can. Cheap and synchronous: it runs for each session view.
    */
   canResume?(ref: ConversationRef, env: NodeJS.ProcessEnv): boolean;
+  /** Which account a session launched with `env` uses (section 6.13): its config folder and provider. */
+  account?(env: NodeJS.ProcessEnv): AccountInfo;
+  /**
+   * Account usage from the agent's own files, after a hook named the conversation: only when the person turned it
+   * on (Codex plan limits). `untested` for an agent version the reader wasn't verified against.
+   */
+  readUsage?(input: UsageReadInput): UsageReport | 'untested' | undefined;
+  /** The installed version, for readers verified only against some (readUsage). May run the agent's --version. */
+  version?(install: AgentInstall): string | undefined;
 }
 
 export type AgentAdapters = ReadonlyMap<AgentKind, AgentAdapter>;

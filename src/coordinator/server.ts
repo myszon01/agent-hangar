@@ -50,6 +50,8 @@ import { parseGitCheckRequest } from '../protocol/git.ts';
 import { checkSessionName } from '../protocol/groups.ts';
 import { SPEND_CAP_LIMITS, parseSpendCapUsd } from '../protocol/spend.ts';
 import { revisionTag } from '../protocol/groups.ts';
+import { USAGE_LIMITS, parseUsagePrefsPatch } from '../protocol/usage.ts';
+import type { UsageManager } from './usage.ts';
 
 export const SERVER_LIMITS = {
   maxEventStreams: 32,
@@ -98,6 +100,8 @@ export interface CoordinatorServerOptions {
   inbox?: InboxManager;
   /** The session registry; without it the session and group routes answer 503. */
   sessions?: SessionManager;
+  /** Account usage; without it `/api/usage` answers 503. */
+  usage?: UsageManager;
   /** `POST /api/control/stop` succeeded: the coordinator should stop (after the answer is sent). */
   onStop?: (options: { logout: boolean }) => void;
 }
@@ -319,6 +323,20 @@ export class CoordinatorServer {
   async #sessionRoutes(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
     const notFound = () => new HttpError(404, 'not_found', `no route ${method} ${pathname.slice(0, 100)}`);
     const parts = pathname.split('/'); // ['', 'api', 'sessions', id?, action?, 'ack'?]
+    if (parts[2] === 'usage') {
+      // Account usage (section 6.13): the cards, and the two prefs the dashboard changes.
+      this.#requireCredential(req);
+      if (method !== 'GET') this.#requireOwnOrigin(req);
+      const usage = this.#options.usage;
+      if (usage === undefined) throw new HttpError(503, 'host_unavailable', 'account usage is not available');
+      if (parts.length === 3 && method === 'GET') return sendJson(res, 200, usage.view());
+      if (parts.length === 4 && parts[3] === 'prefs' && method === 'PATCH') {
+        const patch = parseUsagePrefsPatch(await readJsonBody(req));
+        if (patch === undefined) throw new HttpError(400, 'bad_request', `expected {codexPlanLimits?: boolean, warnPercent?: ${USAGE_LIMITS.warnPercent.min} to ${USAGE_LIMITS.warnPercent.max}}`);
+        return sendJson(res, 200, usage.setPrefs(patch));
+      }
+      throw notFound();
+    }
     if (parts[2] === 'agents' && parts.length === 3 && method === 'GET') {
       this.#requireCredential(req);
       const sessions = this.#options.sessions;

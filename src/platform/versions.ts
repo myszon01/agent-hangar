@@ -109,6 +109,10 @@ export function packageCopyFiles(options: { distRoot?: string; platform?: NodeJS
   for (const name of ['notify.js', 'notify.ts']) {
     if (existsSync(path.join(distRoot, 'cli', name))) files.push({ relative: `cli/${name}`, source: path.join(distRoot, 'cli', name) });
   }
+  // Claude Code's status line too (claude-statusline.ts): it imports only notify and protocol, both copied.
+  for (const name of ['claude-statusline.js', 'claude-statusline.ts']) {
+    if (existsSync(path.join(distRoot, 'agents', name))) files.push({ relative: `agents/${name}`, source: path.join(distRoot, 'agents', name) });
+  }
 
   const require = createRequire(path.join(distRoot, 'host', 'entry'));
   let ptyRoot: string;

@@ -18,6 +18,8 @@ export interface SpendView {
   figure: Exclude<SpendFigure, 'none'>;
   /** The agent's name, for "as reported by <agent>". */
   agent: string;
+  /** An estimate by an agent that goes to a cloud provider or router: at list price, not that bill. */
+  listPrice?: true;
 }
 
 /** The cap on a session, for the browser. `usedMicroUsd` counts from the cap's basis (see capUsed). */
@@ -73,9 +75,11 @@ export function formatUsd(microUsd: number): string {
 
 export function spendText(spend: SpendView): string {
   const amount = formatUsd(spend.microUsd);
-  return spend.figure === 'estimate'
-    ? `${amount} as reported by ${spend.agent}: its estimate at API list prices, not what you are billed`
-    : `${amount} as reported by ${spend.agent}`;
+  if (spend.figure !== 'estimate') return `${amount} as reported by ${spend.agent}`;
+  // Claude Code's own figure (maintainer decision): display only, and it starts again at /clear.
+  return spend.listPrice === true
+    ? `${amount}: estimate by ${spend.agent} at list price; may differ from your cloud bill`
+    : `${amount}: estimate by ${spend.agent}, since the last /clear`;
 }
 
 export function capText(cap: SpendCapView): string {

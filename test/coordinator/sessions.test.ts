@@ -1980,3 +1980,42 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
     });
   }
 });
+
+describe('account usage (section 6.13)', () => {
+  it('a status line report fills the card; one warning per window and period, which a finished turn leaves in place; prefs persist', async () => {
+    const paths = fresh();
+    let h = await harness(paths);
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work }));
+      await eventually(() => startedFiles(h.paths, s.id).length === 1);
+      const token = (startedFiles(h.paths, s.id)[0] as unknown as { hookToken: string }).hookToken;
+      const usage = async () => (await h.api('GET', '/api/usage')).body as unknown as { cards: { state: string; note: string; windows: { key: string; usedPercent: number; near: boolean }[] }[]; prefs: { warnPercent: number; codexPlanLimits: boolean } };
+      assert.deepEqual((await usage()).cards.map((c) => c.state), ['no_data']);
+      const resets = Math.floor(Date.now() / 1000) + 3600;
+      const report = (used: number) => h.coordinator.sessions.hook(s.id, token, { v: 1, agent: 'claude', event: 'statusline', payload: { rate_limits: { five_hour: { used_percentage: used, resets_at: resets } } } });
+      const warnings = async () => ((await h.api('GET', '/api/inbox')).body as unknown as { review: { sessionId: string; title: string; fromHangar?: boolean }[] }).review.filter((i) => i.sessionId === s.id && /limit at/.test(i.title));
+
+      assert.equal(report(50), true);
+      assert.deepEqual((await usage()).cards[0]!.windows.map((w) => [w.key, w.usedPercent, w.near]), [['five_hour', 50, false]]);
+      assert.deepEqual(await warnings(), []);
+      report(91);
+      report(95);
+      const warned = await warnings();
+      assert.deepEqual(warned.map((w) => [w.title, w.fromHangar]), [['Claude Code: 5-hour limit at 91%', true]]);
+      assert.equal(h.coordinator.sessions.view(s.id).status, 'running', 'a warning only');
+      // A finished turn supersedes the agent's review items, not Hangar's notice.
+      h.coordinator.sessions.hook(s.id, token, { v: 1, agent: 'claude', event: 'stop', payload: {} });
+      assert.equal((await warnings()).length, 1);
+
+      assert.equal((await h.api('PATCH', '/api/usage/prefs', { warnPercent: 20 })).status, 400);
+      assert.equal((await h.api('PATCH', '/api/usage/prefs', { warnPercent: 80, codexPlanLimits: true })).status, 200);
+      await h.close();
+      h = await harness(paths);
+      const after = await usage();
+      assert.deepEqual(after.prefs, { warnPercent: 80, codexPlanLimits: true });
+      assert.deepEqual(after.cards[0]!.windows.map((w) => [w.key, w.usedPercent]), [['five_hour', 95]]);
+    } finally {
+      await h.close();
+    }
+  });
+});

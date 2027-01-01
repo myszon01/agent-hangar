@@ -80,6 +80,11 @@ export interface InboxItem {
   earlierRun?: true;
   /** Written by Hangar itself (the spend cap), not the agent: the UI labels its text as Hangar's. */
   fromHangar?: true;
+  /**
+   * A notice from Hangar (the account usage warning, section 6.13): a review item that a finished turn or a prompt
+   * doesn't replace or accept; selecting the session or Done does.
+   */
+  notice?: true;
   resolution?: InboxResolution;
 }
 
@@ -151,6 +156,8 @@ export type AttentionSignal =
   | ({ type: 'question' } & ItemSignalFields)
   | { type: 'turn-finished'; title?: string; text?: string; fromHangar?: true }
   | { type: 'error'; title: string; text?: string; fromHangar?: true }
+  /** Hangar's own notice (the usage warning): never from an adapter; it changes nothing about the session's state. */
+  | { type: 'usage-warning'; title: string; text?: string }
   /**
    * A terminal signal from the fallback detector (6.7): a bell (`bare`, it says nothing) or a notification's
    * text (OSC 9 / OSC 777).
@@ -260,10 +267,10 @@ export function applySignal(
   };
   const supersedeWaiting = (kinds: readonly InboxKind[], principal = LOCAL_OWNER) => {
     items.forEach((item, i) => {
-      if (isOpen(item) && kinds.includes(item.kind)) update(i, resolve(item, 'superseded', 'terminal', principal, ctx.now));
+      if (isOpen(item) && kinds.includes(item.kind) && item.notice !== true) update(i, resolve(item, 'superseded', 'terminal', principal, ctx.now));
     });
   };
-  const addItem = (kind: InboxKind, fields: ItemSignalFields, confidence: 'hook' | 'fallback', fromHangar?: true) => {
+  const addItem = (kind: InboxKind, fields: ItemSignalFields, confidence: 'hook' | 'fallback', fromHangar?: true, notice?: true) => {
     if (confidence === 'hook') {
       items.forEach((item, i) => {
         if (isOpen(item) && item.confidence === 'fallback' && ctx.now - Date.parse(item.createdAt) <= INBOX_LIMITS.fallbackSupersedeMs) {
@@ -290,6 +297,7 @@ export function applySignal(
       ...(detail !== undefined && { detail }),
       ...(agentRequestId !== undefined && { agentRequestId }),
       ...(fromHangar === true && { fromHangar }),
+      ...(notice === true && { notice }),
     };
     items.push(item);
     created.push(item);
@@ -304,7 +312,7 @@ export function applySignal(
       supersedeWaiting(['permission', 'question']);
       // The user carried on in the terminal: that accepts the finished turn (6.1).
       items.forEach((item, i) => {
-        if (isOpen(item) && item.kind === 'review') update(i, resolve(item, 'acknowledged', 'terminal', LOCAL_OWNER, ctx.now));
+        if (isOpen(item) && item.kind === 'review' && item.notice !== true) update(i, resolve(item, 'acknowledged', 'terminal', LOCAL_OWNER, ctx.now));
       });
       break;
     case 'tool-started':
@@ -337,6 +345,9 @@ export function applySignal(
     case 'error':
       lifecycle = 'error';
       addItem('error', { title: signal.title, ...(signal.text !== undefined && { detail: { text: signal.text } }) }, 'hook', signal.fromHangar);
+      break;
+    case 'usage-warning':
+      addItem('review', { title: signal.title, ...(signal.text !== undefined && { detail: { text: signal.text } }) }, 'hook', true, true);
       break;
     case 'fallback':
       // A bell or OSC 9 right after a hook's wait (a permission or a question) is the same event seen twice (6.7):
@@ -511,6 +522,7 @@ export function sanitizeInboxItem(raw: unknown): InboxItem | undefined {
   if (isIsoTime(raw.expiresAt)) item.expiresAt = raw.expiresAt;
   if (raw.earlierRun === true) item.earlierRun = true;
   if (raw.fromHangar === true) item.fromHangar = true;
+  if (raw.notice === true) item.notice = true;
   if (raw.resolution !== undefined) {
     const r = raw.resolution;
     if (!isRecord(r) || !isOneOf(RESOLUTION_OUTCOMES, r.outcome) || !isIsoTime(r.at) || !isRecord(r.resolvedBy)) return undefined;

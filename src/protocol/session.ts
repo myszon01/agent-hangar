@@ -5,6 +5,7 @@
 
 import type { SessionAttention } from './inbox.ts';
 import { capUsed, type SpendCap, type SpendCapView, type SpendFigure, type SpendView } from './spend.ts';
+import type { AccountRef } from './usage.ts';
 
 export const AGENT_KINDS = ['claude', 'codex', 'opencode', 'pi'] as const;
 export type AgentKind = (typeof AGENT_KINDS)[number];
@@ -86,6 +87,10 @@ export interface SessionRecord {
   spend?: { microUsd: number; earlierRunsMicroUsd: number };
   /** The spend cap from the launcher (OpenCode and pi only), with the basis it counts from (spend.ts). */
   spendCap?: SpendCap;
+  /** The agent's sign-in (section 6.13): config folder and provider, from the launch environment. */
+  account?: AccountRef;
+  /** The agent's version at launch, when known (for readers verified only against some). */
+  agentVersion?: string;
   status: SessionStatus;
   createdAt: string;
   recreatedFromId?: string;
@@ -170,7 +175,7 @@ export function projectSessionView(record: SessionRecord, attention: SessionAtte
     hooksSilent: record.hooksSilent === true && (record.status === 'running' || record.status === 'starting'),
     createdAt: record.createdAt,
     recreatedFromId: record.recreatedFromId ?? null,
-    spend: record.spend !== undefined && spendBy !== undefined && spendBy.figure !== 'none' ? { microUsd: record.spend.microUsd, figure: spendBy.figure, agent: spendBy.agent } : null,
+    spend: record.spend !== undefined && spendBy !== undefined && spendBy.figure !== 'none' ? { microUsd: record.spend.microUsd, figure: spendBy.figure, agent: spendBy.agent, ...(spendBy.figure === 'estimate' && record.account !== undefined && record.account.provider.kind !== 'plan' && { listPrice: true as const }) } : null,
     spendCap: record.spendCap !== undefined ? { microUsd: record.spendCap.microUsd, usedMicroUsd: capUsed(record.spendCap, spent), reached: record.spendCap.reached === true, totalMicroUsd: record.spendCap.basisMicroUsd > 0 ? spent : null } : null,
   };
 }
