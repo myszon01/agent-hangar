@@ -380,11 +380,27 @@ export function checkDisplayName(raw: unknown, maxChars: number, emptyError: str
  * A name made from text nobody typed as a name (a folder's): what the display-name rules refuse is dropped
  * rather than refused, cut to `maxChars`; `fallback` when nothing visible is left.
  */
+/**
+ * The longest start of `text` of at most `maxChars` code points that ends between two graphemes: a cut never
+ * splits a family emoji (joined with ZWJ), a flag's pair of regional indicators or a letter from its accents.
+ */
+export function cutAtGraphemes(text: string, maxChars: number): string {
+  let out = '';
+  let count = 0;
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)) {
+    const n = [...segment].length;
+    if (count + n > maxChars) break;
+    out += segment;
+    count += n;
+  }
+  return out;
+}
+
 export function cleanDisplayName(raw: string, maxChars: number, fallback: string): string {
   const spaced = raw.slice(0, MAX_RAW_UNITS).replace(/[\p{Cc}\u2028\u2029]/gu, ' ');
   const chars = [...normalGroupName(spaced)];
   const refused = refusedMask(chars);
-  const kept = [...normalGroupName(chars.filter((_, i) => !refused[i]).join(''))].slice(0, maxChars).join('').trim();
+  const kept = cutAtGraphemes(normalGroupName(chars.filter((_, i) => !refused[i]).join('')), maxChars).trim();
   const check = checkDisplayName(kept, maxChars, '');
   return check.ok ? check.name : fallback;
 }

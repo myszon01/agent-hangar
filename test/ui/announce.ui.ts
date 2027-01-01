@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { ANNOUNCE_NAME_CHARS, announce } from '../../web/src/announce.ts';
+import { cleanDisplayName } from '../../src/protocol/groups.ts';
 
 const NOW = Date.parse('2027-01-01T12:00:00Z');
 const session = (id: string, name = id, hidden = false) => ({ id, name, hidden });
@@ -74,5 +75,23 @@ describe('the live region says only what Hangar says', () => {
     assert.match(m, /^evil ?name needs you\./);
     const b = announce(start, sessions, [item('b', 'permission', 't')], NOW).message!;
     assert.equal(b, `${'n'.repeat(ANNOUNCE_NAME_CHARS)} needs you. 1 needs you.`);
+  });
+
+  it('cuts a long name between graphemes, never inside a family emoji, a flag or an accented letter', () => {
+    const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}'; // 5 code points, one grapheme
+    const flag = '\u{1F1FA}\u{1F1F8}'; // 2 code points, one grapheme
+    const accented = 'e\u0301\u0323'; // no single precomposed form: 2 or 3 code points after NFC, one grapheme
+    for (const tail of [family, flag, accented]) {
+      for (let pad = 35; pad <= 40; pad++) {
+        const name = cleanDisplayName(`${'a'.repeat(pad)}${tail}`, ANNOUNCE_NAME_CHARS, 'A session');
+        const graphemes = [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(name)].map((g) => g.segment);
+        const last = graphemes[graphemes.length - 1]!;
+        assert.ok(last === 'a' || last === tail.normalize('NFC'), `${pad}: ended in ${JSON.stringify(last)}`);
+        assert.ok([...name].length <= ANNOUNCE_NAME_CHARS);
+      }
+    }
+    assert.equal(cleanDisplayName(`${'a'.repeat(38)}${family}`, ANNOUNCE_NAME_CHARS, 'A session'), 'a'.repeat(38), 'the family goes whole');
+    assert.equal(cleanDisplayName(`${'a'.repeat(38)}${flag}`, ANNOUNCE_NAME_CHARS, 'A session'), `${'a'.repeat(38)}${flag}`, 'a flag that fits stays');
+    assert.equal(cleanDisplayName(`${'a'.repeat(39)}${flag}`, ANNOUNCE_NAME_CHARS, 'A session'), 'a'.repeat(39), 'never half a flag');
   });
 });
