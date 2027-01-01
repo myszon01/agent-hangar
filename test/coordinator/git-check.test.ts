@@ -150,8 +150,10 @@ describe('git check against git', { skip: !hasGit && 'git is not installed' }, (
     git(clone, 'config', 'remote.origin.uploadpack', evil);
     const result = await checkGit(clone);
     assert.equal(existsSync(path.join(clone, 'UPLOADPACK_RAN')), false, 'the check fetched nothing');
-    // And says why it can't tell, not just git's exit code.
-    assert.deepEqual(result, { state: 'unknown', reason: "this repository needs data git would have to fetch, and Hangar doesn't fetch" });
+    // Whether git can answer without the missing blob depends on its version (2.43 stops, 2.56 carries on): either
+    // it answers from what it has, or the check says why it can't tell, not just git's exit code.
+    if (result.state === 'unknown') assert.deepEqual(result, { state: 'unknown', reason: "this repository needs data git would have to fetch, and Hangar doesn't fetch" });
+    else assert.equal(result.state, 'changes', JSON.stringify(result));
     // Both are set (GIT_NO_LAZY_FETCH needs git 2.44; an empty GIT_ALLOW_PROTOCOL allows no transport on any version).
     assert.equal(gitEnv({}).GIT_ALLOW_PROTOCOL, '');
     assert.equal(gitEnv({}).GIT_NO_LAZY_FETCH, '1');
