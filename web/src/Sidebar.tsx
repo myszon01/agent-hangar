@@ -43,6 +43,8 @@ export async function saveGroups(next: GroupModel): Promise<GroupModel> {
 }
 
 export const STALE_GROUPS = 'The groups were changed in another window, so that change was not saved. This list now shows theirs; try again.';
+/** The same refusal, until this tab shows the reloaded groups. */
+export const LOADING_THEIRS = 'Another window changed the groups; loading their version…';
 
 interface MenuItem {
   label: string;
@@ -216,9 +218,11 @@ export function Sidebar(props: {
   const [note, setNote] = useState<string | undefined>();
   const [announce, setAnnounce] = useState('');
   const [menu, setMenu] = useState<{ for: string; page: 'main' | 'colour' } | undefined>();
-  const [renaming, setRenaming] = useState<{ id: string; draft?: string } | undefined>();
+  // `reopened` counts reopenings after a refusal, so each one is a fresh field (one that saved stays closed).
+  const [renaming, setRenaming] = useState<{ id: string; draft?: string; reopened?: number } | undefined>();
   // A new group being named: from "+ New group", or from a session's "Move to → New group…" (then it moves there).
-  const [creating, setCreating] = useState<{ moving?: string; draft?: string } | undefined>();
+  const [creating, setCreating] = useState<{ moving?: string; draft?: string; reopened?: number } | undefined>();
+  const reopenings = useRef(0);
   const [confirmDelete, setConfirmDelete] = useState<string | undefined>();
   const [dropTarget, setDropTarget] = useState<string | undefined>();
   const drag = useRef<Drag | undefined>(undefined);
@@ -246,6 +250,8 @@ export function Sidebar(props: {
   // A refusal because another window changed the groups drops every edit still waiting behind it (they were
   // meant for the groups as this tab showed them): `epoch` counts refusals, and a step from before one is skipped.
   const epoch = useRef(0);
+  // Name fields to reopen if a refusal drops the edit that would have saved them.
+  const waitingStale = useRef(new Set<() => void>());
   // After such a refusal, new edits wait for nothing: they are refused until this tab shows the reloaded groups
   // (`blocked` is the revision it must show), since anything pressed before then was meant for the old ones.
   const blocked = useRef<number | undefined>(undefined);
@@ -297,18 +303,28 @@ export function Sidebar(props: {
 
   /** Saves a group edit; a refusal because another window changed them first reloads them and says so, then
    * calls `stale` (a name field reopens with what was typed). */
-  const edit = (change: (current: GroupModel) => GroupModel, done?: string, stale?: () => void): Promise<boolean> => {
+  const edit = (change: (current: GroupModel) => GroupModel, done?: string, onStale?: () => void): Promise<boolean> => {
     if (blocked.current !== undefined) {
       setNote(STALE_GROUPS);
-      stale?.();
+      onStale?.();
       void recover();
       return Promise.resolve(false);
     }
+    // Called once at most: right away when a refusal drops this edit (while it still waits in the queue), or
+    // when its own turn comes and it is skipped or refused.
+    let called = false;
+    const stale = () => {
+      waitingStale.current.delete(stale);
+      if (called) return;
+      called = true;
+      onStale?.();
+    };
+    if (onStale !== undefined) waitingStale.current.add(stale);
     const mine = epoch.current;
     const step = queue.current.then(async () => {
       if (mine !== epoch.current || blocked.current !== undefined) {
         // Meant for the groups as they were: a name being saved reopens with what was typed.
-        stale?.();
+        stale();
         return false;
       }
       setNote(undefined);
@@ -324,6 +340,9 @@ export function Sidebar(props: {
           refused = true;
           setNote(STALE_GROUPS);
           blocked.current = latest.current.revision + 1;
+          // Every name being saved, this one and those queued behind it, reopens now with its text; Enter there
+          // is refused until the reloaded groups are shown.
+          for (const reopen of [...waitingStale.current]) reopen();
           await recover();
         } else setNote(e instanceof Error ? e.message : String(e));
         return false;
@@ -331,7 +350,8 @@ export function Sidebar(props: {
         // Said once the list shows it, so what is announced is what is on screen.
         if (!refused) await props.onChanged();
         if (saved && done !== undefined) say(done);
-        if (refused) stale?.();
+        if (refused) stale();
+        waitingStale.current.delete(stale);
       }
     });
     queue.current = step;
@@ -431,7 +451,7 @@ export function Sidebar(props: {
     const id = newGroupId();
     const stale = () => {
       refocus.current = undefined;
-      setCreating({ ...(moving !== undefined && { moving }), draft: name });
+      setCreating({ ...(moving !== undefined && { moving }), draft: name, reopened: ++reopenings.current });
     };
     if (!(await edit((m) => createGroup(m, id, name), moving === undefined ? `Created group ${name}.` : undefined, stale))) return;
     if (moving !== undefined) await moveSession(moving, id, name);
@@ -536,7 +556,7 @@ export function Sidebar(props: {
       </div>
       {note !== undefined && (
         <p className="note warn groups-note" role="alert">
-          {note}{' '}
+          {note === STALE_GROUPS && blocked.current !== undefined ? LOADING_THEIRS : note}{' '}
           <button type="button" onClick={() => setNote(undefined)}>
             Dismiss
           </button>
@@ -578,7 +598,7 @@ export function Sidebar(props: {
             <div className="group-head">
               {renaming?.id === group.id ? (
                 <NameField
-                  key={renaming.draft ?? ''}
+                  key={renaming.reopened ?? 0}
                   label={`Rename ${group.name}`}
                   initial={group.name}
                   {...(renaming.draft !== undefined && { draft: renaming.draft })}
@@ -593,7 +613,7 @@ export function Sidebar(props: {
                     refocus.current = `[data-group-toggle="${CSS.escape(group.id)}"]`;
                     void edit((m) => renameGroup(m, group.id, name), `Renamed ${group.name} to ${name}.`, () => {
                       refocus.current = undefined;
-                      setRenaming({ id: group.id, draft: name });
+                      setRenaming({ id: group.id, draft: name, reopened: ++reopenings.current });
                     });
                   }}
                 />
@@ -776,7 +796,7 @@ export function Sidebar(props: {
         <div className="new-group">
           <NameField
             label={creating.moving === undefined ? 'New group name' : `New group for ${sessions.get(creating.moving)?.name ?? 'the session'}`}
-            key={creating.draft ?? ''}
+            key={creating.reopened ?? 0}
             initial=""
             {...(creating.draft !== undefined && { draft: creating.draft })}
             model={model}

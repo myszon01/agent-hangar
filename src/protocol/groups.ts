@@ -177,16 +177,18 @@ function storedGroupName(raw: unknown): string | undefined {
  * ones get " (2)", " (3)"... (shortened to fit 60 characters). For a groups.json from before the name rule, or
  * edited by hand, where "Focus" and "Focus" + U+200D would otherwise look like two groups of one name.
  */
-export function uniqueGroupNames(groups: readonly CustomGroup[]): { groups: CustomGroup[]; renamed: { from: string; to: string }[] } {
-  // Every name that is the first of its kind stays, wherever it is in the list; only the later copies change.
-  const firsts = new Set<number>();
-  const taken = new Set<string>();
+export function uniqueGroupNames(groups: readonly CustomGroup[], clean: readonly boolean[] = []): { groups: CustomGroup[]; renamed: { from: string; to: string }[] } {
+  // One of each kind of name stays as it is, wherever it is in the list: the first whose stored name was
+  // already clean (`clean[i]`: nothing had to be taken out of it), else the first. Only the others change, so
+  // the person's own "Focus" keeps its name when a "Focus" + U+200D written by hand comes before it.
+  const keeper = new Map<string, number>();
   groups.forEach((g, i) => {
     const key = groupNameKey(g.name);
-    if (taken.has(key)) return;
-    taken.add(key);
-    firsts.add(i);
+    const kept = keeper.get(key);
+    if (kept === undefined || (clean[i] === true && clean[kept] !== true)) keeper.set(key, i);
   });
+  const firsts = new Set(keeper.values());
+  const taken = new Set(keeper.keys());
   const renamed: { from: string; to: string }[] = [];
   const out = groups.map((g, i) => {
     if (firsts.has(i)) return g;
@@ -208,7 +210,13 @@ export function uniqueGroupNames(groups: readonly CustomGroup[]): { groups: Cust
  * duplicate IDs keep the first, names bounded. The revision is taken from `revision` when valid.
  */
 export function sanitizeGroupModel(raw: unknown): GroupModel {
-  if (!isRecord(raw)) return { ...EMPTY_GROUP_MODEL, groups: [], collapsedBuckets: [] };
+  return sanitizeGroupModelDetailed(raw).model;
+}
+
+/** sanitizeGroupModel, also saying for each kept group whether its stored name was already clean (unchanged). */
+export function sanitizeGroupModelDetailed(raw: unknown): { model: GroupModel; clean: boolean[] } {
+  const clean: boolean[] = [];
+  if (!isRecord(raw)) return { model: { ...EMPTY_GROUP_MODEL, groups: [], collapsedBuckets: [] }, clean };
   const revision = typeof raw.revision === 'number' && Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 0;
   const groups: CustomGroup[] = [];
   const seen = new Set<string>();
@@ -223,12 +231,13 @@ export function sanitizeGroupModel(raw: unknown): GroupModel {
       if (isSessionColour(g.colour)) group.colour = g.colour;
       if (g.collapsed === true) group.collapsed = true;
       groups.push(group);
+      clean.push(g.name === name);
     }
   }
   const collapsedBuckets = Array.isArray(raw.collapsedBuckets)
     ? [...new Set(raw.collapsedBuckets.filter((k): k is string => typeof k === 'string' && /^(git|dir):./.test(k) && k.length <= 4100))].slice(0, 500)
     : [];
-  return { revision, groups, collapsedBuckets };
+  return { model: { revision, groups, collapsedBuckets }, clean };
 }
 
 /** Applies a validated PUT: the new content with the next revision. */

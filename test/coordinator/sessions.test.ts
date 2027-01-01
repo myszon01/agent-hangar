@@ -430,14 +430,15 @@ describe('sessions: launch, stop, resume, remove', () => {
   it('a groups.json with names that now count as the same loads with " (2)" and says so; the next save keeps it', async () => {
     const paths = fresh();
     mkdirSync(paths.state, { recursive: true });
-    const names = ['Focus', 'Focus\u200D', 'A  B', 'A B', `🏴${'\u{E0067}'.repeat(15000)}`];
+    // The hand-edited lookalikes come first; the names that were already clean keep them.
+    const names = ['Focus\u200D', 'Focus', 'A  B', 'A B', `🏴${'\u{E0067}'.repeat(15000)}`];
     const groups = names.map((name, i) => ({ id: `g_01JH000000000000000000000${i}`, name }));
     writeFileSync(path.join(paths.state, 'groups.json'), JSON.stringify({ schemaVersion: 1, revision: 4, groups, collapsedBuckets: [] }));
     const t0 = performance.now();
     const h = await harness(paths);
     try {
       assert.ok(performance.now() - t0 < 5000);
-      assert.deepEqual(h.coordinator.sessions.groups.groups.map((g) => g.name), ['Focus', 'Focus (2)', 'A B', 'A B (2)', '🏴']);
+      assert.deepEqual(h.coordinator.sessions.groups.groups.map((g) => g.name), ['Focus (2)', 'Focus', 'A B (2)', 'A B', '🏴']);
       const warnings = (await h.api('GET', '/api/state')).body['warnings'] as { code: string; reason: string; renamed: unknown[] }[];
       const changed = warnings.find((w) => w.reason === 'duplicate_names');
       assert.ok(changed !== undefined, JSON.stringify(warnings));
@@ -445,7 +446,7 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.deepEqual(changed.renamed, [{ from: 'Focus', to: 'Focus (2)' }, { from: 'A B', to: 'A B (2)' }]);
       await h.coordinator.sessions.flush();
       const saved = JSON.parse(readFileSync(path.join(paths.state, 'groups.json'), 'utf8')) as { groups: { name: string }[] };
-      assert.deepEqual(saved.groups.map((g) => g.name), ['Focus', 'Focus (2)', 'A B', 'A B (2)', '🏴']);
+      assert.deepEqual(saved.groups.map((g) => g.name), ['Focus (2)', 'Focus', 'A B (2)', 'A B', '🏴']);
     } finally {
       await h.close();
     }

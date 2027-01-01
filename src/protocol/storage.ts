@@ -7,7 +7,7 @@
 import { cleanLabel, isIsoTime, isRecord, parseJsonStrict } from './json.ts';
 import { isGroupId, isHostId, isSessionId } from './ids.ts';
 import { sanitizeInboxItem, shortenInboxDetail, type InboxItem, type LifecycleState } from './inbox.ts';
-import { sanitizeGroupModel, type GroupModel } from './groups.ts';
+import { sanitizeGroupModelDetailed, type GroupModel } from './groups.ts';
 import { sanitizeSettingsLayer, type SettingsLayer } from './settings.ts';
 import {
   SESSION_LIMITS,
@@ -46,6 +46,8 @@ export interface SessionsFile {
 }
 export interface GroupsFile extends GroupModel {
   schemaVersion: 1;
+  /** Loaded only, never written: per group, whether its name was stored clean (uniqueGroupNames prefers it). */
+  cleanNames?: boolean[];
 }
 export interface SettingsFile extends SettingsLayer {
   schemaVersion: 1;
@@ -194,8 +196,8 @@ export function loadGroupsFile(raw: string): LoadResult<GroupsFile> {
   const env = envelope(raw, 'groups');
   if (!env.ok) return env;
   const before = Array.isArray(env.body.groups) ? env.body.groups.length : 0;
-  const model = sanitizeGroupModel(env.body);
-  return { ok: true, value: { schemaVersion: 1, ...model }, dropped: before - model.groups.length };
+  const { model, clean } = sanitizeGroupModelDetailed(env.body);
+  return { ok: true, value: { schemaVersion: 1, ...model, cleanNames: clean }, dropped: before - model.groups.length };
 }
 
 export function loadSettingsFile(raw: string): LoadResult<SettingsFile> {

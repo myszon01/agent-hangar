@@ -237,7 +237,10 @@ describe('fitInboxFile', () => {
 describe('other files', () => {
   it('groups.json uses the group sanitiser', () => {
     const result = loadGroupsFile(JSON.stringify({ schemaVersion: 1, revision: 4, groups: [{ id: 'bad', name: 'x' }] }));
-    assert.deepEqual(result, { ok: true, value: { schemaVersion: 1, revision: 4, groups: [], collapsedBuckets: [] }, dropped: 1 });
+    assert.deepEqual(result, { ok: true, value: { schemaVersion: 1, revision: 4, groups: [], collapsedBuckets: [], cleanNames: [] }, dropped: 1 });
+    const kept = loadGroupsFile(JSON.stringify({ schemaVersion: 1, revision: 4, groups: [{ id: 'g_01JH0000000000000000000001', name: 'A  B' }, { id: 'g_01JH0000000000000000000002', name: 'C' }] }));
+    assert.ok(kept.ok);
+    assert.deepEqual(kept.value.cleanNames, [false, true], 'which names were stored clean, for uniqueGroupNames');
   });
 
   it('settings.json keeps only known valid keys', () => {

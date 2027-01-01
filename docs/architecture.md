@@ -121,7 +121,9 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   allowed (joiners, selectors, tags), checked against the other groups of the same write too. Letters from
   different scripts that look alike (Cyrillic "а" for Latin "a") are not caught: that needs a confusables table,
   out of scope for v0.1. A groups.json whose names count as the same under this rule (written by hand, or before
-  it) loads with " (2)", " (3)"... on the later ones, saved at once, and the dashboard says which were renamed. At most 100 groups. Names already stored are loaded leniently (what the
+  it) loads with " (2)", " (3)"... on all but one of each: the first whose stored name was already clean keeps it
+  (so the person's own "Focus" stays when a hand-edited "Focus" + U+200D comes first), else the first. It is
+  saved at once, and the dashboard says "a second group also named "Focus" is now "Focus (2)". At most 100 groups. Names already stored are loaded leniently (what the
   rule refuses is dropped), and only new or renamed names are checked on a write.
   In the dashboard (8b): **+ New group** (or a session's ⋯ **Move to new group…**, or the launcher's **Group**
   field) makes one. The launcher's new group goes with the launch (`newGroup`) and is made only once the session
@@ -140,7 +142,9 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   or the coordinator has caught up. The keys are handled on the page, so a press while the row is being
   re-created in its next group still counts.
   After a refusal, edits are refused until the tab shows the reloaded groups, so nothing pressed meanwhile is
-  saved on groups the person hasn't seen; a name typed for one of them reopens with its text. A reload that
+  saved on groups the person hasn't seen. Until they are shown the note says "Another window changed the
+  groups; loading their version…". A name typed for one of the dropped edits reopens at once with its text, and
+  Enter there saves nothing until the reload lands. A reload that
   fails is retried after 0.5, 1 and 2 s ("Couldn't reload the groups; retrying…"), then left to a Reload
   button. In a narrow sidebar (260px, or less when the window is) a name keeps its first 8 or so characters
   (all of a short one), and a status or summary never ends mid-word: it steps down to a shorter form ("✓ Review",

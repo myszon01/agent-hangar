@@ -634,16 +634,18 @@ describe('dashboard (browser)', () => {
       await page.keyboard.press('Enter');
       await page.keyboard.press('Enter');
       await page.keyboard.press('Enter');
-      // Presses after the refusal has arrived, while this tab still shows the old groups, are refused too.
-      await side.getByRole('alert').filter({ hasText: 'The groups were changed in another window' }).waitFor();
+      // Presses after the refusal has arrived, while this tab still shows the old groups, are refused too. Until
+      // their groups are shown, the note says they are being loaded, not that they are shown.
+      const loading = side.getByRole('alert').filter({ hasText: 'Another window changed the groups; loading their version…' });
+      await loading.waitFor();
       await page.keyboard.press('Enter');
       await page.keyboard.press('Enter');
       await new Promise((r) => setTimeout(r, 800));
       assert.equal(coordinator.sessions.groups.revision, rev + 1, 'only the other window\'s change was saved');
       assert.equal(coordinator.sessions.groups.groups[0]!.collapsed, undefined);
-      await side.getByRole('alert').filter({ hasText: 'The groups were changed in another window' }).waitFor();
+      await loading.waitFor();
       await page.unroute('**/api/state');
-      await new Promise((r) => setTimeout(r, 300));
+      await side.getByRole('region', { name: 'Theirs again', exact: true }).waitFor();
       await side.getByRole('alert').filter({ hasText: 'The groups were changed in another window' }).waitFor();
       await side.getByRole('button', { name: 'Dismiss' }).click();
       coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [{ id: 'g_01JH0000000000000000000ABC', name: 'Theirs' }], collapsedBuckets: [] });
@@ -677,10 +679,18 @@ describe('dashboard (browser)', () => {
         toggleEl.click();
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
       });
+      // The queued rename is back at once, while the reload is still being retried, and says so; Enter there
+      // saves nothing until the reloaded groups are shown.
       await side.getByRole('status').filter({ hasText: "Couldn't reload the groups; retrying…" }).waitFor();
+      await side.getByRole('alert').filter({ hasText: 'Another window changed the groups; loading their version…' }).waitFor();
+      assert.equal(await side.getByLabel('Rename Theirs').inputValue(), 'Renamed', 'the queued rename is back with its text');
+      assert.equal(await side.getByRole('region', { name: 'Another', exact: true }).count(), 0, 'before the reload lands');
+      await side.getByLabel('Rename Theirs').press('Enter');
+      assert.equal(await side.getByLabel('Rename Theirs').inputValue(), 'Renamed', 'still open');
       await side.getByRole('region', { name: 'Another', exact: true }).waitFor();
       await side.getByRole('status').filter({ hasText: "Couldn't reload the groups" }).waitFor({ state: 'detached' });
-      assert.equal(await side.getByLabel('Rename Theirs').inputValue(), 'Renamed', 'the queued rename is back with its text');
+      await side.getByRole('alert').filter({ hasText: 'The groups were changed in another window' }).waitFor();
+      assert.equal(await side.getByLabel('Rename Theirs').inputValue(), 'Renamed');
       assert.equal(coordinator.sessions.groups.groups.some((g) => g.collapsed === true) || coordinator.sessions.groups.collapsedBuckets.length > 0, false, 'nothing from before the reload was saved');
       await side.getByLabel('Rename Theirs').press('Enter');
       await side.getByRole('region', { name: 'Renamed', exact: true }).waitFor();

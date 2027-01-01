@@ -245,7 +245,7 @@ export class SessionManager {
     const groups = readStored(this.#groupsFile, loadGroupsFile, this.#o.log, warn);
     if (groups !== undefined) {
       // Names that count as the same under today's rule get " (2)"..., saved straight away.
-      const unique = uniqueGroupNames(groups.groups);
+      const unique = uniqueGroupNames(groups.groups, groups.cleanNames);
       this.#groups = { revision: groups.revision, groups: unique.groups, collapsedBuckets: groups.collapsedBuckets };
       if (unique.renamed.length > 0) {
         this.#dirty.groups = true;

@@ -22,6 +22,7 @@ import {
   replaceGroupModel,
   resolveMoveTarget,
   sanitizeGroupModel,
+  sanitizeGroupModelDetailed,
   type GroupModel,
 } from '../../src/protocol/groups.ts';
 
@@ -279,6 +280,10 @@ describe('the group name rule (shared by the dashboard and the coordinator)', ()
     assert.deepEqual(groups.map((g) => g.name), ['Focus', 'focus (3)', 'Focus (2)', 'A B', 'a b (2)', 'x'.repeat(60), `${'X'.repeat(56)} (2)`]);
     assert.deepEqual(renamed[0], { from: 'focus', to: 'focus (3)' });
     assert.equal(uniqueGroupNames([{ id: G1, name: 'One' }]).renamed.length, 0);
+    // The one whose stored name was already clean keeps it, wherever it is.
+    const loaded = sanitizeGroupModelDetailed({ revision: 1, groups: [{ id: G1, name: 'Focus\u200D' }, { id: G2, name: 'Focus' }], collapsedBuckets: [] });
+    assert.deepEqual(loaded.clean, [false, true]);
+    assert.deepEqual(uniqueGroupNames(loaded.model.groups, loaded.clean).groups.map((g) => g.name), ['Focus (2)', 'Focus']);
   });
 
   it('spaces of any kind collapse to one, before trimming and comparing, and that is what is stored', () => {
