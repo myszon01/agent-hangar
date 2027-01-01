@@ -145,6 +145,22 @@ export function statusUnknown(view: Pick<SessionView, 'hooksSilent' | 'attention
   return view.hooksSilent && view.attention !== 'needs-you' && view.attention !== 'review' && view.attention !== 'error';
 }
 
+/**
+ * The top bar's "N need you" (the mocks' pill): sessions whose attention is `needs-you`, hidden ones included (a
+ * hidden session still counts, and the pill says how many of them are hidden). `first` is the session of the
+ * oldest open item that needs the person (`inbox` is oldest first), where the pill takes you.
+ */
+export function needsYou(sessions: readonly Pick<SessionView, 'id' | 'attention' | 'hidden'>[], inbox: readonly { sessionId: string }[]): { count: number; hidden: number; first: string | undefined } {
+  const waiting = sessions.filter((s) => s.attention === 'needs-you');
+  const ids = new Set(waiting.map((s) => s.id));
+  return { count: waiting.length, hidden: waiting.filter((s) => s.hidden).length, first: inbox.find((i) => ids.has(i.sessionId))?.sessionId ?? waiting[0]?.id };
+}
+
+export function needsYouText(n: { count: number; hidden: number }): string {
+  const main = `${n.count} ${n.count === 1 ? 'needs' : 'need'} you`;
+  return n.hidden > 0 ? `${main} (${n.hidden} hidden)` : main;
+}
+
 export const SESSION_VIEW_FIELDS = [
   'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'bucketId', 'colour', 'hidden', 'resumable', 'exitCode', 'exitSignal',
   'stoppedByHangar', 'hooksSilent', 'createdAt', 'recreatedFromId', 'spend', 'spendCap',

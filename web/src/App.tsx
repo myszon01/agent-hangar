@@ -9,7 +9,7 @@ import { CAP_NOTE, SPEND_CAP_LIMITS, capEndedText, capResumeMinimum, capText, fo
 import { nextLaunchToken } from './launch-token.ts';
 import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { AgentInfo } from '../../src/protocol/api.ts';
-import { MODEL_RULE, isAgentKind, isModelName, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
+import { MODEL_RULE, isAgentKind, isModelName, needsYou, needsYouText, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
 import { Sidebar } from './Sidebar.tsx';
@@ -310,6 +310,7 @@ export function App() {
     if (s?.attention === 'review' && s.status === 'running') void run(() => api('POST', `/api/sessions/${id}/attention/ack`, {}));
   };
   const running = current !== undefined && (current.status === 'running' || current.status === 'starting');
+  const waiting = needsYou(state?.sessions ?? [], state?.inbox ?? []);
 
   if (phase === 'signing-in') return <main className="center">Signing in…</main>;
   if (phase === 'signed-out') {
@@ -335,6 +336,12 @@ export function App() {
             New session
           </button>
         </div>
+        {waiting.count > 0 && (
+          // Takes you to the session of the oldest item that needs you; a hidden one counts too.
+          <button type="button" className="needs-you-pill" onClick={() => waiting.first !== undefined && select(waiting.first)}>
+            ◆ {needsYouText(waiting)}
+          </button>
+        )}
         {state?.host.connected === false && <p className="note">The session host is not running yet; it starts with the first session.</p>}
         {(state?.warnings ?? []).map((w) => (
           <p className="note" key={w.file}>
@@ -394,6 +401,7 @@ export function App() {
               <div>
                 <h2>{current.name}</h2>
                 <p className="cwd">{current.cwd}</p>
+                {current.hidden && <p className="note">Hidden from the sidebar; it still counts in "need you" and the inbox.</p>}
                 {(current.spend !== null || current.spendCap !== null) && (
                   <p className="spend">
                     {current.spend !== null && <span>Spend: {spendText(current.spend)}</span>}

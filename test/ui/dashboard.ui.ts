@@ -184,11 +184,15 @@ describe('dashboard (browser)', () => {
     await page.keyboard.press('Enter');
     const inbox = page.getByRole('complementary', { name: 'Inbox' });
     await inbox.getByText('Fake agent needs your permission to use Bash').waitFor();
-    await page.getByRole('navigation').or(page.getByRole('complementary', { name: 'Sessions' })).getByText('Needs you').waitFor();
+    await page.locator('.session-row').getByText('Needs you').waitFor();
+    // The top bar's pill counts it.
+    await page.getByRole('button', { name: '◆ 1 needs you' }).waitFor();
+    await page.locator('[data-testid="terminal"]').click();
     await page.keyboard.type('stop');
     await page.keyboard.press('Enter');
     await inbox.getByRole('button', { name: 'Review' }).waitFor();
     assert.equal(await inbox.getByText('Fake agent needs your permission to use Bash').count(), 0, 'the turn ended, so the permission is superseded');
+    assert.equal(await page.locator('.needs-you-pill').count(), 0, 'nothing needs you now');
     await inbox.getByRole('button', { name: 'Review' }).click();
     await inbox.getByText('No finished turns.').waitFor();
     assert.match(await terminalText(page), /got permission[\s\S]*got stop/);

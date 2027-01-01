@@ -123,6 +123,12 @@ code {
   gap: 8px;
 }
 
+.needs-you-pill {
+  align-self: flex-start;
+  border-color: var(--text);
+  font-weight: 600;
+}
+
 .group ul,
 .items {
   list-style: none;

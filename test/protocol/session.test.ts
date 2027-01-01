@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { SESSION_VIEW_FIELDS, projectSessionView, statusUnknown, type SessionRecord } from '../../src/protocol/session.ts';
+import { SESSION_VIEW_FIELDS, needsYou, needsYouText, projectSessionView, statusUnknown, type SessionRecord } from '../../src/protocol/session.ts';
 import { checkSessionName, defaultSessionName } from '../../src/protocol/groups.ts';
 
 const record: SessionRecord = {
@@ -54,6 +54,21 @@ describe('statusUnknown', () => {
     for (const attention of ['running', 'idle', 'unknown'] as const) assert.equal(statusUnknown({ hooksSilent: true, attention }), true, attention);
     for (const attention of ['needs-you', 'review', 'error'] as const) assert.equal(statusUnknown({ hooksSilent: true, attention }), false, attention);
     assert.equal(statusUnknown({ hooksSilent: false, attention: 'idle' }), false);
+  });
+});
+
+describe('needsYou (the top bar pill)', () => {
+  it('counts sessions that need you, hidden ones too, and goes to the oldest item\'s session', () => {
+    const sessions = [
+      { id: 'a', attention: 'review' as const, hidden: false },
+      { id: 'b', attention: 'needs-you' as const, hidden: false },
+      { id: 'c', attention: 'needs-you' as const, hidden: true },
+    ];
+    const n = needsYou(sessions, [{ sessionId: 'c' }, { sessionId: 'b' }]);
+    assert.deepEqual(n, { count: 2, hidden: 1, first: 'c' });
+    assert.equal(needsYouText(n), '2 need you (1 hidden)');
+    assert.equal(needsYouText({ count: 1, hidden: 0 }), '1 needs you');
+    assert.deepEqual(needsYou([sessions[0]!], []), { count: 0, hidden: 0, first: undefined });
   });
 });
 
