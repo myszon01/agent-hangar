@@ -18,7 +18,8 @@ const RESTORE_RESET: Record<string, string> = {
 
 export function restoreWarning(w: { file: string; reason: string; backup?: string; renamed?: { from: string; to: string }[] }): string {
   if (w.reason === 'duplicate_names' && w.renamed !== undefined) {
-    return `Some group names were changed so each is unique: ${w.renamed.map((r) => `"${r.from}" is now "${r.to}"`).join(', ')}.`;
+    // `from` is the stored name after cleaning, the same as the group that kept it: say it is a second one.
+    return `Some group names were changed so each is unique: ${w.renamed.map((r) => `a second group also named "${r.from}" is now "${r.to}"`).join('; ')}.`;
   }
   const name = w.file.split(/[\\/]/).pop() ?? w.file;
   const why = RESTORE_REASON[w.reason] ?? 'it could not be read';

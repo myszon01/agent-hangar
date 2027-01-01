@@ -8,7 +8,7 @@
 
 import { isRecord } from './json.ts';
 import { isGroupId } from './ids.ts';
-import { isSessionColour, type SessionColour } from './session.ts';
+import { SESSION_LIMITS, isSessionColour, type AgentKind, type SessionColour } from './session.ts';
 
 export const GROUP_LIMITS = { maxGroups: 100, maxNameChars: 60 } as const;
 
@@ -177,16 +177,18 @@ function storedGroupName(raw: unknown): string | undefined {
  * ones get " (2)", " (3)"... (shortened to fit 60 characters). For a groups.json from before the name rule, or
  * edited by hand, where "Focus" and "Focus" + U+200D would otherwise look like two groups of one name.
  */
-export function uniqueGroupNames(groups: readonly CustomGroup[]): { groups: CustomGroup[]; renamed: { from: string; to: string }[] } {
-  // Every name that is the first of its kind stays, wherever it is in the list; only the later copies change.
-  const firsts = new Set<number>();
-  const taken = new Set<string>();
+export function uniqueGroupNames(groups: readonly CustomGroup[], clean: readonly boolean[] = []): { groups: CustomGroup[]; renamed: { from: string; to: string }[] } {
+  // One of each kind of name stays as it is, wherever it is in the list: the first whose stored name was
+  // already clean (`clean[i]`: nothing had to be taken out of it), else the first. Only the others change, so
+  // the person's own "Focus" keeps its name when a "Focus" + U+200D written by hand comes before it.
+  const keeper = new Map<string, number>();
   groups.forEach((g, i) => {
     const key = groupNameKey(g.name);
-    if (taken.has(key)) return;
-    taken.add(key);
-    firsts.add(i);
+    const kept = keeper.get(key);
+    if (kept === undefined || (clean[i] === true && clean[kept] !== true)) keeper.set(key, i);
   });
+  const firsts = new Set(keeper.values());
+  const taken = new Set(keeper.keys());
   const renamed: { from: string; to: string }[] = [];
   const out = groups.map((g, i) => {
     if (firsts.has(i)) return g;
@@ -208,7 +210,13 @@ export function uniqueGroupNames(groups: readonly CustomGroup[]): { groups: Cust
  * duplicate IDs keep the first, names bounded. The revision is taken from `revision` when valid.
  */
 export function sanitizeGroupModel(raw: unknown): GroupModel {
-  if (!isRecord(raw)) return { ...EMPTY_GROUP_MODEL, groups: [], collapsedBuckets: [] };
+  return sanitizeGroupModelDetailed(raw).model;
+}
+
+/** sanitizeGroupModel, also saying for each kept group whether its stored name was already clean (unchanged). */
+export function sanitizeGroupModelDetailed(raw: unknown): { model: GroupModel; clean: boolean[] } {
+  const clean: boolean[] = [];
+  if (!isRecord(raw)) return { model: { ...EMPTY_GROUP_MODEL, groups: [], collapsedBuckets: [] }, clean };
   const revision = typeof raw.revision === 'number' && Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 0;
   const groups: CustomGroup[] = [];
   const seen = new Set<string>();
@@ -223,12 +231,13 @@ export function sanitizeGroupModel(raw: unknown): GroupModel {
       if (isSessionColour(g.colour)) group.colour = g.colour;
       if (g.collapsed === true) group.collapsed = true;
       groups.push(group);
+      clean.push(g.name === name);
     }
   }
   const collapsedBuckets = Array.isArray(raw.collapsedBuckets)
     ? [...new Set(raw.collapsedBuckets.filter((k): k is string => typeof k === 'string' && /^(git|dir):./.test(k) && k.length <= 4100))].slice(0, 500)
     : [];
-  return { revision, groups, collapsedBuckets };
+  return { model: { revision, groups, collapsedBuckets }, clean };
 }
 
 /** Applies a validated PUT: the new content with the next revision. */
@@ -339,21 +348,57 @@ export type GroupNameCheck = { ok: true; name: string } | { ok: false; error: st
  * characters `refusedMask` refuses; and unique among `others` by groupNameKey (case and invisible differences ignored).
  */
 export function checkGroupName(raw: unknown, others: readonly { name: string }[] = []): GroupNameCheck {
-  if (typeof raw !== 'string') return { ok: false, error: 'A group needs a name.' };
-  const tooLong = { ok: false, error: `At most ${GROUP_LIMITS.maxNameChars} characters.` } as const;
+  const check = checkDisplayName(raw, GROUP_LIMITS.maxNameChars, 'A group needs a name.');
+  if (!check.ok) return check;
+  const key = groupNameKey(check.name);
+  if (others.some((g) => groupNameKey(g.name) === key)) return { ok: false, error: 'Another group has this name.' };
+  return check;
+}
+
+/**
+ * The character rules of a name people read in the sidebar, for groups and sessions alike: normalised (NFC,
+ * collapsed spaces), at most `maxChars` code points, nothing invisible or format-changing outside emoji (the
+ * mask above), and something visible left. Uniqueness is the caller's (groups need it; sessions don't).
+ */
+export function checkDisplayName(raw: unknown, maxChars: number, emptyError: string): GroupNameCheck {
+  if (typeof raw !== 'string') return { ok: false, error: emptyError };
+  const tooLong = { ok: false, error: `At most ${maxChars} characters.` } as const;
   // Lengths first, so no scan below ever runs on more than a name's worth of text.
-  if (raw.length > MAX_RAW_UNITS) return tooLong;
+  if (raw.length > Math.max(MAX_RAW_UNITS, maxChars * 10)) return tooLong;
   // Line breaks and tabs are refused before spaces are collapsed, so they never quietly become a space.
   if (/[\p{Cc}\u2028\u2029]/u.test(raw)) return { ok: false, error: REFUSED };
   const name = normalGroupName(raw);
-  if (name === '') return { ok: false, error: 'A group needs a name.' };
+  if (name === '') return { ok: false, error: emptyError };
   const chars = [...name];
-  if (chars.length > GROUP_LIMITS.maxNameChars) return tooLong;
+  if (chars.length > maxChars) return tooLong;
   if (refusedMask(chars).includes(true)) return { ok: false, error: REFUSED };
-  const key = groupNameKey(name);
-  if (key === '') return { ok: false, error: REFUSED };
-  if (others.some((g) => groupNameKey(g.name) === key)) return { ok: false, error: 'Another group has this name.' };
+  if (groupNameKey(name) === '') return { ok: false, error: REFUSED };
   return { ok: true, name };
+}
+
+/**
+ * A name made from text nobody typed as a name (a folder's): what the display-name rules refuse is dropped
+ * rather than refused, cut to `maxChars`; `fallback` when nothing visible is left.
+ */
+export function cleanDisplayName(raw: string, maxChars: number, fallback: string): string {
+  const spaced = raw.slice(0, MAX_RAW_UNITS).replace(/[\p{Cc}\u2028\u2029]/gu, ' ');
+  const chars = [...normalGroupName(spaced)];
+  const refused = refusedMask(chars);
+  const kept = [...normalGroupName(chars.filter((_, i) => !refused[i]).join(''))].slice(0, maxChars).join('').trim();
+  const check = checkDisplayName(kept, maxChars, '');
+  return check.ok ? check.name : fallback;
+}
+
+/** Default display name from the cwd's last segment and the agent kind, e.g. `agent-hangar · claude`. */
+export function defaultSessionName(cwd: string, kind: AgentKind): string {
+  const parts = cwd.replace(/\\/g, '/').split('/').filter((p) => p !== '');
+  const folder = cleanDisplayName(parts[parts.length - 1] ?? cwd, SESSION_LIMITS.maxNameChars - kind.length - 3, 'session');
+  return `${folder} · ${kind}`;
+}
+
+/** A session's name (the launcher's Name, a rename): the display-name rules, 80 characters, duplicates allowed. */
+export function checkSessionName(raw: unknown): GroupNameCheck {
+  return checkDisplayName(raw, SESSION_LIMITS.maxNameChars, 'A session needs a name.');
 }
 
 /** Why a group name can't be used, or undefined when it can (checkGroupName against the model's other groups). */

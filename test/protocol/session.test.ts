@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { SESSION_VIEW_FIELDS, defaultSessionName, projectSessionView, statusUnknown, type SessionRecord } from '../../src/protocol/session.ts';
+import { SESSION_VIEW_FIELDS, projectSessionView, statusUnknown, type SessionRecord } from '../../src/protocol/session.ts';
+import { checkSessionName, defaultSessionName } from '../../src/protocol/groups.ts';
 
 const record: SessionRecord = {
   id: 's_01JH0000000000000000000000',
@@ -61,5 +62,12 @@ describe('defaultSessionName', () => {
     assert.equal(defaultSessionName('/home/u/app/', 'codex'), 'app · codex');
     assert.equal(defaultSessionName('C:\\work\\api', 'pi'), 'api · pi');
     assert.ok(defaultSessionName(`/${'x'.repeat(200)}`, 'opencode').length <= 80);
+    // A folder's name gets the sidebar's name rules: what they refuse is dropped, and "session" if nothing is left.
+    assert.equal(defaultSessionName('/w/report\u202Etxt.exe', 'claude'), 'reporttxt.exe · claude');
+    assert.equal(defaultSessionName('/w/a\u00ADb\u200Bc', 'pi'), 'abc · pi');
+    assert.equal(defaultSessionName('/w/\u00AD\u202E', 'pi'), 'session · pi');
+    assert.equal(defaultSessionName('/w/tab\there', 'pi'), 'tab here · pi');
+    assert.equal(defaultSessionName('/w/👩‍💻 team', 'codex'), '👩‍💻 team · codex', 'emoji keep their joiners');
+    for (const cwd of ['/w/report\u202Etxt.exe', `/${'é'.repeat(300)}`, '/w/\u00AD', 'C:\\x\\y\u2066z']) assert.ok(checkSessionName(defaultSessionName(cwd, 'opencode')).ok, cwd);
   });
 });

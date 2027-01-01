@@ -121,7 +121,9 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   allowed (joiners, selectors, tags), checked against the other groups of the same write too. Letters from
   different scripts that look alike (Cyrillic "а" for Latin "a") are not caught: that needs a confusables table,
   out of scope for v0.1. A groups.json whose names count as the same under this rule (written by hand, or before
-  it) loads with " (2)", " (3)"... on the later ones, saved at once, and the dashboard says which were renamed. At most 100 groups. Names already stored are loaded leniently (what the
+  it) loads with " (2)", " (3)"... on all but one of each: the first whose stored name was already clean keeps it
+  (so the person's own "Focus" stays when a hand-edited "Focus" + U+200D comes first), else the first. It is
+  saved at once, and the dashboard says "a second group also named "Focus" is now "Focus (2)". At most 100 groups. Names already stored are loaded leniently (what the
   rule refuses is dropped), and only new or renamed names are checked on a write.
   In the dashboard (8b): **+ New group** (or a session's ⋯ **Move to new group…**, or the launcher's **Group**
   field) makes one. The launcher's new group goes with the launch (`newGroup`) and is made only once the session
@@ -140,7 +142,9 @@ A standalone Node process using `node:http` and `ws` (no Express). It owns:
   or the coordinator has caught up. The keys are handled on the page, so a press while the row is being
   re-created in its next group still counts.
   After a refusal, edits are refused until the tab shows the reloaded groups, so nothing pressed meanwhile is
-  saved on groups the person hasn't seen; a name typed for one of them reopens with its text. A reload that
+  saved on groups the person hasn't seen. Until they are shown the note says "Another window changed the
+  groups; loading their version…". A name typed for one of the dropped edits reopens at once with its text, and
+  Enter there saves nothing until the reload lands. A reload that
   fails is retried after 0.5, 1 and 2 s ("Couldn't reload the groups; retrying…"), then left to a Reload
   button. In a narrow sidebar (260px, or less when the window is) a name keeps its first 8 or so characters
   (all of a short one), and a status or summary never ends mid-word: it steps down to a shorter form ("✓ Review",
@@ -309,7 +313,7 @@ does not leak it.
 ### 4.2 Launch
 
 ```txt
-POST /api/sessions {kind, cwd, name?, groupId? | newGroup?, cols?, rows?}
+POST /api/sessions {kind, cwd, name?, groupId? | newGroup?, model?, spendCapUsd?, cols?, rows?}
  → validate (types, lengths, kind allowlist)
  → canonicalise cwd (realpath.native; must exist and be a directory)
  → adapter.detect(): resolve executable on PATH (PATHEXT on Windows), cache version
@@ -318,6 +322,34 @@ POST /api/sessions {kind, cwd, name?, groupId? | newGroup?, cols?, rows?}
  → registry.add + persist + SSE session.created
  → 201 {session: SessionView}
 ```
+
+**The git check** (`POST /api/git-check {cwd}`, `src/coordinator/git-check.ts`): as the person types a folder,
+the launcher says whether it has uncommitted work ("Git: 2 changed files and 1 untracked file not committed yet"),
+isn't a repository, or isn't there. It is a note, never a gate. It runs `git status --porcelain=v1 -z` in the
+canonical folder, read-only and without running anything the repository configures:
+- argument arrays, no shell; git's absolute path from PATH's absolute entries (`.exe` only on Windows), so never
+  a `git` in the folder being checked, which Windows would search first (the launch's `rev-parse` uses the same);
+- one 2 s deadline for both git commands, then the whole process group is killed (SIGKILL; the process tree with
+  `taskkill /T /F` on Windows), so nothing git started outlives it;
+- no fetch and no transport. In a partial clone, status would otherwise fetch a missing blob (for `* text=auto` or
+  `core.autocrlf`) through a program the repository names: `remote.<name>.uploadpack`, `core.sshCommand`, or a
+  remote helper (`remote.<name>.vcs`, found on PATH). Both guards are set, since neither covers every case alone:
+  `GIT_NO_LAZY_FETCH=1` stops the fetch but only on git 2.44+ (older git ignores it), and `GIT_ALLOW_PROTOCOL` set
+  to the empty string allows no transport on any version (`none` would still allow a helper named
+  `git-remote-none`). PATH keeps only its absolute entries, so no helper is found in the folder, and
+  `-c protocol.allow=never`, `-c core.sshCommand=false` and an empty `core.askPass` are added too;
+- `GIT_OPTIONAL_LOCKS=0`, so status doesn't refresh or rewrite the index;
+- `-c core.fsmonitor=false` (otherwise a program the repository names);
+- every filter driver in the config git would read (`git config --get-regexp ^filter\.`, which runs nothing) gets
+  `-c filter.<name>.clean= -c filter.<name>.process= -c filter.<name>.required=false`, since status runs a
+  file's clean filter to compare it when its timestamp changed. A driver name that can't be passed back safely
+  (`=` or a control character in it) means no check ("status unknown");
+- `--ignore-submodules=all`, so no git runs in submodules; `--no-pager`; status runs no hooks, aliases,
+  textconv or external diff;
+- the coordinator's own `GIT_*` variables are dropped, so an inherited `GIT_DIR` or `GIT_CONFIG_*` doesn't apply.
+With filters switched off, a file whose stored form differs from its checkout (LFS, for example) can show as
+changed when only its timestamp moved. Tests (`test/coordinator/git-check.test.ts`) first show each trap firing
+under a plain `git status`, then not under the check.
 
 Errors are returned as `{error: {code, message}}` with an actionable message (`agent_not_found`,
 `cwd_not_found`, `unknown_group`, `too_many_sessions`, `host_unavailable`, `spawn_failed`), and nothing is
@@ -329,7 +361,21 @@ and what the adapter adds. Request bodies are parsed in `src/protocol/api.ts`.
 
 Wording follows the UX review:
 
-- **Hide**: dashboard-only; the session keeps running.
+- **Hide** (`PATCH {hidden: true}`): dashboard-only; the session keeps running and its inbox items still show.
+  The sidebar then offers "Show N hidden sessions", which lists them dimmed, each with **Show in sidebar**. A hidden
+  session still counts in its group's summary ("◆ 1 need you · 1 working (1 hidden)"), so one that needs you is
+  never out of sight; the short forms keep the count ("◆1 ◌1 (1 hidden)", then "◆1·h1").
+
+Session names (launch and rename) follow the sidebar's name rules (`checkDisplayName` in `groups.ts`, shared with
+group names): normalised, at most 80 characters, nothing invisible or direction-changing outside emoji.
+Duplicates are allowed, unlike group names. The default name (the folder's name and the agent, `app · claude`)
+gets the same rules: what they refuse is dropped, and it is `session · claude` if nothing visible is left.
+
+A stop from Hangar says so in the terminal's strip ("Exited: Stopped from Hangar", or the spend cap's words),
+not the signal it sent.
+
+Each session row's **⋯** menu has Rename…, Colour…, the group moves, Hide from sidebar (or Show in sidebar) and
+Close & remove…, which asks on its own page, "Keep it" first (a running session is stopped, then removed).
 - **Stop agent**: the coordinator asks the host to end the process tree (SIGHUP then SIGTERM then SIGKILL after
   timeouts on Unix; ConPTY close then process-tree kill on Windows). Metadata stays; the session is resumable if
   a conversation reference was reported.
@@ -477,7 +523,8 @@ the hook token instead. Every request must pass the `Host` check (L2). Dashboard
 | `POST /api/auth/exchange` | Exchanges a one-time launch code for a dashboard credential, consuming the code atomically ([5.6](#56-dashboard-authentication)) |
 | `GET /api/state` | Sessions, groups (with revision), session attention, open inbox and Ready-for-review items, settings, capabilities, `eventsSeq` |
 | `POST /api/sessions` | Launch |
-| `PATCH /api/sessions/:id` | Rename, colour, group move |
+| `PATCH /api/sessions/:id` | Rename, colour, group move, Hide (`hidden`) |
+| `POST /api/git-check` | The launcher's git note for a folder (`{git: {state: clean \| changes \| not_repo \| no_folder \| unknown, …}}`), [4.2](#42-launch) |
 | `POST /api/sessions/:id/stop` · `/resume` · `/restart` · `/attention/ack` | Lifecycle and attention actions; `/resume` and `/restart` return `{session, launchToken}` |
 | `GET /api/sessions/:id/log` | An ended session's full log as plain text (`{log: {text, bytes, fromStart, limitBytes} \| null}`), [4.3](#43-close-stop-resume) |
 | `DELETE /api/sessions/:id` | Close & remove |
@@ -1219,7 +1266,30 @@ an agent reports each run from zero), so sums and the step-8 cap comparison don'
 A run's spend never goes down: both sources are cumulative within a run, so a lower report (out of order, or
 forged) is ignored, as are negative, non-finite and implausible (over $1,000,000) values. The cap is a
 convenience against runaway sessions, not a security control: an agent or project can misreport it.
-Step 8 adds the launcher field, the spend on the session, and the inbox item when the cap is reached.
+
+**Shown** on the session's header (`spend` in the session view, `src/protocol/spend.ts`), always with the agent's
+name: "$1.25 as reported by pi". Each adapter says what its figure is (`spend.figure`): `reported` (OpenCode, pi);
+`estimate` for Claude Code, shown only, never capped, as "as reported by Claude Code: its estimate at API list
+prices, not what you are billed" (no hook carries it at the pinned version, so nothing shows today; the wording is
+ready for when one does); `none` for Codex, which is never shown in dollars: a figure in a Codex hook is dropped.
+
+**The cap** (`spendCapUsd` at launch, $0.01 to $10,000, kept to the cent): only for an agent whose adapter says
+`spend.cap` (OpenCode and pi). For Claude Code and Codex the launcher's field is disabled and gives the adapter's
+reason, and the API refuses one (`launch_refused`). The launcher says it "may overshoot by one turn" and is "a
+convenience, not a security control". Checked when spend arrives, at the end of a turn: once the spend counted
+against the cap reaches it, the coordinator stops the session (resumable, like a Stop). Once the exit is
+confirmed, the turn's review item is replaced by one saying "Stopped at its spend cap: $2.75 of $2.50, as reported
+by pi", whose text (that it may have gone over by up to one turn) is labelled "Hangar:", not as the agent's
+(`fromHangar` on the item; an adapter's signal never carries it). The state card and the terminal's strip say
+"Stopped at its spend cap ($2.75 of $2.50)". If the stop fails or the agent doesn't exit within 15 s, an error
+item says "Couldn't stop it at its spend cap (…): <reason>", nothing says it stopped, and the cap is checked again
+at the next report.
+
+**The resume basis**: the cap counts spend since its basis (`spendCap.basisMicroUsd`), 0 at launch. A Resume (or
+Restart fresh) *after a stop at the cap* is the person allowing another cap's worth: the basis becomes the spend
+so far. Any other stop and resume keeps the basis, so stopping and resuming never refills the budget. Tested in
+`test/coordinator/sessions.test.ts` ("the spend cap"): $1 cap, stopped at $1.02; resumed, $0.50 is used; stopped
+by the person and resumed, still $0.50 used; $0.50 more reaches it again.
 
 ## 7. Reconnect and resync
 
@@ -1658,16 +1728,16 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Undo toast after Dismiss / Review | 8 (the resolve route needs an undo window) |
 | `cols×rows` readout in the terminal header | Done in 8a |
 | Model choice in the launcher | 7a (per adapter: each agent's own flag, in `src/agents/<kind>.ts`) |
-| Spend cap in the launcher | 7a (the source per adapter, [6.12](#612-spend-as-reported-by-the-agent)) and 8 (the launcher field, stopping or pausing the session at the cap, the inbox item saying why). maintainer decision 2026-12-31: enforced only from spend the agent reports |
-| Cost "as reported by agents" | 7a (recorded on the session) and 8 (shown on the session, labelled "as reported by <agent>"); never estimated |
-| The "git clean" check in the launcher | 8 (read-only `git status --porcelain` in the cwd, with a time limit) |
+| Spend cap in the launcher | 7a (the source per adapter, [6.12](#612-spend-as-reported-by-the-agent)); done in 8b2: the launcher field (OpenCode and pi; disabled with the reason for Claude Code and Codex), a stop at the cap (resumable) and the review item saying why, the resume basis. maintainer decision 2026-12-31: enforced only from spend the agent reports |
+| Cost "as reported by agents" | 7a (recorded on the session); done in 8b2: shown on the session's header, labelled "as reported by <agent>" (Claude Code's figure, if one arrives, as its estimate at API list prices; Codex never in dollars); never estimated by Hangar |
+| The "git clean" check in the launcher | Done in 8b2: read-only `git status --porcelain` in the cwd, 2 s limit, nothing the repository configures runs ([4.2](#42-launch)) |
 | Snooze on inbox items | 8 |
 | "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint in 8 |
 | Last output and **Open full log** for a crashed session | Last output: done in 6 (the last 64 KiB, kept by the coordinator at exit, so it survives a reload and a coordinator restart; not when the host itself died). Full log: done in 8a (the last 256 KiB as plain text, [4.3](#43-close-stop-resume)) |
 | The crash tip | Done in 8a, only from the exit code or signal (the mock's "tests in watch mode" tip would need the agent's output read as fact, which Hangar doesn't do) |
 | Focus toggle (hide the sidebar and inbox) | 8 |
 | Terminal footer: "Typing on" (who has the size) and `cols×rows` | Done in 8a |
-| The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | Move to group: done in 8b (the row's ⋯ menu). Rename, colour and remove: 8b2 |
+| The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | The row's ⋯ menu: move to group done in 8b; rename, colour, hide and Close & remove done in 8b2. The header keeps its Stop and Close & remove buttons |
 | The launcher's Group field | Done in 8b (automatic, a custom group, or a new one named there) |
 | Custom groups: create, rename, colour, collapse, reorder, delete, and moving sessions by menu, keyboard and drag | Done in 8b ([2.2](#22-coordinator)). Selecting several sessions at once: not in v0.1 |
 | The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | Done in 8a as state cards: crashed, exited and lost sessions, and first run. The first-run card's "an agent is detected, and Hangar offers to install its hooks" is not in 8a: detection comes with `doctor` (10), and Hangar never installs hooks into the user's settings ([6.3](#63-claude-code)); sessions it starts get them. "Plan coordinator stopped" comes with the plan board (v0.3); "Hangar isn't running" is the existing banner |
@@ -1677,7 +1747,7 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Install from a git URL (`npm install -g git+https://…#<sha>`) fails in npm's git-dependency prepare step (ENOTDIR), leaving a dangling global link (client acceptance B). Unsupported until then; try-it says so. Look at `prepack` and `files` first | 10 (packaging) |
 | A "Lost connection to Hangar" banner | Done in 5; reconnecting with resync (backoff, `Last-Event-ID`, terminals reattach at their offset, input dropped while disconnected) done in 6 |
 | **Restart fresh** for a crashed session (a new conversation in the same folder, [4.3](#43-close-stop-resume)) | Done in 8a, for any ended session |
-| **Hide from sidebar** (a running session too: it keeps running, only the sidebar row goes; section 4.3) | 8 |
+| **Hide from sidebar** (a running session too: it keeps running, only the sidebar row goes; section 4.3) | Done in 8b2 (the row's ⋯ menu; "Show N hidden sessions" lists them) |
 | The crash screen's reassurance line ("The worktree and conversation are safe…", with the last step saved) | Done in 8a, worded only from what Hangar knows (its folder and the stored conversation); no "last saved step", which only the agent knows |
 
 ### Follow-ups from the design review (2026-12-30)

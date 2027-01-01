@@ -4,9 +4,10 @@
  * request or undefined; unknown keys are refused rather than ignored, so a typo is an error, not a no-op.
  */
 
-import { cleanLabel, isRecord } from './json.ts';
+import { isRecord } from './json.ts';
 import { isGroupId, isSessionId } from './ids.ts';
-import { isBucketId } from './groups.ts';
+import { checkSessionName, isBucketId } from './groups.ts';
+import { parseSpendCapUsd, type SpendFigure } from './spend.ts';
 import { SESSION_LIMITS, isAgentKind, isModelName, isSessionColour, type AgentKind, type SessionColour } from './session.ts';
 
 export const TERMINAL_SIZE = { minCols: 10, maxCols: 1000, minRows: 3, maxRows: 500, defaultCols: 120, defaultRows: 32 } as const;
@@ -22,6 +23,8 @@ export interface LaunchRequest {
   newGroup?: string;
   /** For the agent's own model flag; checked here for shape, and by the adapter for whether it takes one. */
   model?: string;
+  /** The spend cap (`spendCapUsd` in the body, in dollars), in micro-dollars; only for agents that take one. */
+  spendCapMicroUsd?: number;
   cols: number;
   rows: number;
 }
@@ -37,6 +40,8 @@ export interface AgentInfo {
   model: { placeholder: string; note: string; supported: boolean };
   /** Short notes for the launcher (at most a few, each a sentence). */
   notes: string[];
+  /** What its spend figure is, whether it takes a cap, and the sentence saying where the figure comes from. */
+  spend: { figure: SpendFigure; cap: boolean; source: string };
   /** Why an ended session of this agent has no Resume, shown next to its controls. */
   noResumeReason: string;
 }
@@ -46,14 +51,15 @@ export function isPlausiblePath(value: unknown): value is string {
 }
 
 export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
-  if (!isRecord(body) || !onlyKeys(body, ['kind', 'cwd', 'name', 'groupId', 'newGroup', 'model', 'cols', 'rows'])) return undefined;
-  const { kind, cwd, name, groupId, newGroup, model, cols, rows } = body;
+  if (!isRecord(body) || !onlyKeys(body, ['kind', 'cwd', 'name', 'groupId', 'newGroup', 'model', 'spendCapUsd', 'cols', 'rows'])) return undefined;
+  const { kind, cwd, name, groupId, newGroup, model, spendCapUsd, cols, rows } = body;
   if (!isAgentKind(kind) || !isPlausiblePath(cwd)) return undefined;
   const request: LaunchRequest = { kind, cwd, cols: TERMINAL_SIZE.defaultCols, rows: TERMINAL_SIZE.defaultRows };
   if (name !== undefined) {
-    const clean = cleanLabel(name, SESSION_LIMITS.maxNameChars);
-    if (clean === undefined) return undefined;
-    request.name = clean;
+    // The sidebar's name rules (groups.ts checkDisplayName); the coordinator says which one failed.
+    const check = checkSessionName(name);
+    if (!check.ok) return undefined;
+    request.name = check.name;
   }
   if (groupId !== undefined) {
     if (!isGroupId(groupId) && !isBucketId(groupId)) return undefined;
@@ -68,6 +74,11 @@ export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
     if (!isModelName(model)) return undefined;
     request.model = model;
   }
+  if (spendCapUsd !== undefined) {
+    const cap = parseSpendCapUsd(spendCapUsd);
+    if (cap === undefined) return undefined;
+    request.spendCapMicroUsd = cap;
+  }
   if (cols !== undefined || rows !== undefined) {
     if (!intIn(cols, TERMINAL_SIZE.minCols, TERMINAL_SIZE.maxCols) || !intIn(rows, TERMINAL_SIZE.minRows, TERMINAL_SIZE.maxRows)) return undefined;
     request.cols = cols;
@@ -76,20 +87,21 @@ export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
   return request;
 }
 
-/** `PATCH /api/sessions/:id`: rename, colour, group move. `null` clears the colour or the custom group. */
+/** `PATCH /api/sessions/:id`: rename, colour, group move, Hide. `null` clears the colour or the custom group. */
 export interface SessionPatch {
   name?: string;
   colour?: SessionColour | null;
   groupId?: string | null;
+  hidden?: boolean;
 }
 
 export function parseSessionPatch(body: unknown): SessionPatch | undefined {
-  if (!isRecord(body) || Object.keys(body).length === 0 || !onlyKeys(body, ['name', 'colour', 'groupId'])) return undefined;
+  if (!isRecord(body) || Object.keys(body).length === 0 || !onlyKeys(body, ['name', 'colour', 'groupId', 'hidden'])) return undefined;
   const patch: SessionPatch = {};
   if ('name' in body) {
-    const clean = cleanLabel(body.name, SESSION_LIMITS.maxNameChars);
-    if (clean === undefined) return undefined;
-    patch.name = clean;
+    const check = checkSessionName(body.name);
+    if (!check.ok) return undefined;
+    patch.name = check.name;
   }
   if ('colour' in body) {
     if (body.colour !== null && !isSessionColour(body.colour)) return undefined;
@@ -98,6 +110,10 @@ export function parseSessionPatch(body: unknown): SessionPatch | undefined {
   if ('groupId' in body) {
     if (body.groupId !== null && !isGroupId(body.groupId) && !isBucketId(body.groupId)) return undefined;
     patch.groupId = body.groupId;
+  }
+  if ('hidden' in body) {
+    if (typeof body.hidden !== 'boolean') return undefined;
+    patch.hidden = body.hidden;
   }
   return patch;
 }

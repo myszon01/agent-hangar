@@ -18,22 +18,34 @@ import { constants as osConstants, homedir } from 'node:os';
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LaunchRefusedError, type AgentAdapters, type LaunchSpec } from '../agents/adapter.ts';
+import { LaunchRefusedError, type AgentAdapter, type AgentAdapters, type LaunchSpec } from '../agents/adapter.ts';
+import { CAP_STOP_FAILED_TEXT, CAP_STOP_TEXT, capReached, capStopFailedTitle, capStopTitle, formatUsd } from '../protocol/spend.ts';
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
 import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
 import { TERMINAL_SIZE, type AgentInfo, type LaunchRequest, type SessionErrorCode, type SessionPatch } from '../protocol/api.ts';
-import { GROUP_LIMIT_TEXT, GROUP_LIMITS, bucketKeyFor, checkGroupName, checkRevision, groupNameKey, groupWriteError, uniqueGroupNames, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
+import { GROUP_LIMIT_TEXT, GROUP_LIMITS, bucketKeyFor, checkGroupName, defaultSessionName, checkRevision, groupNameKey, groupWriteError, uniqueGroupNames, effectiveGroupId, layoutGroups, replaceGroupModel, resolveMoveTarget, sanitizeGroupModel, EMPTY_GROUP_MODEL, type GroupModel, type SidebarGroup } from '../protocol/groups.ts';
 import { HOST_LIMITS, parseTailResult, type HostSessionInfo } from '../protocol/host.ts';
 import { makeId } from '../protocol/ids.ts';
-import { defaultSessionName, projectSessionView, type ConversationRef, type SessionRecord, type SessionView } from '../protocol/session.ts';
+import { projectSessionView, type ConversationRef, type SessionRecord, type SessionView } from '../protocol/session.ts';
 import { STORAGE_LIMITS, fitSessionRecords, loadGroupsFile, loadSessionsFile, serializeStoredFile, type LoadResult } from '../protocol/storage.ts';
 import type { HookTokens } from './auth.ts';
+import { GIT_SAFE_OPTIONS, checkGit, gitEnv, resolveGit } from './git-check.ts';
+import type { GitCheck } from '../protocol/git.ts';
 import type { EventLog } from './events.ts';
 import type { FallbackSignal } from './fallback.ts';
 import type { InboxManager } from './inbox.ts';
 import type { HookIngress } from '../protocol/events.ts';
+import type { AttentionSignal } from '../protocol/inbox.ts';
 import { CURRENT_HOST_MAJOR, HostUnavailableError, recordRef, type ConnectedHost, type HostLink } from './hosts.ts';
+
+/** An adapter's signal as the inbox gets it: never marked as Hangar's own. */
+function withoutHangarMark(signal: AttentionSignal): AttentionSignal {
+  if (!('fromHangar' in signal)) return signal;
+  const rest = { ...signal };
+  delete rest.fromHangar;
+  return rest;
+}
 
 export class SessionError extends Error {
   override name = 'SessionError';
@@ -74,6 +86,10 @@ export interface SessionManagerOptions {
   now?: () => number;
   /** The repository's git common dir for a canonical cwd; undefined outside a repository. */
   gitCommonDir?: (cwd: string) => Promise<string | undefined>;
+  /** How long a stop at the spend cap waits for the agent to exit before saying it couldn't stop it. */
+  capStopWaitMs?: number;
+  /** The launcher's git check (git-check.ts), replaceable in tests. */
+  gitCheck?: typeof checkGit;
 }
 
 /** `git rev-parse --git-common-dir`, as an argument array with a timeout; any failure means "not a repository". */
@@ -88,8 +104,12 @@ const FULL_LOG_FILE = 'full-log.json';
 const FULL_LOG_FILE_MAX_BYTES = Math.ceil((FULL_LOG_BYTES * 4) / 3) + 4096;
 
 export function gitCommonDir(cwd: string): Promise<string | undefined> {
+  // git from PATH's absolute entries only (never the folder, which Windows would search first), with the git
+  // check's environment (git-check.ts): no inherited GIT_*, no fetch.
+  const git = resolveGit(process.env);
+  if (git === undefined) return Promise.resolve(undefined);
   return new Promise((resolve) => {
-    execFile('git', ['-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 3000, windowsHide: true }, (error, stdout) => {
+    execFile(git, [...GIT_SAFE_OPTIONS, '-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 3000, windowsHide: true, env: gitEnv(process.env) }, (error, stdout) => {
       const dir = String(stdout).trim();
       if (error !== null || dir === '') return resolve(undefined);
       try {
@@ -245,7 +265,7 @@ export class SessionManager {
     const groups = readStored(this.#groupsFile, loadGroupsFile, this.#o.log, warn);
     if (groups !== undefined) {
       // Names that count as the same under today's rule get " (2)"..., saved straight away.
-      const unique = uniqueGroupNames(groups.groups);
+      const unique = uniqueGroupNames(groups.groups, groups.cleanNames);
       this.#groups = { revision: groups.revision, groups: unique.groups, collapsedBuckets: groups.collapsedBuckets };
       if (unique.renamed.length > 0) {
         this.#dirty.groups = true;
@@ -260,9 +280,11 @@ export class SessionManager {
   // Views
 
   #view(record: SessionRecord): SessionView {
-    const view = projectSessionView(record, this.#o.inbox.attention(record.id), effectiveGroupId(record, this.#groups));
+    const adapter = this.#o.adapters.get(record.kind);
+    const spendBy = adapter !== undefined ? { figure: adapter.spend.figure, agent: adapter.label } : undefined;
+    const view = projectSessionView(record, this.#o.inbox.attention(record.id), effectiveGroupId(record, this.#groups), spendBy);
     // Recorded isn't always resumable (pi before its first answer): offer Resume only when the agent could.
-    const canResume = this.#o.adapters.get(record.kind)?.canResume;
+    const canResume = adapter?.canResume;
     if (view.resumable && record.conversationRef !== undefined && canResume !== undefined && !canResume(record.conversationRef, this.#env())) view.resumable = false;
     return view;
   }
@@ -320,6 +342,18 @@ export class SessionManager {
   // -------------------------------------------------------------------------------------------------------
   // Lifecycle
 
+  /** The launcher's "git clean" note for a folder (section 4.2), asked as the person types: never an error. */
+  async gitCheck(requested: string): Promise<GitCheck> {
+    let cwd: string;
+    try {
+      cwd = canonicalDirectory(requested);
+    } catch (error) {
+      if (error instanceof SessionError) return { state: 'no_folder', reason: error.message };
+      throw error;
+    }
+    return (this.#o.gitCheck ?? checkGit)(cwd, { env: this.#env() });
+  }
+
   /** The agents this version supports and which are installed, for the launcher. */
   async agents(): Promise<AgentInfo[]> {
     const env = this.#env();
@@ -333,7 +367,7 @@ export class SessionManager {
       } catch (error) {
         this.#o.log(`could not check for ${adapter.kind}: ${error instanceof Error ? error.message : String(error)}`);
       }
-      list.push({ kind: adapter.kind, label: adapter.label, installed, model: { ...adapter.model }, notes, noResumeReason: adapter.noResumeReason });
+      list.push({ kind: adapter.kind, label: adapter.label, installed, model: { ...adapter.model }, notes, noResumeReason: adapter.noResumeReason, spend: { ...adapter.spend } });
     }
     return list;
   }
@@ -344,6 +378,8 @@ export class SessionManager {
     }
     const adapter = this.#o.adapters.get(request.kind);
     if (adapter === undefined) throw new SessionError('agent_not_found', `${request.kind} support is not available in this version yet`);
+    // Only from a figure the agent itself reports (6.12); the reason is the adapter's own sentence.
+    if (request.spendCapMicroUsd !== undefined && !adapter.spend.cap) throw new SessionError('launch_refused', `${adapter.label} takes no spend cap: ${adapter.spend.source}`);
     // Counted and reserved synchronously, before the first await, so concurrent launches can't pass the cap.
     const running = [...this.#records.values()].filter((r) => r.status === 'running' || r.status === 'starting').length + this.#launching;
     if (running >= this.#o.maxSessions) throw new SessionError('too_many_sessions', `at most ${this.#o.maxSessions} sessions can run at once`);
@@ -365,6 +401,7 @@ export class SessionManager {
       cwd,
       bucketKey,
       ...(request.model !== undefined && { model: request.model }),
+      ...(request.spendCapMicroUsd !== undefined && { spendCap: { microUsd: request.spendCapMicroUsd, basisMicroUsd: 0 } }),
       status: 'starting',
       createdAt: new Date(this.#now()).toISOString(),
     };
@@ -433,6 +470,9 @@ export class SessionManager {
     record.startupQueriesPending = true;
     // A new run of the agent reports its spend from zero again.
     if (record.spend !== undefined) record.spend = { microUsd: record.spend.microUsd, earlierRunsMicroUsd: record.spend.microUsd };
+    // A Resume (or Restart fresh) after a stop at the cap is the person allowing another cap's worth: the budget
+    // counts from the spend so far. After any other stop it keeps counting from where it did (spend.ts).
+    if (record.spendCap?.reached === true) record.spendCap = { microUsd: record.spendCap.microUsd, basisMicroUsd: record.spend?.microUsd ?? 0 };
     let info: HostSessionInfo;
     try {
       info = await host.client.spawn({ argv: spec.argv, cwd: record.cwd, env, cols, rows });
@@ -506,7 +546,8 @@ export class SessionManager {
     const result = adapter?.parseHook?.(ingress.event, ingress.payload);
     if (result === undefined) return true;
     if (result.conversation !== undefined) this.setConversationRef(id, result.conversation);
-    if (result.spendUsd !== undefined) {
+    // An agent whose figure is `none` (Codex) is never shown in dollars, whatever a payload says.
+    if (result.spendUsd !== undefined && adapter?.spend.figure !== 'none') {
       // The agent reports this run's spend, cumulative; earlier runs of the session (before a resume) are added
       // (6.12). A run's spend never goes down: a lower report (forged, or out of order) is ignored.
       // In integer micro-dollars, so sums and the step-8 cap comparison don't drift.
@@ -515,10 +556,51 @@ export class SessionManager {
       if (spent > (record.spend?.microUsd ?? 0)) {
         record.spend = { microUsd: spent, earlierRunsMicroUsd: earlier };
         this.#persistSessions();
+        this.#o.events.publish('session.updated', { session: this.#view(record) });
       }
     }
-    this.#o.inbox.apply(id, result.signals);
+    // Only Hangar's own items are marked as Hangar's: an adapter's signal never carries the mark.
+    this.#o.inbox.apply(id, result.signals.map(withoutHangarMark));
+    this.#checkCap(record, adapter);
     return true;
+  }
+
+  /**
+   * At the cap (checked when spend arrives, at the end of a turn, so it may overshoot by one turn): the session
+   * is stopped, resumable. Once its exit is confirmed, its review item says why ("Stopped at its spend cap").
+   * A stop that fails, or an agent that doesn't exit in time, raises an error item saying so instead, and the
+   * cap is checked again at the next report, so it keeps being enforced.
+   */
+  #checkCap(record: SessionRecord, adapter: AgentAdapter | undefined): void {
+    const cap = record.spendCap;
+    if (cap === undefined || cap.reached === true || adapter?.spend.cap !== true) return;
+    if (record.status !== 'running' || !capReached(cap, record.spend?.microUsd ?? 0)) return;
+    const id = record.id;
+    const spent = record.spend?.microUsd ?? 0;
+    // Marked at once, so a second report while it stops doesn't stop it twice.
+    record.spendCap = { ...cap, reached: true };
+    this.#persistSessions();
+    this.#o.events.publish('session.updated', { session: this.#view(record) });
+    void (async () => {
+      try {
+        await this.stop(id);
+        if (!(await this.#waitForExit(id, this.#o.capStopWaitMs ?? 15_000))) throw new Error('the agent did not exit in time');
+        this.#o.log(`session ${id}: stopped at its spend cap of ${formatUsd(cap.microUsd)}`);
+        // A finished turn's item, with the reason: it replaces the turn's own, and a Resume accepts it.
+        this.#o.inbox.apply(id, [{ type: 'turn-finished', title: capStopTitle(cap, spent, adapter.label), text: CAP_STOP_TEXT, fromHangar: true }]);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        this.#o.log(`session ${id}: could not stop it at its spend cap: ${reason}`);
+        const current = this.#records.get(id);
+        if (current?.spendCap !== undefined && current.status === 'running') {
+          // Still running: not reached as far as the cap goes, so the next report tries again.
+          current.spendCap = { microUsd: current.spendCap.microUsd, basisMicroUsd: current.spendCap.basisMicroUsd };
+          this.#persistSessions();
+          this.#o.events.publish('session.updated', { session: this.#view(current) });
+        }
+        if (current !== undefined) this.#o.inbox.apply(id, [{ type: 'error', title: capStopFailedTitle(cap, spent, adapter.label, reason), text: CAP_STOP_FAILED_TEXT, fromHangar: true }]);
+      }
+    })();
   }
 
   /** Selecting a session (or Done) accepts its Ready-for-review item. */
@@ -651,6 +733,8 @@ export class SessionManager {
     if (patch.name !== undefined) record.name = patch.name;
     if (patch.colour === null) delete record.colour;
     else if (patch.colour !== undefined) record.colour = patch.colour;
+    if (patch.hidden === true) record.hidden = true;
+    else if (patch.hidden === false) delete record.hidden;
     this.#persistSessions();
     this.#o.events.publish('session.updated', { session: this.#view(record) });
     return this.#view(record);

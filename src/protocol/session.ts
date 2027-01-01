@@ -4,6 +4,7 @@
  */
 
 import type { SessionAttention } from './inbox.ts';
+import { capUsed, type SpendCap, type SpendCapView, type SpendFigure, type SpendView } from './spend.ts';
 
 export const AGENT_KINDS = ['claude', 'codex', 'opencode', 'pi'] as const;
 export type AgentKind = (typeof AGENT_KINDS)[number];
@@ -73,6 +74,8 @@ export interface SessionRecord {
   bucketKey: string;
   groupId?: string;
   colour?: SessionColour;
+  /** Hidden from the sidebar (4.3, Hide): dashboard-only, the session keeps running and its items still show. */
+  hidden?: true;
   /** The model asked for at launch, passed again on resume; the agent's default when absent. */
   model?: string;
   /**
@@ -81,6 +84,8 @@ export interface SessionRecord {
    * before the current one. Absent until the agent reports any.
    */
   spend?: { microUsd: number; earlierRunsMicroUsd: number };
+  /** The spend cap from the launcher (OpenCode and pi only), with the basis it counts from (spend.ts). */
+  spendCap?: SpendCap;
   status: SessionStatus;
   createdAt: string;
   recreatedFromId?: string;
@@ -110,6 +115,7 @@ export interface SessionView {
   /** Its automatic bucket's ID (groups.ts `bucketId`), where it goes back to from a custom group. */
   bucketId: string;
   colour: SessionColour | null;
+  hidden: boolean;
   resumable: boolean;
   exitCode: number | null;
   /** The signal that ended it (e.g. `SIGKILL`), when one did. */
@@ -120,6 +126,9 @@ export interface SessionView {
   hooksSilent: boolean;
   createdAt: string;
   recreatedFromId: string | null;
+  /** Spend as the agent reported it (never for an agent whose figure is `none`). */
+  spend: SpendView | null;
+  spendCap: SpendCapView | null;
 }
 
 /**
@@ -132,15 +141,16 @@ export function statusUnknown(view: Pick<SessionView, 'hooksSilent' | 'attention
 }
 
 export const SESSION_VIEW_FIELDS = [
-  'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'bucketId', 'colour', 'resumable', 'exitCode', 'exitSignal',
-  'stoppedByHangar', 'hooksSilent', 'createdAt', 'recreatedFromId',
+  'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'bucketId', 'colour', 'hidden', 'resumable', 'exitCode', 'exitSignal',
+  'stoppedByHangar', 'hooksSilent', 'createdAt', 'recreatedFromId', 'spend', 'spendCap',
 ] as const satisfies readonly (keyof SessionView)[];
 
 /**
  * Allowlist projection: every field is copied by name, so a field added to SessionRecord stays server-side
  * until someone adds it here on purpose (a test checks the key set).
  */
-export function projectSessionView(record: SessionRecord, attention: SessionAttention, groupId: string): SessionView {
+export function projectSessionView(record: SessionRecord, attention: SessionAttention, groupId: string, spendBy?: { figure: SpendFigure; agent: string }): SessionView {
+  const spent = record.spend?.microUsd ?? 0;
   return {
     id: record.id,
     name: record.name,
@@ -152,6 +162,7 @@ export function projectSessionView(record: SessionRecord, attention: SessionAtte
     // groups.ts bucketId(), spelled out here because groups.ts imports this module.
     bucketId: `auto:${record.bucketKey}`,
     colour: record.colour ?? null,
+    hidden: record.hidden === true,
     resumable: record.conversationRef !== undefined && record.status !== 'running' && record.status !== 'starting',
     exitCode: typeof record.exit?.code === 'number' ? record.exit.code : null,
     exitSignal: typeof record.exit?.signal === 'string' ? record.exit.signal : null,
@@ -159,12 +170,8 @@ export function projectSessionView(record: SessionRecord, attention: SessionAtte
     hooksSilent: record.hooksSilent === true && (record.status === 'running' || record.status === 'starting'),
     createdAt: record.createdAt,
     recreatedFromId: record.recreatedFromId ?? null,
+    spend: record.spend !== undefined && spendBy !== undefined && spendBy.figure !== 'none' ? { microUsd: record.spend.microUsd, figure: spendBy.figure, agent: spendBy.agent } : null,
+    spendCap: record.spendCap !== undefined ? { microUsd: record.spendCap.microUsd, usedMicroUsd: capUsed(record.spendCap, spent), reached: record.spendCap.reached === true } : null,
   };
 }
 
-/** Default display name from the cwd's last segment and the agent kind, e.g. `agent-hangar · claude`. */
-export function defaultSessionName(cwd: string, kind: AgentKind): string {
-  const parts = cwd.replace(/\\/g, '/').split('/').filter((p) => p !== '');
-  const last = parts[parts.length - 1] ?? cwd;
-  return `${last.slice(0, SESSION_LIMITS.maxNameChars - kind.length - 3)} · ${kind}`;
-}

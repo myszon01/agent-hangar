@@ -10,7 +10,7 @@
 // OpenCode's plugin from OPENCODE_CONFIG / OPENCODE_CONFIG_CONTENT, pi's --extension. Words typed in its
 // terminal: `prompt`, `permission`, `allow` (OpenCode: the permission was answered), `idle`, `question`,
 // `answer` (pi: the question was answered), `stop` (the turn ends; OpenCode and pi add $0.0125 of reported
-// spend each turn), `error`, `size`, `fullscreen`, `flood N`, `quit`.
+// spend each turn), `spend N` (Claude mode: reports $N as this run's spend), `error`, `size`, `fullscreen`, `flood N`, `quit`.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -71,6 +71,14 @@ process.stdin.on('data', (data) => {
     else if (word === 'permission') notify('permission', { message: 'Fake agent needs your permission to use Bash' });
     else if (word === 'idle') notify('idle', { message: 'Fake agent is waiting for your input' });
     else if (word === 'prompt' || word === 'stop') notify(word, {});
+    // A spend report of this run's total (the fake adapter reads it as OpenCode and pi report theirs).
+    else if (/^spend \d+(\.\d+)?$/.test(word)) notify('spend', { spendUsd: Number(word.slice(6)) });
+    // Ignores the polite signals, so only the host's SIGKILL (seconds later) ends it.
+    else if (word === 'stubborn') {
+      process.on('SIGHUP', () => {});
+      process.on('SIGTERM', () => {});
+      process.stdout.write('stubborn now\r\n');
+    }
     else if (word === 'bell') process.stdout.write('\x07'); // the fallback detector's (section 6.7)
     // Like a TUI probing its terminal: replies come back in this order, DA1 last as the end marker (5.4).
     // 50 000 forged notifications (about 1.4 MB), then one more: the detector must keep up (6.7).

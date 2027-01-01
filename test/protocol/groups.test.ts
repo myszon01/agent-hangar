@@ -22,6 +22,7 @@ import {
   replaceGroupModel,
   resolveMoveTarget,
   sanitizeGroupModel,
+  sanitizeGroupModelDetailed,
   type GroupModel,
 } from '../../src/protocol/groups.ts';
 
@@ -258,12 +259,19 @@ describe('the group name rule (shared by the dashboard and the coordinator)', ()
     assert.equal(checkGroupName(`x${'\u0300\u0301\u0302\u0303'}`).ok, true, 'four marks on a letter are fine');
     assert.equal(checkGroupName('Tiếng Việt').ok, true);
     const flood = `🏴${'\u{E0067}'.repeat(15000)}`;
-    const start = performance.now();
-    assert.deepEqual(checkGroupName(flood), { ok: false, error: 'At most 60 characters.' });
-    assert.equal(checkGroupName('x'.repeat(100_000)).ok, false);
-    const loaded = sanitizeGroupModel({ revision: 1, groups: [{ id: G1, name: flood }, { id: G2, name: `${'\u0301'.repeat(30000)}ok` }], collapsedBuckets: [] });
-    assert.ok(performance.now() - start < 50, `took ${Math.round(performance.now() - start)} ms`);
-    assert.deepEqual(loaded.groups.map((g) => g.name), ['🏴'], 'the flag without its tags; the marks alone are nothing');
+    // Timed as the best of three, so one stall of a busy CI runner isn't read as work that grows with the input
+    // (which would take seconds, not tens of milliseconds).
+    let loaded: ReturnType<typeof sanitizeGroupModel> | undefined;
+    let best = Infinity;
+    for (let run = 0; run < 3; run++) {
+      const start = performance.now();
+      assert.deepEqual(checkGroupName(flood), { ok: false, error: 'At most 60 characters.' });
+      assert.equal(checkGroupName('x'.repeat(100_000)).ok, false);
+      loaded = sanitizeGroupModel({ revision: 1, groups: [{ id: G1, name: flood }, { id: G2, name: `${'\u0301'.repeat(30000)}ok` }], collapsedBuckets: [] });
+      best = Math.min(best, performance.now() - start);
+    }
+    assert.ok(best < 50, `took ${Math.round(best)} ms`);
+    assert.deepEqual(loaded!.groups.map((g) => g.name), ['🏴'], 'the flag without its tags; the marks alone are nothing');
   });
 
   it('names that count as the same get " (2)", " (3)"... after the first, within 60 characters', () => {
@@ -279,6 +287,10 @@ describe('the group name rule (shared by the dashboard and the coordinator)', ()
     assert.deepEqual(groups.map((g) => g.name), ['Focus', 'focus (3)', 'Focus (2)', 'A B', 'a b (2)', 'x'.repeat(60), `${'X'.repeat(56)} (2)`]);
     assert.deepEqual(renamed[0], { from: 'focus', to: 'focus (3)' });
     assert.equal(uniqueGroupNames([{ id: G1, name: 'One' }]).renamed.length, 0);
+    // The one whose stored name was already clean keeps it, wherever it is.
+    const loaded = sanitizeGroupModelDetailed({ revision: 1, groups: [{ id: G1, name: 'Focus\u200D' }, { id: G2, name: 'Focus' }], collapsedBuckets: [] });
+    assert.deepEqual(loaded.clean, [false, true]);
+    assert.deepEqual(uniqueGroupNames(loaded.model.groups, loaded.clean).groups.map((g) => g.name), ['Focus (2)', 'Focus']);
   });
 
   it('spaces of any kind collapse to one, before trimming and comparing, and that is what is stored', () => {

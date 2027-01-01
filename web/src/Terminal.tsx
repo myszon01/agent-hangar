@@ -51,7 +51,7 @@ function openLink(_event: MouseEvent, uri: string): void {
  * `claimLaunch` gives (once) the one-time launch token when this tab launched or resumed the session's current run:
  * then its output from the start is live here, so the agent's startup queries are answered by this tab.
  */
-export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimLaunch?: () => Promise<string | undefined> | undefined }) {
+export function Terminal({ sessionId, claimLaunch, endedReason }: { sessionId: string; claimLaunch?: () => Promise<string | undefined> | undefined; endedReason?: string | undefined }) {
   const host = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<Status>('connecting');
   /** The PTY's size and whether this tab has it (section 5.4): the header's readout and the footer say so. */
@@ -324,7 +324,8 @@ export function Terminal({ sessionId, claimLaunch }: { sessionId: string; claimL
         {status === 'reconnecting' && 'Reconnecting…'}
         {status === 'closed' && 'Disconnected'}
         {status === 'signed-out' && 'Signed out'}
-        {status === 'exited' && `Exited (${exit ?? ''})`}
+        {/* Why it ended, when Hangar knows better than the signal (a stop at the spend cap ends with SIGHUP). */}
+        {status === 'exited' && (endedReason !== undefined ? `Exited: ${endedReason}` : `Exited (${exit ?? ''})`)}
       </div>
       {trimmed && (
         <div className="terminal-trimmed" role="note">

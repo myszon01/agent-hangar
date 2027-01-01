@@ -80,7 +80,7 @@ interface Harness {
   close: () => Promise<void>;
 }
 
-async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; log?: (line: string) => void; adapters?: AgentAdapters; agentEnv?: NodeJS.ProcessEnv } = {}): Promise<Harness> {
+async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; capStopWaitMs?: number; log?: (line: string) => void; adapters?: AgentAdapters; agentEnv?: NodeJS.ProcessEnv } = {}): Promise<Harness> {
   const fake = fakeAdapters();
   const control = fake.control;
   const adapters = options.adapters ?? fake.adapters;
@@ -93,6 +93,7 @@ async function harness(paths: Paths = fresh(), options: { version?: string; wrap
     adapters,
     ...(options.agentEnv !== undefined && { agentEnv: options.agentEnv }),
     ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),
+    ...(options.capStopWaitMs !== undefined && { capStopWaitMs: options.capStopWaitMs }),
     // Every host a test connects to is killed at the end, even one connected before this function returns.
     hostConnector: async (o) => {
       const host = await connect(o);
@@ -167,7 +168,7 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal(view.name, 'first');
       assert.equal(view.cwd, work);
       assert.equal(view.resumable, false);
-      assert.deepEqual(Object.keys(view).sort(), ['attention', 'bucketId', 'colour', 'createdAt', 'cwd', 'exitCode', 'exitSignal', 'groupId', 'hooksSilent', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status', 'stoppedByHangar'].sort());
+      assert.deepEqual(Object.keys(view).sort(), ['attention', 'bucketId', 'colour', 'createdAt', 'cwd', 'exitCode', 'exitSignal', 'groupId', 'hooksSilent', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status', 'stoppedByHangar', 'hidden', 'spend', 'spendCap'].sort());
       // The automatic bucket of a cwd outside any repository (case-folded on Windows, whose paths compare that way).
       assert.equal(view.groupId, bucketId(bucketKeyFor({ cwd: work, platform: process.platform })));
 
@@ -430,14 +431,15 @@ describe('sessions: launch, stop, resume, remove', () => {
   it('a groups.json with names that now count as the same loads with " (2)" and says so; the next save keeps it', async () => {
     const paths = fresh();
     mkdirSync(paths.state, { recursive: true });
-    const names = ['Focus', 'Focus\u200D', 'A  B', 'A B', `🏴${'\u{E0067}'.repeat(15000)}`];
+    // The hand-edited lookalikes come first; the names that were already clean keep them.
+    const names = ['Focus\u200D', 'Focus', 'A  B', 'A B', `🏴${'\u{E0067}'.repeat(15000)}`];
     const groups = names.map((name, i) => ({ id: `g_01JH000000000000000000000${i}`, name }));
     writeFileSync(path.join(paths.state, 'groups.json'), JSON.stringify({ schemaVersion: 1, revision: 4, groups, collapsedBuckets: [] }));
     const t0 = performance.now();
     const h = await harness(paths);
     try {
       assert.ok(performance.now() - t0 < 5000);
-      assert.deepEqual(h.coordinator.sessions.groups.groups.map((g) => g.name), ['Focus', 'Focus (2)', 'A B', 'A B (2)', '🏴']);
+      assert.deepEqual(h.coordinator.sessions.groups.groups.map((g) => g.name), ['Focus (2)', 'Focus', 'A B (2)', 'A B', '🏴']);
       const warnings = (await h.api('GET', '/api/state')).body['warnings'] as { code: string; reason: string; renamed: unknown[] }[];
       const changed = warnings.find((w) => w.reason === 'duplicate_names');
       assert.ok(changed !== undefined, JSON.stringify(warnings));
@@ -445,7 +447,7 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.deepEqual(changed.renamed, [{ from: 'Focus', to: 'Focus (2)' }, { from: 'A B', to: 'A B (2)' }]);
       await h.coordinator.sessions.flush();
       const saved = JSON.parse(readFileSync(path.join(paths.state, 'groups.json'), 'utf8')) as { groups: { name: string }[] };
-      assert.deepEqual(saved.groups.map((g) => g.name), ['Focus', 'Focus (2)', 'A B', 'A B (2)', '🏴']);
+      assert.deepEqual(saved.groups.map((g) => g.name), ['Focus (2)', 'Focus', 'A B (2)', 'A B', '🏴']);
     } finally {
       await h.close();
     }
@@ -1713,6 +1715,105 @@ describe('sessions: reported spend', () => {
   });
 });
 
+describe('sessions: the spend cap', () => {
+  it('stops the session at its cap with an item saying why; a Resume after that allows another cap\'s worth, any other resume doesn\'t', async () => {
+    const h = await harness();
+    try {
+      for (const bad of [0, -1, 0.001, 20_000, '5', Number.NaN]) {
+        const res = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, spendCapUsd: bad });
+        assert.equal(res.status, 400, String(bad));
+      }
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, spendCapUsd: 1 }));
+      assert.deepEqual(s.spendCap, { microUsd: 1_000_000, usedMicroUsd: 0, reached: false });
+      await eventually(() => startedFiles(h.paths, s.id).length === 1);
+      const used = new Set<string>();
+      const nextToken = () => {
+        const t = startedFiles(h.paths, s.id).map((f) => (f as unknown as { hookToken: string }).hookToken).find((x) => !used.has(x))!;
+        used.add(t);
+        return t;
+      };
+      let token = nextToken();
+      const report = (spendUsd: number) => h.coordinator.sessions.hook(s.id, token, { v: 1, agent: 'claude', event: 'spend', payload: { spendUsd } });
+      const view = () => h.coordinator.sessions.view(s.id);
+      const resume = async () => {
+        h.coordinator.sessions.setConversationRef(s.id, { kind: 'claude', value: '01940000-0000-7000-8000-000000000000' });
+        const before = startedFiles(h.paths, s.id).length;
+        assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, {})).status, 200);
+        await eventually(() => startedFiles(h.paths, s.id).length === before + 1);
+        token = nextToken();
+      };
+
+      report(0.6);
+      assert.equal(view().status, 'running');
+      assert.deepEqual(view().spend, { microUsd: 600_000, figure: 'reported', agent: 'Claude Code' });
+      report(1.02);
+      assert.equal(view().spendCap?.reached, true, 'at the end of the turn that passed it');
+      await eventually(() => view().status === 'exited');
+      assert.equal(view().stoppedByHangar, true);
+      const review = ((await h.api('GET', '/api/inbox')).body as unknown as { review: { sessionId: string; title: string; detail?: { text?: string }; fromHangar?: boolean }[] }).review.filter((i) => i.sessionId === s.id);
+      assert.equal(review.length, 1);
+      assert.equal(review[0]!.title, 'Stopped at its spend cap: $1.02 of $1.00, as reported by Claude Code');
+      assert.match(review[0]!.detail?.text ?? '', /may have gone over by up to one turn/);
+      assert.equal((review[0] as { fromHangar?: boolean }).fromHangar, true, 'its text is Hangar\'s, not the agent\'s');
+
+      // Resume after the cap: a new budget from $1.02.
+      await resume();
+      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 0, reached: false });
+      report(0.5);
+      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 500_000, reached: false });
+      assert.equal(view().status, 'running');
+      // A Stop of the person's own and a Resume keep counting against the same budget.
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 200);
+      await eventually(() => view().status === 'exited');
+      await resume();
+      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 500_000, reached: false }, 'not refilled');
+      report(0.5);
+      assert.equal(view().spendCap?.reached, true, '$0.50 + $0.50 reaches the same $1.00 budget');
+      await eventually(() => view().status === 'exited');
+      assert.equal(view().spend?.microUsd, 2_020_000);
+      assert.deepEqual(h.coordinator.sessions.record(s.id)?.spendCap, { microUsd: 1_000_000, basisMicroUsd: 1_020_000, reached: true });
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+describe('sessions: a stop at the spend cap that fails', () => {
+  it('says it couldn\'t stop it, not that it stopped, and checks the cap again at the next report', { skip: process.platform === 'win32' && 'POSIX signals' }, async () => {
+    const h = await harness(fresh(), { capStopWaitMs: 300 });
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, spendCapUsd: 1 }));
+      await eventually(() => startedFiles(h.paths, s.id).length === 1);
+      const token = (startedFiles(h.paths, s.id)[0] as unknown as { hookToken: string }).hookToken;
+      const report = (spendUsd: number) => h.coordinator.sessions.hook(s.id, token, { v: 1, agent: 'claude', event: 'spend', payload: { spendUsd } });
+      const view = () => h.coordinator.sessions.view(s.id);
+      const hostId = h.coordinator.sessions.record(s.id)!.hostTarget!.hostId;
+      h.coordinator.hosts.current!.client.write(hostId, 'stubborn\r');
+      const dir = path.join(h.paths.state, 'sessions', s.id);
+      await eventually(() => {
+        const log = readdirSync(dir).find((f) => f.startsWith('input-'));
+        return log !== undefined && readFileSync(path.join(dir, log), 'utf8').includes('stubborn');
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      report(1.2);
+      const items = async () => {
+        const body = (await h.api('GET', '/api/inbox')).body as unknown as { inbox: { sessionId: string; kind: string; title: string; fromHangar?: boolean }[]; review: { sessionId: string; kind: string; title: string; fromHangar?: boolean }[] };
+        return [...body.inbox, ...body.review].filter((i) => i.sessionId === s.id);
+      };
+      await eventually(async () => (await items()).some((i) => i.title.startsWith("Couldn't stop it at its spend cap")));
+      const all = await items();
+      const failed = all.find((i) => i.title.startsWith("Couldn't stop it"))!;
+      assert.equal(failed.title, "Couldn't stop it at its spend cap ($1.20 of $1.00, as reported by Claude Code): the agent did not exit in time");
+      assert.equal(failed.fromHangar, true);
+      assert.equal(all.some((i) => i.title.startsWith('Stopped at its spend cap')), false, 'never says Stopped');
+      assert.equal(view().status, 'running', 'it is still running');
+      assert.equal(view().spendCap?.reached, false, 'so the next report checks the cap again');
+    } finally {
+      await h.close();
+    }
+  });
+});
+
 describe('sessions: every agent kind, through the real adapters and the stand-ins', () => {
   // scripts/stand-ins.mjs, as the clients use it: claude, codex, opencode and pi on PATH, each reporting
   // through the hook path its real agent uses, from the flags Hangar's adapter passed.
@@ -1741,6 +1842,37 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
     for (const k of kinds) {
       const out = execFileSync(path.join(bin, k.kind), ['--version'], { encoding: 'utf8', timeout: 10_000 });
       assert.match(out, new RegExp(`stand-in \\(fake ${k.kind}\\)`));
+    }
+  });
+  it('a spend cap only for the agents that report spend: pi stops at a $0.02 cap on its second turn and resumes', async () => {
+    const h = await harness(fresh(), { adapters, agentEnv });
+    try {
+      const agents = (await h.api('GET', '/api/agents')).body['agents'] as { kind: string; spend: { figure: string; cap: boolean; source: string } }[];
+      assert.deepEqual(agents.map((a) => [a.kind, a.spend.figure, a.spend.cap]).sort(), [['claude', 'estimate', false], ['codex', 'none', false], ['opencode', 'reported', true], ['pi', 'reported', true]]);
+      for (const kind of ['claude', 'codex']) {
+        const res = await h.api('POST', '/api/sessions', { kind, cwd: work, spendCapUsd: 5 });
+        assert.equal(res.status, 422, kind);
+        assert.match(String((res.body['error'] as { message: string }).message), /takes no spend cap: /);
+      }
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'pi', cwd: work, spendCapUsd: 0.02 }));
+      await eventually(() => h.coordinator.sessions.record(s.id)?.hostTarget);
+      const turn = () => h.coordinator.hosts.current!.client.write(h.coordinator.sessions.record(s.id)!.hostTarget!.hostId, 'stop\r');
+      turn();
+      await eventually(() => h.coordinator.sessions.view(s.id).spend?.microUsd === 12_500);
+      assert.equal(h.coordinator.sessions.view(s.id).status, 'running', '$0.0125 of $0.02');
+      assert.equal(h.coordinator.sessions.view(s.id).spend?.agent, 'pi');
+      turn();
+      await eventually(async () => (await statusOf(h, s.id)) === 'exited');
+      assert.deepEqual(h.coordinator.sessions.view(s.id).spendCap, { microUsd: 20_000, usedMicroUsd: 25_000, reached: true });
+      assert.equal(h.coordinator.sessions.view(s.id).resumable, true, 'stopped at the cap, resumable');
+      const review = (await h.api('GET', '/api/inbox')).body['review'] as { sessionId: string; title: string }[];
+      assert.deepEqual(review.filter((i) => i.sessionId === s.id).map((i) => i.title), ['Stopped at its spend cap: $0.03 of $0.02, as reported by pi']);
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, {})).status, 200);
+      await eventually(() => h.coordinator.sessions.view(s.id).status === 'running');
+      assert.deepEqual(h.coordinator.sessions.view(s.id).spendCap, { microUsd: 20_000, usedMicroUsd: 0, reached: false });
+      assert.equal(((await h.api('GET', '/api/inbox')).body['review'] as { sessionId: string }[]).filter((i) => i.sessionId === s.id).length, 0, 'the Resume accepted the item');
+    } finally {
+      await h.close();
     }
   });
   it('pi stopped before its first answer offers no Resume, and says why; after one it does', async () => {

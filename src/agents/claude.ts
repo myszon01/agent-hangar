@@ -97,7 +97,9 @@ export function claudeAdapter(options: { platform?: NodeJS.Platform } = {}): Age
     noResumeReason: 'Nothing to resume: Claude Code hadn\'t started a conversation yet.',
     // Verified at 2.1.358: no hook payload carries cost; the status line's input does, but Claude keeps one
     // status line, so adding Hangar's would replace the user's (section 6.3).
-    spend: { reported: false, source: 'Claude Code\'s hooks don\'t report spend; its status line does, but Hangar would have to replace yours to read it.' },
+    // Display only: Claude Code's own figure is an estimate at API list prices, so it is never capped. No hook
+    // carries it at the pinned version; a figure that does arrive is shown with that wording.
+    spend: { figure: 'estimate', cap: false, source: 'Claude Code\'s hooks don\'t report spend, and its own figure is an estimate at API list prices, not what you are billed, so there is no cap for it.' },
     model: { placeholder: 'sonnet, opus, or a model ID', note: 'Passed as --model; empty uses your Claude Code default.', supported: true },
     async detect(env) {
       return detectAgent('claude', env, platform);

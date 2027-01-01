@@ -22,7 +22,8 @@ export function fakeAdapters(): { adapters: AgentAdapters; control: FakeAgentCon
     kind: 'claude',
     label: 'Claude Code',
     model: { placeholder: 'sonnet', note: 'fake', supported: true },
-    spend: { reported: false, source: 'fake' },
+    // Stands in for an agent that reports spend and takes a cap (OpenCode, pi), for the spend tests.
+    spend: { figure: 'reported', cap: true, source: 'fake' },
     startHook: true,
     noResumeReason: 'Nothing to resume: the fake agent hadn\'t started a conversation yet.',
     detect: async () => (control.installed ? { executable: process.execPath, version: 'fake' } : undefined),

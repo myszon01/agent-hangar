@@ -4,6 +4,8 @@
  * Status is always written out, never colour only; amber is used only for "needs you".
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { gitCheckText, type GitCheck } from '../../src/protocol/git.ts';
+import { CAP_NOTE, SPEND_CAP_LIMITS, capEndedText, capText, parseSpendCapUsd, spendText } from '../../src/protocol/spend.ts';
 import { nextLaunchToken } from './launch-token.ts';
 import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { AgentInfo } from '../../src/protocol/api.ts';
@@ -35,6 +37,12 @@ const STATUS_LABEL: Record<SessionView['status'], string> = {
 function statusText(session: SessionView): string {
   if (session.status !== 'running') return STATUS_LABEL[session.status];
   return statusUnknown(session) ? '? Status unknown' : ATTENTION_LABEL[session.attention];
+}
+
+/** The terminal strip's words for an end Hangar caused, in place of the signal it sent (SIGHUP). */
+function endedReason(session: SessionView): string | undefined {
+  if (!session.stoppedByHangar) return undefined;
+  return session.spendCap?.reached === true ? capEndedText(session.spendCap) : 'Stopped from Hangar';
 }
 
 function exitText(session: SessionView): string {
@@ -75,7 +83,9 @@ function StateCard({ session, noResumeReason, onRun }: { session: SessionView; n
   const [log, setLog] = useState<{ text: string; bytes: number; fromStart: boolean; limitBytes: number } | null | 'loading'>();
   const crashed = session.status === 'crashed';
   const lost = session.status === 'lost';
-  const title = crashed ? `✕ The agent stopped unexpectedly${exitText(session)}` : lost ? 'Hangar lost this session' : `This session has ended${exitText(session)}`;
+  // A stop at the spend cap says so, not just "stopped from Hangar" (its signal is Hangar's own).
+  const atCap = !crashed && !lost && session.stoppedByHangar && session.spendCap?.reached === true ? session.spendCap : undefined;
+  const title = crashed ? `✕ The agent stopped unexpectedly${exitText(session)}` : lost ? 'Hangar lost this session' : atCap !== undefined ? `■ ${capEndedText(atCap)}` : `This session has ended${exitText(session)}`;
   const tip = crashed ? crashTip(session) : undefined;
   const openLog = async () => {
     setLog('loading');
@@ -355,6 +365,13 @@ export function App() {
               <div>
                 <h2>{current.name}</h2>
                 <p className="cwd">{current.cwd}</p>
+                {(current.spend !== null || current.spendCap !== null) && (
+                  <p className="spend">
+                    {current.spend !== null && <span>Spend: {spendText(current.spend)}</span>}
+                    {current.spend !== null && current.spendCap !== null && ' · '}
+                    {current.spendCap !== null && <span className={current.spendCap.reached ? 'warn' : undefined}>{capText(current.spendCap)}</span>}
+                  </p>
+                )}
               </div>
               <span className="badge">{statusText(current)}</span>
               {current.status === 'running' && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/stop`, {}))}>Stop</button>}
@@ -400,7 +417,7 @@ export function App() {
                 })}
               />
             )}
-            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} claimLaunch={() => {
+            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} endedReason={endedReason(current)} claimLaunch={() => {
               const token = launchedHere.current.get(current.id);
               launchedHere.current.delete(current.id);
               return token;
@@ -436,7 +453,7 @@ function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView
             {item.detail?.text !== undefined && item.detail.text !== item.title && (
               // The agent's own words (e.g. Codex's last message), shown as text, never as markup.
               <span className="item-detail">
-                <span className="item-detail-label">{item.kind === 'review' ? 'Agent\'s last message: ' : 'From the agent: '}</span>
+                <span className="item-detail-label">{item.fromHangar === true ? 'Hangar: ' : item.kind === 'review' ? 'Agent\'s last message: ' : 'From the agent: '}</span>
                 {item.detail.text}
                 {item.detail.truncated === true && '…'}
               </span>
@@ -452,7 +469,7 @@ function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView
   );
 }
 
-type LaunchBody = { kind: AgentKind; cwd: string; name?: string; model?: string; groupId?: string; newGroup?: string };
+type LaunchBody = { kind: AgentKind; cwd: string; name?: string; model?: string; spendCapUsd?: number; groupId?: string; newGroup?: string };
 
 /** The launcher's Group field: automatic (by repository), a custom group, or a new one named here. */
 const AUTO_GROUP = '';
@@ -465,6 +482,7 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
   const newGroupError = group === NEW_GROUP ? groupNameError(newGroup, props.groups) : undefined;
   const [name, setName] = useState('');
   const [model, setModel] = useState('');
+  const [cap, setCap] = useState('');
   const [agents, setAgents] = useState<AgentInfo[] | undefined>();
   const [kind, setKind] = useState<AgentKind>(() => {
     const last = localStorage.getItem('agent-hangar:last-kind');
@@ -476,8 +494,28 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
       .catch(() => setAgents([]));
   }, []);
   const agent = agents?.find((a) => a.kind === kind);
+  // The "git clean" note for the folder, asked a moment after typing stops; only the latest answer is shown.
+  const [git, setGit] = useState<{ cwd: string; text: string; warn: boolean } | undefined>();
+  useEffect(() => {
+    const folder = cwd.trim();
+    if (folder === '') return setGit(undefined);
+    let current = true;
+    const timer = setTimeout(() => {
+      void api<{ git: GitCheck }>('POST', '/api/git-check', { cwd: folder })
+        .then((r) => current && setGit({ cwd: folder, text: gitCheckText(r.git), warn: r.git.state === 'changes' || r.git.state === 'no_folder' }))
+        .catch((e: unknown) => current && setGit({ cwd: folder, text: e instanceof Error ? e.message : String(e), warn: true }));
+    }, 400);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [cwd]);
   // Checked as the user types, with the same rule the coordinator applies, so the field says what's wrong.
   const modelInvalid = model.trim() !== '' && agent?.model.supported !== false && !isModelName(model.trim());
+  // The cap only for an agent that reports its own spend; plain dollars, e.g. 5 or 2.50.
+  const capAllowed = agent?.spend.cap === true;
+  const capValue = cap.trim() === '' ? undefined : /^\$?\d+(\.\d{1,2})?$/.test(cap.trim()) ? Number(cap.trim().replace('$', '')) : Number.NaN;
+  const capInvalid = capAllowed && capValue !== undefined && parseSpendCapUsd(capValue) === undefined;
   // A modal <dialog> in the top layer: above every pane on any screen size, with focus kept inside it.
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -500,13 +538,14 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
       onSubmit={(e) => {
         e.preventDefault();
         const m = model.trim();
-        if (modelInvalid || newGroupError !== undefined) return;
+        if (modelInvalid || capInvalid || newGroupError !== undefined) return;
         localStorage.setItem('agent-hangar:last-kind', kind);
         props.onLaunch({
           kind,
           cwd: cwd.trim(),
           ...(name.trim() !== '' && { name: name.trim() }),
           ...(m !== '' && agent?.model.supported !== false && { model: m }),
+          ...(capAllowed && capValue !== undefined && { spendCapUsd: capValue }),
           ...(group === NEW_GROUP ? { newGroup: newGroup.trim() } : group !== AUTO_GROUP && { groupId: group }),
         });
       }}
@@ -532,8 +571,11 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
       ))}
       <label>
         Folder (absolute path, or starting with ~)
-        <input value={cwd} onChange={(e) => setCwd(e.target.value)} required autoFocus spellCheck={false} placeholder="~/project" />
+        <input value={cwd} onChange={(e) => setCwd(e.target.value)} required autoFocus spellCheck={false} placeholder="~/project" aria-describedby="git-note" />
       </label>
+      <p id="git-note" className={`note${git?.warn === true ? ' warn' : ''}`} aria-live="polite">
+        {git !== undefined && git.cwd === cwd.trim() ? git.text : ''}
+      </p>
       <label>
         Name (optional)
         <input value={name} onChange={(e) => setName(e.target.value)} />
@@ -580,6 +622,26 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
       )}
       <p id="model-note" className="note">
         {agent?.model.note ?? 'Empty uses the agent\'s default.'}
+      </p>
+      <label>
+        Spend cap in US dollars (optional)
+        <input
+          value={capAllowed ? cap : ''}
+          onChange={(e) => setCap(e.target.value)}
+          inputMode="decimal"
+          disabled={!capAllowed}
+          placeholder={capAllowed ? '5.00' : 'Not available'}
+          aria-describedby={capInvalid ? 'cap-error cap-note' : 'cap-note'}
+          aria-invalid={capInvalid}
+        />
+      </label>
+      {capInvalid && (
+        <p id="cap-error" className="note warn" role="alert">
+          Spend cap: dollars and cents from ${SPEND_CAP_LIMITS.minUsd} to ${SPEND_CAP_LIMITS.maxUsd.toLocaleString('en-US')}, like 5 or 2.50.
+        </p>
+      )}
+      <p id="cap-note" className="note">
+        {agent === undefined ? '' : capAllowed ? `${CAP_NOTE} ${agent.label}: ${agent.spend.source}` : agent.spend.source}
       </p>
       <div className="row">
         <button type="submit">Start session</button>

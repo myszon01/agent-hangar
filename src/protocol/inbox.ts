@@ -78,6 +78,8 @@ export interface InboxItem {
    * previous run's, and doesn't make the session Failed: the run it came from is gone.
    */
   earlierRun?: true;
+  /** Written by Hangar itself (the spend cap), not the agent: the UI labels its text as Hangar's. */
+  fromHangar?: true;
   resolution?: InboxResolution;
 }
 
@@ -147,8 +149,8 @@ export type AttentionSignal =
   | { type: 'tool-finished'; agentRequestId?: string }
   | ({ type: 'permission' } & ItemSignalFields)
   | ({ type: 'question' } & ItemSignalFields)
-  | { type: 'turn-finished'; title?: string; text?: string }
-  | { type: 'error'; title: string; text?: string }
+  | { type: 'turn-finished'; title?: string; text?: string; fromHangar?: true }
+  | { type: 'error'; title: string; text?: string; fromHangar?: true }
   /**
    * A terminal signal from the fallback detector (6.7): a bell (`bare`, it says nothing) or a notification's
    * text (OSC 9 / OSC 777).
@@ -261,7 +263,7 @@ export function applySignal(
       if (isOpen(item) && kinds.includes(item.kind)) update(i, resolve(item, 'superseded', 'terminal', principal, ctx.now));
     });
   };
-  const addItem = (kind: InboxKind, fields: ItemSignalFields, confidence: 'hook' | 'fallback') => {
+  const addItem = (kind: InboxKind, fields: ItemSignalFields, confidence: 'hook' | 'fallback', fromHangar?: true) => {
     if (confidence === 'hook') {
       items.forEach((item, i) => {
         if (isOpen(item) && item.confidence === 'fallback' && ctx.now - Date.parse(item.createdAt) <= INBOX_LIMITS.fallbackSupersedeMs) {
@@ -287,6 +289,7 @@ export function applySignal(
       stale: false,
       ...(detail !== undefined && { detail }),
       ...(agentRequestId !== undefined && { agentRequestId }),
+      ...(fromHangar === true && { fromHangar }),
     };
     items.push(item);
     created.push(item);
@@ -329,11 +332,11 @@ export function applySignal(
       supersedeWaiting(['permission', 'question']);
       // One open review item per session: a newer finished turn replaces the older one.
       supersedeWaiting(['review']);
-      addItem('review', { title: signal.title ?? 'Turn finished', ...(signal.text !== undefined && { detail: { text: signal.text } }) }, 'hook');
+      addItem('review', { title: signal.title ?? 'Turn finished', ...(signal.text !== undefined && { detail: { text: signal.text } }) }, 'hook', signal.fromHangar);
       break;
     case 'error':
       lifecycle = 'error';
-      addItem('error', { title: signal.title, ...(signal.text !== undefined && { detail: { text: signal.text } }) }, 'hook');
+      addItem('error', { title: signal.title, ...(signal.text !== undefined && { detail: { text: signal.text } }) }, 'hook', signal.fromHangar);
       break;
     case 'fallback':
       // A bell or OSC 9 right after a hook's wait (a permission or a question) is the same event seen twice (6.7):
@@ -507,6 +510,7 @@ export function sanitizeInboxItem(raw: unknown): InboxItem | undefined {
   }
   if (isIsoTime(raw.expiresAt)) item.expiresAt = raw.expiresAt;
   if (raw.earlierRun === true) item.earlierRun = true;
+  if (raw.fromHangar === true) item.fromHangar = true;
   if (raw.resolution !== undefined) {
     const r = raw.resolution;
     if (!isRecord(r) || !isOneOf(RESOLUTION_OUTCOMES, r.outcome) || !isIsoTime(r.at) || !isRecord(r.resolvedBy)) return undefined;
