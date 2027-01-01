@@ -119,11 +119,16 @@ function Prefs({ prefs, onChanged }: { prefs: UsagePrefs; onChanged: () => void 
     onChanged();
   };
   const { min, max } = USAGE_LIMITS.warnPercent;
+  // Checked as the person types, with the coordinator's rule: a value out of range says so, it isn't put back.
+  const n = Number(percent);
+  const percentInvalid = percent.trim() === '' || !Number.isInteger(n) || n < min || n > max;
   return (
     <div className="usage-prefs">
-      <label className="usage-switch">
+      <label className="usage-switch" htmlFor="usage-codex-plan-limits">
         <input
+          id="usage-codex-plan-limits"
           type="checkbox"
+          aria-describedby="usage-codex-plan-limits-note"
           checked={codex}
           onChange={(e) => {
             setCodex(e.target.checked);
@@ -132,7 +137,7 @@ function Prefs({ prefs, onChanged }: { prefs: UsagePrefs; onChanged: () => void 
         />
         <span>{CODEX_PLAN_LIMITS_LABEL}</span>
       </label>
-      <p className="note">{CODEX_PLAN_LIMITS_NOTE}</p>
+      <p className="note" id="usage-codex-plan-limits-note">{CODEX_PLAN_LIMITS_NOTE}</p>
       <label className="usage-threshold">
         Warn at{' '}
         <input
@@ -141,15 +146,18 @@ function Prefs({ prefs, onChanged }: { prefs: UsagePrefs; onChanged: () => void 
           max={max}
           step={1}
           value={percent}
+          aria-invalid={percentInvalid}
+          aria-describedby="usage-threshold-help"
           onChange={(e) => setPercent(e.target.value)}
           onBlur={() => {
-            const n = Number(percent);
-            if (Number.isInteger(n) && n >= min && n <= max && n !== prefs.warnPercent) void save({ warnPercent: n });
-            else setPercent(String(prefs.warnPercent));
+            if (!percentInvalid && n !== prefs.warnPercent) void save({ warnPercent: n });
           }}
         />
         % of a plan window (an inbox item once per window; nothing is paused)
       </label>
+      <p className={percentInvalid ? 'error' : 'note'} id="usage-threshold-help">
+        {percentInvalid ? `Warn at: a whole number from ${min} to ${max}. Still warning at ${prefs.warnPercent}%.` : `A whole number from ${min} to ${max}.`}
+      </p>
       {error !== undefined && (
         <p className="error" role="alert">
           {error}

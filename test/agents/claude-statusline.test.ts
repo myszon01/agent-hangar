@@ -8,7 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { readUserStatusLine, usageFields, userCommandEnv } from '../../src/agents/claude-statusline.ts';
+import { readUserStatusLine, runUserStatusLine, STATUSLINE_LIMITS, usageFields, userCommandEnv } from '../../src/agents/claude-statusline.ts';
+import { PassThrough } from 'node:stream';
 import { claudeSettings } from '../../src/agents/claude.ts';
 import { hookProofInput, parseHookIngress } from '../../src/protocol/events.ts';
 
@@ -58,6 +59,23 @@ function run(stdin: string, env: Record<string, string>, args: string[] = [path.
     child.stdin.end(stdin);
   });
 }
+async function waitFor<T>(check: () => T | undefined, ms = 3000): Promise<T> {
+  const until = Date.now() + ms;
+  for (;;) {
+    const value = check();
+    if (value !== undefined) return value;
+    if (Date.now() > until) throw new Error('timed out');
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 const hangarEnv = () => ({ AGENT_HANGAR_SESSION_ID: SESSION, AGENT_HANGAR_URL: `http://127.0.0.1:${port}/`, AGENT_HANGAR_HOOK_TOKEN: TOKEN, CLAUDE_CONFIG_DIR: dir });
 const userLine = (command: string, extra: Record<string, unknown> = {}) => writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command, ...extra } }));
 // A synthetic status line input (fixtures/claude-statusline-synthetic.json), with its windows set relative to now.
@@ -93,6 +111,46 @@ describe('Claude Code status line wrapper', { skip: !posix && 'runs the user com
     assert.equal(posts.length, 1, 'unchanged: not sent again');
     await run(input(11), hangarEnv());
     assert.equal(posts.length, 2);
+  });
+
+  it("passes Claude Code's whole input to the person's line, past the 64 KiB hook limit", async () => {
+    userLine('wc -c | tr -d " "');
+    const big = JSON.stringify({ ...fixture, padding: 'x'.repeat(300_000) });
+    const result = await run(big, hangarEnv());
+    assert.deepEqual(result, { code: 0, out: `${Buffer.byteLength(big)}\n` });
+  });
+
+  it("cuts the person's output at 64 KiB and ends the command", async () => {
+    userLine('yes');
+    const started = Date.now();
+    const result = await run(input(10), hangarEnv());
+    assert.equal(Buffer.byteLength(result.out), STATUSLINE_LIMITS.maxOutputBytes);
+    assert.ok(Date.now() - started < 5000);
+  });
+
+  it('a cancel from Claude Code (SIGTERM) ends the whole command, grandchildren included, and the wrapper exits', async () => {
+    const pidFile = path.join(dir, 'grandchild.pid');
+    userLine(`sh -c 'echo $$ > "${pidFile}"; exec sleep 300' | cat`);
+    const child = spawn(process.execPath, [SCRIPT], { env: { PATH: process.env['PATH'] ?? '', HOME: dir, ...hangarEnv() }, stdio: ['pipe', 'ignore', 'inherit'] });
+    child.stdin.end(input(10));
+    const pid = await waitFor(() => (existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '' ? Number(readFileSync(pidFile, 'utf8')) : undefined));
+    const started = Date.now();
+    child.kill('SIGTERM');
+    const code = await new Promise<number | null>((resolve) => child.once('exit', resolve));
+    assert.equal(code, 143);
+    assert.ok(Date.now() - started < 1500, 'exits at once');
+    await waitFor(() => (alive(pid) ? undefined : true));
+    assert.equal(posts.length, 0, 'cancelled: nothing reported');
+  });
+
+  it('at the deadline it ends the whole command, not only the shell', async () => {
+    const pidFile = path.join(dir, 'grandchild.pid');
+    const started = Date.now();
+    const result = await runUserStatusLine({ command: `sh -c 'echo $$ > "${pidFile}"; exec sleep 300' | cat` }, '{}', { PATH: process.env['PATH'] ?? '' }, new PassThrough(), { userCommandMs: 500, maxOutputBytes: 1024 });
+    assert.deepEqual(result, { code: 1 });
+    assert.ok(Date.now() - started < 1500, 'within the deadline + 1 s');
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await waitFor(() => (alive(pid) ? undefined : true));
   });
 
   it('outside Hangar (no hook token) it only runs the status line', async () => {

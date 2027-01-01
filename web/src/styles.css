@@ -883,6 +883,20 @@ button.danger,
   flex-wrap: wrap;
 }
 
+/* The checkbox inline with its text (the global input width would push it apart). */
+.usage-prefs .usage-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.usage-switch input {
+  width: auto;
+  margin: 0;
+  padding: 0;
+  flex: none;
+}
+
 .usage-threshold input {
   width: 4.5em;
 }

@@ -50,6 +50,23 @@ export function isPlausiblePath(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= SESSION_LIMITS.maxPathChars && !value.includes('\0');
 }
 
+/** `POST /api/sessions/:id/resume`'s optional body: a raised spend cap, for a session stopped at its cap. */
+export function parseResumeRequest(body: unknown): { spendCapMicroUsd?: number } | undefined {
+  if (body === undefined || body === null) return {};
+  if (!isRecord(body) || !onlyKeys(body, ['spendCapUsd'])) return undefined;
+  if (body['spendCapUsd'] === undefined) return {};
+  const cap = parseSpendCapUsd(body['spendCapUsd']);
+  return cap === undefined ? undefined : { spendCapMicroUsd: cap };
+}
+
+/**
+ * Restart fresh takes no fields: it keeps the session's spend cap, which counts from $0 again (section 6.12). A
+ * cap change there would be a second way to set one, so any field is refused rather than ignored.
+ */
+export function isEmptyActionBody(body: unknown): boolean {
+  return body === undefined || body === null || (isRecord(body) && Object.keys(body).length === 0);
+}
+
 export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
   if (!isRecord(body) || !onlyKeys(body, ['kind', 'cwd', 'name', 'groupId', 'newGroup', 'model', 'spendCapUsd', 'cols', 'rows'])) return undefined;
   const { kind, cwd, name, groupId, newGroup, model, spendCapUsd, cols, rows } = body;

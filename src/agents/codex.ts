@@ -20,12 +20,12 @@
  *   Codex's rollout files, not read in v0.1, and dollars only in the server-side account usage. Hangar never
  *   estimates (maintainer decision 2026-12-31), so the spend cap is unavailable for Codex.
  */
-import { execFileSync } from 'node:child_process';
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { isUuid } from '../protocol/argv.ts';
 import type { AttentionSignal } from '../protocol/inbox.ts';
+import { runBounded } from '../platform/process.ts';
 import { isRecord } from '../protocol/json.ts';
 import { LaunchRefusedError, type AgentAdapter, type AgentInstall, type HookResult, type LaunchInput, type LaunchSpec, type UsageReadInput } from './adapter.ts';
 import { codexRateLimitsFromTail, type UsageReport } from '../protocol/usage.ts';
@@ -68,9 +68,20 @@ export const CODEX_LOG_LIMITS = { tailBytes: 256 * 1024, daysBack: 31, maxDirEnt
  * The newest match wins (a reverted thread adds `-<thread>_<rollout>.jsonl`). Compressed cold logs are skipped.
  */
 export function findCodexLog(home: string, thread: string, now: number): string | undefined {
+  return findCodexLogEntry(home, thread, now)?.file;
+}
+
+export interface LogEntry {
+  file: string;
+  mtime: number;
+  dev: number;
+  ino: number;
+}
+
+export function findCodexLogEntry(home: string, thread: string, now: number): LogEntry | undefined {
   if (!isUuid(thread)) return undefined;
   const id = thread.toLowerCase();
-  let best: { file: string; mtime: number } | undefined;
+  let best: LogEntry | undefined;
   for (let day = 0; day < CODEX_LOG_LIMITS.daysBack; day++) {
     const d = new Date(now - day * 86_400_000);
     const dir = path.join(home, 'sessions', String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'));
@@ -87,22 +98,30 @@ export function findCodexLog(home: string, thread: string, now: number): string 
       try {
         const stat = lstatSync(file);
         if (!stat.isFile()) continue;
-        if (best === undefined || stat.mtimeMs > best.mtime) best = { file, mtime: stat.mtimeMs };
+        if (best === undefined || stat.mtimeMs > best.mtime) best = { file, mtime: stat.mtimeMs, dev: stat.dev, ino: stat.ino };
       } catch {
         // Gone meanwhile.
       }
     }
     if (best !== undefined) break;
   }
-  return best?.file;
+  return best;
 }
 
-/** The last 256 KiB of a file, and whether that cut its start. */
-function readTail(file: string): { text: string; cut: boolean } | undefined {
+// Never follow a link swapped in after the lstat, and never block on a FIFO (it would freeze the coordinator).
+const OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+
+/**
+ * The last 256 KiB of the file `findCodexLogEntry` chose, and whether that cut its start; undefined unless the file
+ * opened is that same regular file (same device and inode), so a swap between the lstat and the open reads nothing.
+ */
+export function readCodexLogTail(entry: LogEntry): { text: string; cut: boolean } | undefined {
   let fd: number | undefined;
   try {
-    fd = openSync(file, 'r');
-    const size = fstatSync(fd).size;
+    fd = openSync(entry.file, OPEN_FLAGS);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.dev !== entry.dev || stat.ino !== entry.ino) return undefined;
+    const size = stat.size;
     const length = Math.min(size, CODEX_LOG_LIMITS.tailBytes);
     const buffer = Buffer.alloc(length);
     readSync(fd, buffer, 0, length, size - length);
@@ -121,9 +140,9 @@ function readTail(file: string): { text: string; cut: boolean } | undefined {
 export function readCodexUsage(input: UsageReadInput): UsageReport | 'untested' | undefined {
   if (input.conversation.kind !== 'codex') return undefined;
   if (input.version === undefined || !CODEX_LOG_TESTED.test(input.version)) return 'untested';
-  const file = findCodexLog(codexHome(input.env), input.conversation.value, input.now);
-  if (file === undefined) return undefined;
-  const tail = readTail(file);
+  const entry = findCodexLogEntry(codexHome(input.env), input.conversation.value, input.now);
+  if (entry === undefined) return undefined;
+  const tail = readCodexLogTail(entry);
   return tail === undefined ? undefined : codexRateLimitsFromTail(tail.text, tail.cut, input.now);
 }
 
@@ -131,7 +150,9 @@ export function readCodexUsage(input: UsageReadInput): UsageReport | 'untested' 
  * Codex's version, without running anything when it is an npm install (the package.json next to its script);
  * otherwise `codex --version` once (an argument array, 2 s). Undefined if neither says.
  */
-export function codexVersion(install: AgentInstall): string | undefined {
+export const CODEX_VERSION_LIMITS = { timeoutMs: 2000, maxBytes: 4096 } as const;
+
+export async function codexVersion(install: AgentInstall, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
   const script = install.prefixArgs?.[install.prefixArgs.length - 1];
   if (script !== undefined && path.isAbsolute(script)) {
     try {
@@ -141,12 +162,9 @@ export function codexVersion(install: AgentInstall): string | undefined {
       // Not an npm install, or not readable: ask Codex.
     }
   }
-  try {
-    const out = execFileSync(install.executable, [...(install.prefixArgs ?? []), '--version'], { timeout: 2000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-    return /(\d+\.\d+\.\d+)/.exec(out.slice(0, 200))?.[1];
-  } catch {
-    return undefined;
-  }
+  // Off the event loop, in its own process group, ended with everything it started at 2 s or 4 KiB of output.
+  const out = await runBounded(install.executable, [...(install.prefixArgs ?? []), '--version'], { env, timeoutMs: CODEX_VERSION_LIMITS.timeoutMs, maxBytes: CODEX_VERSION_LIMITS.maxBytes });
+  return out === undefined ? undefined : /(\d+\.\d+\.\d+)/.exec(out.slice(0, 200))?.[1];
 }
 
 export function parseCodexHook(event: string, payload: unknown): HookResult {

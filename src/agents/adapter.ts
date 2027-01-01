@@ -129,8 +129,11 @@ export interface AgentAdapter {
    * on (Codex plan limits). `untested` for an agent version the reader wasn't verified against.
    */
   readUsage?(input: UsageReadInput): UsageReport | 'untested' | undefined;
-  /** The installed version, for readers verified only against some (readUsage). May run the agent's --version. */
-  version?(install: AgentInstall): string | undefined;
+  /**
+   * The installed version, for readers verified only against some (readUsage). May run the agent's --version, with
+   * the environment the agent is launched with, off the event loop and bounded.
+   */
+  version?(install: AgentInstall, env: NodeJS.ProcessEnv): Promise<string | undefined>;
 }
 
 export type AgentAdapters = ReadonlyMap<AgentKind, AgentAdapter>;

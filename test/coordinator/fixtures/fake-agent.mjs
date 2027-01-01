@@ -23,7 +23,8 @@ const args = process.argv.slice(2);
 if (args.length === 0 && globalThis.FAKE_AGENT_KIND === undefined) process.exit(0);
 // A stand-in answers --version and exits, as the real agents do (try-it's PATH check runs it).
 if (globalThis.FAKE_AGENT_KIND !== undefined && (args[0] === '--version' || args[0] === '-v')) {
-  process.stdout.write(`0.0.0-stand-in (fake ${globalThis.FAKE_AGENT_KIND})\n`);
+  // FAKE_AGENT_VERSION sets the version it reports (the Codex plan-limits reader checks it).
+  process.stdout.write(`${process.env.FAKE_AGENT_VERSION ?? '0.0.0-stand-in'} (fake ${globalThis.FAKE_AGENT_KIND})\n`);
   process.exit(0);
 }
 const option = (name) => {
@@ -34,7 +35,9 @@ const ALLOWED = ['AGENT_HANGAR_SESSION_ID', 'AGENT_HANGAR_URL', 'AGENT_HANGAR_DI
 const dir = option('--dir');
 if (dir !== undefined) {
   writeFileSync(
-    path.join(dir, `started-${process.pid}.json`),
+    // One file per start, never per PID alone: Windows reuses a PID soon, so a resumed agent would overwrite the
+    // previous run's file and the count of starts would not go up.
+    path.join(dir, `started-${process.pid}-${randomUUID()}.json`),
     JSON.stringify({ args, cwd: process.cwd(), sessionId: process.env.AGENT_HANGAR_SESSION_ID ?? null, secretSeen: Object.keys(process.env).filter((k) => k.startsWith('AGENT_HANGAR_') && !ALLOWED.includes(k)), hooks: process.env.AGENT_HANGAR_HOOK_TOKEN !== undefined, hookToken: process.env.AGENT_HANGAR_HOOK_TOKEN ?? null }),
   );
 }
@@ -145,6 +148,14 @@ async function makeStandIn(kind) {
       word: (w) => {
         if (w === 'permission' && osc9) process.stdout.write('\x1b]9;Approval requested: npm test\x07');
         if (w !== 'stop' || argv === undefined) return;
+        // As Codex does: the turn's rate limits in the session log ($CODEX_HOME/sessions/YYYY/MM/DD/rollout-…-<thread>.jsonl).
+        if (process.env.CODEX_HOME) {
+          const d = new Date();
+          const logDir = path.join(process.env.CODEX_HOME, 'sessions', String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'));
+          mkdirSync(logDir, { recursive: true });
+          const line = { timestamp: d.toISOString(), type: 'event_msg', payload: { type: 'token_count', info: null, rate_limits: { primary: { used_percent: 42, window_minutes: 300, resets_at: Math.floor(Date.now() / 1000) + 3600 }, plan_type: 'plus' } } };
+          appendFileSync(path.join(logDir, `rollout-2027-01-01T10-00-00-${thread}.jsonl`), `${JSON.stringify(line)}\n`);
+        }
         const payload = { type: 'agent-turn-complete', 'thread-id': thread, 'turn-id': randomUUID(), cwd: process.cwd(), client: 'codex-tui', 'input-messages': ['(fake)'], 'last-assistant-message': 'Fake Codex finished.' };
         quiet(spawn(argv[0], [...argv.slice(1), JSON.stringify(payload)], { stdio: 'ignore' }));
       },

@@ -49,7 +49,9 @@ after(() => {
     for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) unlock(path.join(dir, e.name));
   };
   unlock(root);
-  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  // Windows keeps a folder busy for a moment after a killed agent (or the host) exits: retry for up to 5 s, so
+  // one failed test doesn't fail the whole file.
+  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 });
 
 let n = 0;
@@ -1716,7 +1718,7 @@ describe('sessions: reported spend', () => {
 });
 
 describe('sessions: the spend cap', () => {
-  it('stops the session at its cap with an item saying why; a Resume after that allows another cap\'s worth, any other resume doesn\'t', async () => {
+  it('stops the session at its cap with an item saying why; it stays capped on Resume until the cap is raised, and Restart fresh counts from $0', async () => {
     const h = await harness();
     try {
       for (const bad of [0, -1, 0.001, 20_000, '5', Number.NaN]) {
@@ -1735,10 +1737,11 @@ describe('sessions: the spend cap', () => {
       let token = nextToken();
       const report = (spendUsd: number) => h.coordinator.sessions.hook(s.id, token, { v: 1, agent: 'claude', event: 'spend', payload: { spendUsd } });
       const view = () => h.coordinator.sessions.view(s.id);
-      const resume = async () => {
+      const run = async (action: 'resume' | 'restart', body: Record<string, unknown> = {}) => {
         h.coordinator.sessions.setConversationRef(s.id, { kind: 'claude', value: '01940000-0000-7000-8000-000000000000' });
         const before = startedFiles(h.paths, s.id).length;
-        assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, {})).status, 200);
+        const res = await h.api('POST', `/api/sessions/${s.id}/${action}`, body);
+        assert.equal(res.status, 200, JSON.stringify(res.body));
         await eventually(() => startedFiles(h.paths, s.id).length === before + 1);
         token = nextToken();
       };
@@ -1756,23 +1759,36 @@ describe('sessions: the spend cap', () => {
       assert.match(review[0]!.detail?.text ?? '', /may have gone over by up to one turn/);
       assert.equal((review[0] as { fromHangar?: boolean }).fromHangar, true, 'its text is Hangar\'s, not the agent\'s');
 
-      // Resume after the cap: a new budget from $1.02.
-      await resume();
-      // Counted since the resume, with the session's total beside it.
-      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 0, reached: false, totalMicroUsd: 1_020_000 });
-      report(0.5);
-      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 500_000, reached: false, totalMicroUsd: 1_520_000 });
+      // Resume at the cap stays capped (maintainer decision 2027-01-01): refused until the cap is above the use.
+      h.coordinator.sessions.setConversationRef(s.id, { kind: 'claude', value: '01940000-0000-7000-8000-000000000000' });
+      const refused = await h.api('POST', `/api/sessions/${s.id}/resume`, {});
+      assert.equal(refused.status, 409);
+      assert.match(String((refused.body['error'] as { message?: string } | undefined)?.message ?? JSON.stringify(refused.body)), /Stopped at its spend cap \(\$1\.02 of \$1\.00\): raise the cap above \$1\.02 to resume/);
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, { spendCapUsd: 1.02 })).status, 409, 'not above the use');
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, { spendCapUsd: 'lots' })).status, 400);
+      assert.equal(view().status, 'exited', 'nothing started');
+      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 1_020_000, reached: true, totalMicroUsd: null });
+      // Raised to $1.50: it resumes, still counting from $0 (the basis never moves on a resume).
+      await run('resume', { spendCapUsd: 1.5 });
+      assert.deepEqual(view().spendCap, { microUsd: 1_500_000, usedMicroUsd: 1_020_000, reached: false, totalMicroUsd: null });
+      report(0.3);
       assert.equal(view().status, 'running');
-      // A Stop of the person's own and a Resume keep counting against the same budget.
+      // A Stop of the person's own and a Resume keep counting against the same cap.
       assert.equal((await h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 200);
       await eventually(() => view().status === 'exited');
-      await resume();
-      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 500_000, reached: false, totalMicroUsd: 1_520_000 }, 'not refilled');
-      report(0.5);
-      assert.equal(view().spendCap?.reached, true, '$0.50 + $0.50 reaches the same $1.00 budget');
+      await run('resume');
+      assert.deepEqual(view().spendCap, { microUsd: 1_500_000, usedMicroUsd: 1_320_000, reached: false, totalMicroUsd: null }, 'not refilled');
+      report(0.2);
+      assert.equal(view().spendCap?.reached, true, '$1.32 + $0.20 reaches the raised $1.50');
       await eventually(() => view().status === 'exited');
-      assert.equal(view().spend?.microUsd, 2_020_000);
-      assert.deepEqual(h.coordinator.sessions.record(s.id)?.spendCap, { microUsd: 1_000_000, basisMicroUsd: 1_020_000, reached: true });
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, {})).status, 409);
+      // Restart fresh takes no fields (a cap there would be ignored, so it is refused), and nothing starts.
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/restart`, { spendCapUsd: 5 })).status, 400);
+      assert.equal(view().status, 'exited');
+      // Restart fresh: a new run with a fresh basis, so the cap counts from $0 again.
+      await run('restart');
+      assert.deepEqual(view().spendCap, { microUsd: 1_500_000, usedMicroUsd: 0, reached: false, totalMicroUsd: 1_520_000 });
+      assert.deepEqual(h.coordinator.sessions.record(s.id)?.spendCap, { microUsd: 1_500_000, basisMicroUsd: 1_520_000 });
     } finally {
       await h.close();
     }
@@ -1845,7 +1861,7 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
       assert.match(out, new RegExp(`stand-in \\(fake ${k.kind}\\)`));
     }
   });
-  it('a spend cap only for the agents that report spend: pi stops at a $0.02 cap on its second turn and resumes', async () => {
+  it('a spend cap only for the agents that report spend: pi stops at a $0.02 cap on its second turn and resumes with a raised cap', async () => {
     const h = await harness(fresh(), { adapters, agentEnv });
     try {
       const agents = (await h.api('GET', '/api/agents')).body['agents'] as { kind: string; spend: { figure: string; cap: boolean; source: string } }[];
@@ -1868,12 +1884,36 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
       assert.equal(h.coordinator.sessions.view(s.id).resumable, true, 'stopped at the cap, resumable');
       const review = (await h.api('GET', '/api/inbox')).body['review'] as { sessionId: string; title: string }[];
       assert.deepEqual(review.filter((i) => i.sessionId === s.id).map((i) => i.title), ['Stopped at its spend cap: $0.025 of $0.02, as reported by pi']);
-      assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, {})).status, 200);
+      // It stays capped: Resume needs a cap above the $0.025 used.
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, {})).status, 409);
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, { spendCapUsd: 0.05 })).status, 200);
       await eventually(() => h.coordinator.sessions.view(s.id).status === 'running');
-      assert.deepEqual(h.coordinator.sessions.view(s.id).spendCap, { microUsd: 20_000, usedMicroUsd: 0, reached: false, totalMicroUsd: 25_000 });
+      assert.deepEqual(h.coordinator.sessions.view(s.id).spendCap, { microUsd: 50_000, usedMicroUsd: 25_000, reached: false, totalMicroUsd: null });
       assert.equal(((await h.api('GET', '/api/inbox')).body['review'] as { sessionId: string }[]).filter((i) => i.sessionId === s.id).length, 0, 'the Resume accepted the item');
     } finally {
       await h.close();
+    }
+  });
+  it("Codex plan limits through the real spawn path: its version is kept, a tested one shows the bars, another says it isn't tested", async () => {
+    for (const [version, expect] of [['0.180.0', 'windows'], ['0.181.2', 'not_reported']] as const) {
+      const codexHome = mkdtempSync(path.join(tmpdir(), 'hangar-codex-home-'));
+      const h = await harness(fresh(), { adapters, agentEnv: { ...agentEnv, CODEX_HOME: codexHome, FAKE_AGENT_VERSION: version } });
+      try {
+        assert.equal((await h.api('PATCH', '/api/usage/prefs', { codexPlanLimits: true })).status, 200);
+        const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'codex', cwd: work }));
+        await eventually(() => h.coordinator.sessions.record(s.id)?.agentVersion === version);
+        const onDisk = JSON.parse(readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; agentVersion?: string }[] };
+        assert.equal(onDisk.sessions.find((r) => r.id === s.id)?.agentVersion, version, 'kept in sessions.json');
+        h.coordinator.hosts.current!.client.write(h.coordinator.sessions.record(s.id)!.hostTarget!.hostId, 'stop\r');
+        const card = async () => ((await h.api('GET', '/api/usage')).body['cards'] as { agent: string; state: string; note: string; windows: { key: string; usedPercent: number }[] }[]).find((c) => c.agent === 'codex');
+        await eventually(async () => (await card())?.state === expect || ((await card())?.windows.length ?? 0) > 0);
+        const c = (await card())!;
+        if (expect === 'windows') assert.deepEqual(c.windows.map((w) => [w.key, w.usedPercent]), [['primary', 42]], JSON.stringify(c));
+        else assert.match(c.note, /not 0\.181\.2/, JSON.stringify(c));
+      } finally {
+        await h.close();
+        rmSync(codexHome, { recursive: true, force: true });
+      }
     }
   });
   it('pi stopped before its first answer offers no Resume, and says why; after one it does', async () => {

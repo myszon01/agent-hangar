@@ -5,7 +5,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { gitCheckText, type GitCheck } from '../../src/protocol/git.ts';
-import { CAP_NOTE, SPEND_CAP_LIMITS, capEndedText, capText, parseSpendCapUsd, spendText } from '../../src/protocol/spend.ts';
+import { CAP_NOTE, SPEND_CAP_LIMITS, capEndedText, capResumeMinimum, capText, formatUsd, parseSpendCapUsd, spendText } from '../../src/protocol/spend.ts';
 import { nextLaunchToken } from './launch-token.ts';
 import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { AgentInfo } from '../../src/protocol/api.ts';
@@ -68,15 +68,23 @@ export function crashTip(session: Pick<SessionView, 'exitCode' | 'exitSignal'>):
 }
 
 /** What an ended session's run did, and what can be done now (the mocks' state cards). */
-function StateCard({ session, noResumeReason, onRun }: { session: SessionView; noResumeReason: string | undefined; onRun: (action: 'resume' | 'restart') => Promise<void> }) {
+function StateCard({ session, noResumeReason, onRun }: { session: SessionView; noResumeReason: string | undefined; onRun: (action: 'resume' | 'restart', body?: { spendCapUsd: number }) => Promise<void> }) {
   // One start at a time: a double-click sends one request (the ref, before React re-renders), and the buttons say so.
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
+  // At its spend cap a session stays capped (maintainer decision 2027-01-01): Resume only with a cap above its use.
+  const [raise, setRaise] = useState('');
+  const cap = session.spendCap;
+  const capped = cap !== null && cap.usedMicroUsd >= cap.microUsd;
+  // The launcher's rule: plain dollars and cents, e.g. 5 or 2.50.
+  const raised = capped && /^\$?\d+(\.\d{1,2})?$/.test(raise.trim()) ? parseSpendCapUsd(Number(raise.trim().replace('$', ''))) : undefined;
+  const raiseOk = raised !== undefined && cap !== null && raised > cap.usedMicroUsd;
   const start = (action: 'resume' | 'restart') => {
     if (inFlight.current) return;
+    if (action === 'resume' && capped && !raiseOk) return;
     inFlight.current = true;
     setBusy(true);
-    void onRun(action).finally(() => {
+    void onRun(action, action === 'resume' && capped && raised !== undefined ? { spendCapUsd: raised / 1e6 } : undefined).finally(() => {
       inFlight.current = false;
       setBusy(false);
     });
@@ -108,10 +116,29 @@ function StateCard({ session, noResumeReason, onRun }: { session: SessionView; n
           : (noResumeReason ?? "Nothing to resume: the agent hadn't reported a conversation.")}
       </p>
       <div className="actions">
-        {session.resumable && <button type="button" className="primary" disabled={busy} onClick={() => start('resume')}>Resume</button>}
-        <button type="button" className={session.resumable ? undefined : 'primary'} disabled={busy} onClick={() => start('restart')}>Restart fresh</button>
+        {session.resumable && (
+          <button type="button" className="primary" disabled={busy || (capped && !raiseOk)} aria-describedby={capped ? `cap-raise-${session.id}` : undefined} onClick={() => start('resume')}>
+            Resume
+          </button>
+        )}
+        <button type="button" className={session.resumable ? undefined : 'primary'} disabled={busy} onClick={() => start('restart')}>
+          {cap !== null ? 'Restart fresh (the cap counts from $0)' : 'Restart fresh'}
+        </button>
         {!lost && <button type="button" onClick={() => void openLog()} aria-expanded={log !== undefined}>Open full log</button>}
       </div>
+      {capped && session.resumable && cap !== null && (
+        <div className="cap-raise">
+          <label>
+            Raise the spend cap to (US dollars){' '}
+            <input inputMode="decimal" placeholder={(capResumeMinimum(cap.usedMicroUsd) / 1e6).toFixed(2)} value={raise} onChange={(e) => setRaise(e.target.value)} />
+          </label>
+          <p className="note" id={`cap-raise-${session.id}`}>
+            {raiseOk
+              ? `Resume carries on with a cap of ${formatUsd(raised)}; ${formatUsd(cap.usedMicroUsd)} of it is used.`
+              : `It stays capped: Resume is off until the cap is above the ${formatUsd(cap.usedMicroUsd)} it has used. Restart fresh starts a new conversation that counts from $0.`}
+          </p>
+        </div>
+      )}
       {tip !== undefined && <p className="note">Tip from Hangar: {tip}</p>}
       {log !== undefined && (
         <div
@@ -410,8 +437,8 @@ export function App() {
               <StateCard
                 session={current}
                 noResumeReason={agents?.find((a) => a.kind === current.kind)?.noResumeReason}
-                onRun={(action) => run(async () => {
-                  const started = api<{ launchToken?: string }>('POST', `/api/sessions/${current.id}/${action}`, {});
+                onRun={(action, body) => run(async () => {
+                  const started = api<{ launchToken?: string }>('POST', `/api/sessions/${current.id}/${action}`, body ?? {});
                   // A failed start (a second click, a 409) never replaces a token still on its way for this tab.
                   const before = launchedHere.current.get(current.id);
                   launchedHere.current.set(current.id, nextLaunchToken(before, started));

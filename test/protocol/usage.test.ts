@@ -89,6 +89,7 @@ describe('usage cards', () => {
     assert.equal(card(acct('claude')).state, 'no_data');
     assert.match(card(acct('claude')).note, /^No data yet/);
     assert.equal(card(acct('claude', { kind: 'cloud', cloud: 'Bedrock' })).note, 'Bedrock: no plan window, see your AWS console.');
+    assert.equal(card(acct('claude', { kind: 'router', host: 'gw.example' })).title, 'Claude Code · Via router: gw.example');
     assert.equal(card(acct('claude', { kind: 'router', host: 'gw.example' })).note, 'Via router gw.example: usage and limits are in your router.');
     assert.equal(card(acct('opencode')).note, 'Not reported by OpenCode.');
     assert.equal(card(acct('pi')).note, 'Not reported by pi.');
@@ -108,17 +109,70 @@ describe('usage cards', () => {
 });
 
 describe('warning guard', () => {
-  it('once per window and reset period; none for a cloud account; only the spend limit behind a router', () => {
+  it('once per window and period; none for a cloud account; only the spend limit behind a router', () => {
     const report = { windows: [{ key: 'five_hour' as const, usedPercent: 91, resetsAtMs: NOW + 3600_000 }, { key: 'seven_day' as const, usedPercent: 89.9, resetsAtMs: NOW + 86_400_000 }] };
-    const first = windowsToWarn(acct('claude'), report, 90, new Set());
-    assert.deepEqual(first.map((w) => w.window.key), ['five_hour']);
+    const first = windowsToWarn(acct('claude'), report, 90, [], NOW);
+    assert.deepEqual(first.warn.map((w) => w.key), ['five_hour']);
     // The same period reported a few seconds differently: no second warning.
     const again = { windows: [{ ...report.windows[0]!, resetsAtMs: NOW + 3600_000 + 4000 }] };
-    assert.deepEqual(windowsToWarn(acct('claude'), again, 90, new Set(first.map((w) => w.key))), []);
-    // The next period warns again.
-    assert.equal(windowsToWarn(acct('claude'), { windows: [{ ...report.windows[0]!, resetsAtMs: NOW + 6 * 3600_000 }] }, 90, new Set(first.map((w) => w.key))).length, 1);
-    assert.deepEqual(windowsToWarn(acct('claude', { kind: 'cloud', cloud: 'Vertex AI' }), report, 50, new Set()), []);
-    assert.deepEqual(windowsToWarn(acct('claude', { kind: 'router', host: 'gw' }), report, 50, new Set()), []);
+    assert.deepEqual(windowsToWarn(acct('claude'), again, 90, first.warned, NOW + 60_000).warn, []);
+    // The next period warns again, once the window's own length has passed since the last warning.
+    const next = { windows: [{ ...report.windows[0]!, resetsAtMs: NOW + 6 * 3600_000 }] };
+    assert.equal(windowsToWarn(acct('claude'), next, 90, first.warned, NOW + 5 * 3600_000).warn.length, 1);
+    assert.deepEqual(windowsToWarn(acct('claude', { kind: 'cloud', cloud: 'Vertex AI' }), report, 50, [], NOW).warn, []);
+    assert.deepEqual(windowsToWarn(acct('claude', { kind: 'router', host: 'gw' }), report, 50, [], NOW).warn, []);
+  });
+
+  /** Reports every `stepMs` from NOW, counting warnings. */
+  const run = (reports: { usedPercent: number; resetsAtMs: number | null; windowMinutes?: number; key?: 'five_hour' | 'primary' }[], stepMs: number, warned: string[] = []) => {
+    let count = 0;
+    reports.forEach((r, i) => {
+      const out = windowsToWarn(acct(r.key === 'primary' ? 'codex' : 'claude'), { windows: [{ key: r.key ?? 'five_hour', usedPercent: r.usedPercent, resetsAtMs: r.resetsAtMs, ...(r.windowMinutes !== undefined && { windowMinutes: r.windowMinutes }) }] }, 90, warned, NOW + i * stepMs);
+      count += out.warn.length;
+      warned = out.warned;
+    });
+    return { count, warned };
+  };
+
+  it('a reset time that drifts from report to report is still one period: 50 drifting resets, one warning', () => {
+    const drift = run(Array.from({ length: 50 }, (_, i) => ({ usedPercent: 92, resetsAtMs: NOW + 3600_000 + i * 600_000 })), 60_000);
+    assert.equal(drift.count, 1);
+    // A real reset (the window starts again low, then climbs) warns again, once the window's length has passed.
+    const later = NOW + 5 * 3600_000;
+    let r = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 3, resetsAtMs: later + 5 * 3600_000 }] }, 90, drift.warned, later);
+    assert.deepEqual(r.warn, []);
+    r = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 95, resetsAtMs: later + 5 * 3600_000 }] }, 90, r.warned, later + 60_000);
+    assert.equal(r.warn.length, 1);
+    const weekly = windowsToWarn(acct('codex'), { windows: [{ key: 'secondary', usedPercent: 95, resetsAtMs: NOW + 6 * 86_400_000, windowMinutes: 10_080 }] }, 90, [], NOW);
+    assert.equal(windowsToWarn(acct('codex'), { windows: [{ key: 'secondary', usedPercent: 96, resetsAtMs: NOW + 7 * 86_400_000, windowMinutes: 10_080 }] }, 90, weekly.warned, NOW + 86_400_000).warn.length, 0, 'a day of drift in a week');
+    assert.equal(windowsToWarn(acct('codex'), { windows: [{ key: 'secondary', usedPercent: 96, resetsAtMs: NOW + 13 * 86_400_000, windowMinutes: 10_080 }] }, 90, weekly.warned, NOW + 6 * 86_400_000 + 60_000).warn.length, 1);
+  });
+
+  it('resets that alternate, a missing reset, or a tiny window still give one warning per window length', () => {
+    // Alternating by exactly half a window (2.5 h), every minute for 4 h, all before the old reset.
+    assert.equal(run(Array.from({ length: 240 }, (_, i) => ({ usedPercent: 95, resetsAtMs: NOW + 5 * 3600_000 + (i % 2) * 9000_000 })), 60_000).count, 1);
+    // A reset time and none, alternating, before that reset.
+    assert.equal(run(Array.from({ length: 240 }, (_, i) => ({ usedPercent: 95, resetsAtMs: i % 2 === 0 ? NOW + 5 * 3600_000 : null })), 60_000).count, 1);
+    // A 1-minute window whose reset moves on every 30 s: at most once an hour.
+    // (Its stored reset stays ahead of the clock: a reset that really passes is the case below.)
+    const tiny = run(Array.from({ length: 240 }, (_, i) => ({ key: 'primary' as const, usedPercent: 95, resetsAtMs: NOW + 60_000 + i * 30_000, windowMinutes: 1 })), 30_000);
+    assert.equal(tiny.count, 2, '2 h of reports: twice');
+    // Below the threshold and back, over and over: still at most once per window length.
+    assert.equal(run(Array.from({ length: 240 }, (_, i) => ({ usedPercent: i % 2 === 0 ? 95 : 10, resetsAtMs: NOW + 5 * 3600_000 })), 60_000).count, 1);
+  });
+
+  it('a real reset (the clock passed the stored reset) warns again at once, whatever the rate limit', () => {
+    const resets = NOW + 3600_000;
+    const first = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 92, resetsAtMs: resets }] }, 90, [], NOW);
+    assert.equal(first.warn.length, 1);
+    // Still before the reset, a report with a new reset 5 h on: the rate limit holds.
+    assert.equal(windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 92, resetsAtMs: resets + 5 * 3600_000 }] }, 90, first.warned, resets - 60_000).warn.length, 0);
+    // After it: the old window ended, so 92% of the new one is a new item.
+    const after = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 92, resetsAtMs: resets + 5 * 3600_000 }] }, 90, first.warned, resets + 60_000);
+    assert.equal(after.warn.length, 1);
+    assert.equal(windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 93, resetsAtMs: resets + 5 * 3600_000 }] }, 90, after.warned, resets + 120_000).warn.length, 0, 'then once for the new period');
+    // A reporter whose resets are always just past still can't warn more than every 10 minutes.
+    assert.ok(run(Array.from({ length: 120 }, (_, i) => ({ usedPercent: 95, resetsAtMs: NOW + i * 60_000 + 1000 })), 60_000).count <= 12);
   });
 });
 
@@ -134,7 +188,7 @@ describe('prefs and the stored file', () => {
 
   it('usage.json read back: broken parts dropped, values clamped, keys recomputed', () => {
     const file = sanitizeUsageFile({ prefs: { codexPlanLimits: true, warnPercent: 7 }, accounts: [
-      { account: { key: 'forged', agent: 'claude', configDir: '/c', defaultDir: false, provider: { kind: 'router', host: 'gw.example' } }, report: { windows: [{ key: 'five_hour', usedPercent: 5000, resetsAtMs: 1 }, { key: 'bogus' }] }, warned: ['five_hour@123', 'x'.repeat(99)] },
+      { account: { key: 'forged', agent: 'claude', configDir: '/c', defaultDir: false, provider: { kind: 'router', host: 'gw.example' } }, report: { windows: [{ key: 'five_hour', usedPercent: 5000, resetsAtMs: 1 }, { key: 'bogus' }] }, warned: ['five_hour~123', 'five_hour@123', 'x'.repeat(99)] },
       { account: { agent: 'codex', configDir: '/d', defaultDir: true, provider: { kind: 'router', host: 'https://x/y' } } },
       'junk',
     ] });
@@ -142,6 +196,6 @@ describe('prefs and the stored file', () => {
     assert.equal(file.accounts.length, 1);
     assert.equal(file.accounts[0]!.account.key, accountKey('claude', '/c', { kind: 'router', host: 'gw.example' }));
     assert.deepEqual(file.accounts[0]!.report, { windows: [{ key: 'five_hour', usedPercent: 1000, resetsAtMs: 1 }] });
-    assert.deepEqual(file.accounts[0]!.warned, ['five_hour@123']);
+    assert.deepEqual(file.accounts[0]!.warned, ['five_hour~123']);
   });
 });
