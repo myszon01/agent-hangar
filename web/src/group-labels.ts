@@ -43,6 +43,7 @@ const TALLY_ICON: Record<Tally, string> = { 'needs-you': '◆', error: '✕', ru
 /**
  * A group's summary in the forms the sidebar picks from as it narrows, never cut mid-word: in words, as icons
  * with counts ("✓4 ○1"), then the most urgent count alone. The first is also the accessible text.
+ * Hidden sessions count like the others (one that needs you still does), and the words say how many are hidden.
  */
 export function groupSummaryForms(sessions: readonly SessionView[]): string[] {
   if (sessions.length === 0) return ['empty'];
@@ -50,7 +51,8 @@ export function groupSummaryForms(sessions: readonly SessionView[]): string[] {
   for (const s of sessions) counts.set(tallyOf(s), (counts.get(tallyOf(s)) ?? 0) + 1);
   const present = TALLY_ORDER.filter((t) => counts.has(t));
   const icons = present.map((t) => `${TALLY_ICON[t]}${counts.get(t)}`);
-  return [groupSummary(sessions), icons.join(' '), icons[0]!];
+  const hidden = sessions.filter((s) => s.hidden).length;
+  return [`${groupSummary(sessions)}${hidden > 0 ? ` (${hidden} hidden)` : ''}`, icons.join(' '), icons[0]!];
 }
 
 const SHORT_STATUS: Record<string, string> = { '✓ Ready for review': '✓ Review', '? Status unknown': '? Unknown' };

@@ -4,9 +4,9 @@
  * request or undefined; unknown keys are refused rather than ignored, so a typo is an error, not a no-op.
  */
 
-import { cleanLabel, isRecord } from './json.ts';
+import { isRecord } from './json.ts';
 import { isGroupId, isSessionId } from './ids.ts';
-import { isBucketId } from './groups.ts';
+import { checkSessionName, isBucketId } from './groups.ts';
 import { parseSpendCapUsd, type SpendFigure } from './spend.ts';
 import { SESSION_LIMITS, isAgentKind, isModelName, isSessionColour, type AgentKind, type SessionColour } from './session.ts';
 
@@ -56,9 +56,10 @@ export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
   if (!isAgentKind(kind) || !isPlausiblePath(cwd)) return undefined;
   const request: LaunchRequest = { kind, cwd, cols: TERMINAL_SIZE.defaultCols, rows: TERMINAL_SIZE.defaultRows };
   if (name !== undefined) {
-    const clean = cleanLabel(name, SESSION_LIMITS.maxNameChars);
-    if (clean === undefined) return undefined;
-    request.name = clean;
+    // The sidebar's name rules (groups.ts checkDisplayName); the coordinator says which one failed.
+    const check = checkSessionName(name);
+    if (!check.ok) return undefined;
+    request.name = check.name;
   }
   if (groupId !== undefined) {
     if (!isGroupId(groupId) && !isBucketId(groupId)) return undefined;
@@ -98,9 +99,9 @@ export function parseSessionPatch(body: unknown): SessionPatch | undefined {
   if (!isRecord(body) || Object.keys(body).length === 0 || !onlyKeys(body, ['name', 'colour', 'groupId', 'hidden'])) return undefined;
   const patch: SessionPatch = {};
   if ('name' in body) {
-    const clean = cleanLabel(body.name, SESSION_LIMITS.maxNameChars);
-    if (clean === undefined) return undefined;
-    patch.name = clean;
+    const check = checkSessionName(body.name);
+    if (!check.ok) return undefined;
+    patch.name = check.name;
   }
   if ('colour' in body) {
     if (body.colour !== null && !isSessionColour(body.colour)) return undefined;

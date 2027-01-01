@@ -80,7 +80,7 @@ interface Harness {
   close: () => Promise<void>;
 }
 
-async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; log?: (line: string) => void; adapters?: AgentAdapters; agentEnv?: NodeJS.ProcessEnv } = {}): Promise<Harness> {
+async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; capStopWaitMs?: number; log?: (line: string) => void; adapters?: AgentAdapters; agentEnv?: NodeJS.ProcessEnv } = {}): Promise<Harness> {
   const fake = fakeAdapters();
   const control = fake.control;
   const adapters = options.adapters ?? fake.adapters;
@@ -93,6 +93,7 @@ async function harness(paths: Paths = fresh(), options: { version?: string; wrap
     adapters,
     ...(options.agentEnv !== undefined && { agentEnv: options.agentEnv }),
     ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),
+    ...(options.capStopWaitMs !== undefined && { capStopWaitMs: options.capStopWaitMs }),
     // Every host a test connects to is killed at the end, even one connected before this function returns.
     hostConnector: async (o) => {
       const host = await connect(o);
@@ -1749,10 +1750,11 @@ describe('sessions: the spend cap', () => {
       assert.equal(view().spendCap?.reached, true, 'at the end of the turn that passed it');
       await eventually(() => view().status === 'exited');
       assert.equal(view().stoppedByHangar, true);
-      const review = ((await h.api('GET', '/api/inbox')).body as unknown as { review: { sessionId: string; title: string; detail?: { text?: string } }[] }).review.filter((i) => i.sessionId === s.id);
+      const review = ((await h.api('GET', '/api/inbox')).body as unknown as { review: { sessionId: string; title: string; detail?: { text?: string }; fromHangar?: boolean }[] }).review.filter((i) => i.sessionId === s.id);
       assert.equal(review.length, 1);
       assert.equal(review[0]!.title, 'Stopped at its spend cap: $1.02 of $1.00, as reported by Claude Code');
       assert.match(review[0]!.detail?.text ?? '', /may have gone over by up to one turn/);
+      assert.equal((review[0] as { fromHangar?: boolean }).fromHangar, true, 'its text is Hangar\'s, not the agent\'s');
 
       // Resume after the cap: a new budget from $1.02.
       await resume();
@@ -1770,6 +1772,42 @@ describe('sessions: the spend cap', () => {
       await eventually(() => view().status === 'exited');
       assert.equal(view().spend?.microUsd, 2_020_000);
       assert.deepEqual(h.coordinator.sessions.record(s.id)?.spendCap, { microUsd: 1_000_000, basisMicroUsd: 1_020_000, reached: true });
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+describe('sessions: a stop at the spend cap that fails', () => {
+  it('says it couldn\'t stop it, not that it stopped, and checks the cap again at the next report', { skip: process.platform === 'win32' && 'POSIX signals' }, async () => {
+    const h = await harness(fresh(), { capStopWaitMs: 300 });
+    try {
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, spendCapUsd: 1 }));
+      await eventually(() => startedFiles(h.paths, s.id).length === 1);
+      const token = (startedFiles(h.paths, s.id)[0] as unknown as { hookToken: string }).hookToken;
+      const report = (spendUsd: number) => h.coordinator.sessions.hook(s.id, token, { v: 1, agent: 'claude', event: 'spend', payload: { spendUsd } });
+      const view = () => h.coordinator.sessions.view(s.id);
+      const hostId = h.coordinator.sessions.record(s.id)!.hostTarget!.hostId;
+      h.coordinator.hosts.current!.client.write(hostId, 'stubborn\r');
+      const dir = path.join(h.paths.state, 'sessions', s.id);
+      await eventually(() => {
+        const log = readdirSync(dir).find((f) => f.startsWith('input-'));
+        return log !== undefined && readFileSync(path.join(dir, log), 'utf8').includes('stubborn');
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      report(1.2);
+      const items = async () => {
+        const body = (await h.api('GET', '/api/inbox')).body as unknown as { inbox: { sessionId: string; kind: string; title: string; fromHangar?: boolean }[]; review: { sessionId: string; kind: string; title: string; fromHangar?: boolean }[] };
+        return [...body.inbox, ...body.review].filter((i) => i.sessionId === s.id);
+      };
+      await eventually(async () => (await items()).some((i) => i.title.startsWith("Couldn't stop it at its spend cap")));
+      const all = await items();
+      const failed = all.find((i) => i.title.startsWith("Couldn't stop it"))!;
+      assert.equal(failed.title, "Couldn't stop it at its spend cap ($1.20 of $1.00, as reported by Claude Code): the agent did not exit in time");
+      assert.equal(failed.fromHangar, true);
+      assert.equal(all.some((i) => i.title.startsWith('Stopped at its spend cap')), false, 'never says Stopped');
+      assert.equal(view().status, 'running', 'it is still running');
+      assert.equal(view().spendCap?.reached, false, 'so the next report checks the cap again');
     } finally {
       await h.close();
     }

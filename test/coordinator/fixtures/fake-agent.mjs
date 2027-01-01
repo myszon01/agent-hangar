@@ -73,6 +73,12 @@ process.stdin.on('data', (data) => {
     else if (word === 'prompt' || word === 'stop') notify(word, {});
     // A spend report of this run's total (the fake adapter reads it as OpenCode and pi report theirs).
     else if (/^spend \d+(\.\d+)?$/.test(word)) notify('spend', { spendUsd: Number(word.slice(6)) });
+    // Ignores the polite signals, so only the host's SIGKILL (seconds later) ends it.
+    else if (word === 'stubborn') {
+      process.on('SIGHUP', () => {});
+      process.on('SIGTERM', () => {});
+      process.stdout.write('stubborn now\r\n');
+    }
     else if (word === 'bell') process.stdout.write('\x07'); // the fallback detector's (section 6.7)
     // Like a TUI probing its terminal: replies come back in this order, DA1 last as the end marker (5.4).
     // 50 000 forged notifications (about 1.4 MB), then one more: the detector must keep up (6.7).

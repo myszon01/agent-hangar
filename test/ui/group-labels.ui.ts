@@ -19,6 +19,9 @@ describe('sidebar labels', () => {
     assert.equal(groupSummary([s('running', 'running'), s('running', 'needs-you'), s('running', 'running'), s('exited', 'idle')]), '◆ 1 need you · 2 working · 1 ended');
     assert.deepEqual(groupSummaryForms([s('exited', 'review'), s('exited', 'review'), s('running', 'idle')]), ['✓ 2 to review · 1 idle', '✓2 ○1', '✓2']);
     assert.deepEqual(groupSummaryForms([]), ['empty']);
+    // A hidden session that needs you still counts, and the words say it is hidden.
+    const hiddenWaiting = { ...s('running', 'needs-you'), hidden: true } as SessionView;
+    assert.deepEqual(groupSummaryForms([hiddenWaiting, s('running', 'running')]), ['◆ 1 need you · 1 working (1 hidden)', '◆1 ◌1', '◆1']);
   });
 
   it('a status has a shorter form and an icon, never a cut word', () => {

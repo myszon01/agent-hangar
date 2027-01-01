@@ -47,6 +47,7 @@ import { isInboxItemId } from '../protocol/ids.ts';
 import { FULL_LOG_BYTES, SessionError, type SessionManager } from './sessions.ts';
 import { SESSION_ERRORS, parseLaunchRequest, parseSessionPatch, sessionIdFromPath } from '../protocol/api.ts';
 import { parseGitCheckRequest } from '../protocol/git.ts';
+import { checkSessionName } from '../protocol/groups.ts';
 import { SPEND_CAP_LIMITS, parseSpendCapUsd } from '../protocol/spend.ts';
 import { revisionTag } from '../protocol/groups.ts';
 
@@ -354,6 +355,9 @@ export class CoordinatorServer {
         if (request === undefined) {
           const model = isRecord(body) ? body['model'] : undefined;
           if (model !== undefined && model !== '' && !isModelName(model)) throw new HttpError(400, 'bad_request', `Model: ${MODEL_RULE}`);
+          const name = isRecord(body) ? body['name'] : undefined;
+          const nameCheck = name === undefined ? undefined : checkSessionName(name);
+          if (nameCheck !== undefined && !nameCheck.ok) throw new HttpError(400, 'bad_request', `Name: ${nameCheck.error}`);
           const cap = isRecord(body) ? body['spendCapUsd'] : undefined;
           if (cap !== undefined && parseSpendCapUsd(cap) === undefined) {
             throw new HttpError(400, 'bad_request', `Spend cap: a number of dollars from ${SPEND_CAP_LIMITS.minUsd} to ${SPEND_CAP_LIMITS.maxUsd}`);
@@ -382,7 +386,10 @@ export class CoordinatorServer {
           return sendJson(res, 200, { removed: id });
         }
         if (method !== 'PATCH') throw notFound();
-        const patch = parseSessionPatch(await readJsonBody(req));
+        const patchBody = await readJsonBody(req);
+        const patch = parseSessionPatch(patchBody);
+        const renamed = isRecord(patchBody) && 'name' in patchBody ? checkSessionName(patchBody['name']) : undefined;
+        if (patch === undefined && renamed !== undefined && !renamed.ok) throw new HttpError(400, 'bad_request', `Name: ${renamed.error}`);
         if (patch === undefined) throw new HttpError(400, 'bad_request', 'expected one or more of {name, colour, groupId, hidden}');
         return sendJson(res, 200, { session: sessions.patch(id, patch) });
       }

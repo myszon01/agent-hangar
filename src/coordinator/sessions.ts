@@ -19,7 +19,7 @@ import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } fro
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LaunchRefusedError, type AgentAdapter, type AgentAdapters, type LaunchSpec } from '../agents/adapter.ts';
-import { CAP_STOP_TEXT, capReached, capStopTitle, formatUsd } from '../protocol/spend.ts';
+import { CAP_STOP_FAILED_TEXT, CAP_STOP_TEXT, capReached, capStopFailedTitle, capStopTitle, formatUsd } from '../protocol/spend.ts';
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
 import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
@@ -30,13 +30,22 @@ import { makeId } from '../protocol/ids.ts';
 import { defaultSessionName, projectSessionView, type ConversationRef, type SessionRecord, type SessionView } from '../protocol/session.ts';
 import { STORAGE_LIMITS, fitSessionRecords, loadGroupsFile, loadSessionsFile, serializeStoredFile, type LoadResult } from '../protocol/storage.ts';
 import type { HookTokens } from './auth.ts';
-import { checkGit } from './git-check.ts';
+import { GIT_SAFE_OPTIONS, checkGit, gitEnv, resolveGit } from './git-check.ts';
 import type { GitCheck } from '../protocol/git.ts';
 import type { EventLog } from './events.ts';
 import type { FallbackSignal } from './fallback.ts';
 import type { InboxManager } from './inbox.ts';
 import type { HookIngress } from '../protocol/events.ts';
+import type { AttentionSignal } from '../protocol/inbox.ts';
 import { CURRENT_HOST_MAJOR, HostUnavailableError, recordRef, type ConnectedHost, type HostLink } from './hosts.ts';
+
+/** An adapter's signal as the inbox gets it: never marked as Hangar's own. */
+function withoutHangarMark(signal: AttentionSignal): AttentionSignal {
+  if (!('fromHangar' in signal)) return signal;
+  const rest = { ...signal };
+  delete rest.fromHangar;
+  return rest;
+}
 
 export class SessionError extends Error {
   override name = 'SessionError';
@@ -77,6 +86,8 @@ export interface SessionManagerOptions {
   now?: () => number;
   /** The repository's git common dir for a canonical cwd; undefined outside a repository. */
   gitCommonDir?: (cwd: string) => Promise<string | undefined>;
+  /** How long a stop at the spend cap waits for the agent to exit before saying it couldn't stop it. */
+  capStopWaitMs?: number;
   /** The launcher's git check (git-check.ts), replaceable in tests. */
   gitCheck?: typeof checkGit;
 }
@@ -93,8 +104,12 @@ const FULL_LOG_FILE = 'full-log.json';
 const FULL_LOG_FILE_MAX_BYTES = Math.ceil((FULL_LOG_BYTES * 4) / 3) + 4096;
 
 export function gitCommonDir(cwd: string): Promise<string | undefined> {
+  // git from PATH's absolute entries only (never the folder, which Windows would search first), with the git
+  // check's environment (git-check.ts): no inherited GIT_*, no fetch.
+  const git = resolveGit(process.env);
+  if (git === undefined) return Promise.resolve(undefined);
   return new Promise((resolve) => {
-    execFile('git', ['-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 3000, windowsHide: true }, (error, stdout) => {
+    execFile(git, [...GIT_SAFE_OPTIONS, '-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 3000, windowsHide: true, env: gitEnv(process.env) }, (error, stdout) => {
       const dir = String(stdout).trim();
       if (error !== null || dir === '') return resolve(undefined);
       try {
@@ -544,27 +559,48 @@ export class SessionManager {
         this.#o.events.publish('session.updated', { session: this.#view(record) });
       }
     }
-    this.#o.inbox.apply(id, result.signals);
+    // Only Hangar's own items are marked as Hangar's: an adapter's signal never carries the mark.
+    this.#o.inbox.apply(id, result.signals.map(withoutHangarMark));
     this.#checkCap(record, adapter);
     return true;
   }
 
   /**
    * At the cap (checked when spend arrives, at the end of a turn, so it may overshoot by one turn): the session
-   * is stopped, resumable, and its review item says why. Only once per budget; a failed stop is logged and the
-   * item still says the cap was reached.
+   * is stopped, resumable. Once its exit is confirmed, its review item says why ("Stopped at its spend cap").
+   * A stop that fails, or an agent that doesn't exit in time, raises an error item saying so instead, and the
+   * cap is checked again at the next report, so it keeps being enforced.
    */
   #checkCap(record: SessionRecord, adapter: AgentAdapter | undefined): void {
     const cap = record.spendCap;
     if (cap === undefined || cap.reached === true || adapter?.spend.cap !== true) return;
     if (record.status !== 'running' || !capReached(cap, record.spend?.microUsd ?? 0)) return;
+    const id = record.id;
+    const spent = record.spend?.microUsd ?? 0;
+    // Marked at once, so a second report while it stops doesn't stop it twice.
     record.spendCap = { ...cap, reached: true };
     this.#persistSessions();
-    this.#o.log(`session ${record.id}: stopped at its spend cap of ${formatUsd(cap.microUsd)}`);
-    // A finished turn's item, with the reason: it replaces the turn's own, and a Resume accepts it.
-    this.#o.inbox.apply(record.id, [{ type: 'turn-finished', title: capStopTitle(cap, record.spend?.microUsd ?? 0, adapter.label), text: CAP_STOP_TEXT }]);
     this.#o.events.publish('session.updated', { session: this.#view(record) });
-    this.stop(record.id).catch((error: unknown) => this.#o.log(`session ${record.id}: could not stop it at its spend cap: ${error instanceof Error ? error.message : String(error)}`));
+    void (async () => {
+      try {
+        await this.stop(id);
+        if (!(await this.#waitForExit(id, this.#o.capStopWaitMs ?? 15_000))) throw new Error('the agent did not exit in time');
+        this.#o.log(`session ${id}: stopped at its spend cap of ${formatUsd(cap.microUsd)}`);
+        // A finished turn's item, with the reason: it replaces the turn's own, and a Resume accepts it.
+        this.#o.inbox.apply(id, [{ type: 'turn-finished', title: capStopTitle(cap, spent, adapter.label), text: CAP_STOP_TEXT, fromHangar: true }]);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        this.#o.log(`session ${id}: could not stop it at its spend cap: ${reason}`);
+        const current = this.#records.get(id);
+        if (current?.spendCap !== undefined && current.status === 'running') {
+          // Still running: not reached as far as the cap goes, so the next report tries again.
+          current.spendCap = { microUsd: current.spendCap.microUsd, basisMicroUsd: current.spendCap.basisMicroUsd };
+          this.#persistSessions();
+          this.#o.events.publish('session.updated', { session: this.#view(current) });
+        }
+        if (current !== undefined) this.#o.inbox.apply(id, [{ type: 'error', title: capStopFailedTitle(cap, spent, adapter.label, reason), text: CAP_STOP_FAILED_TEXT, fromHangar: true }]);
+      }
+    })();
   }
 
   /** Selecting a session (or Done) accepts its Ready-for-review item. */

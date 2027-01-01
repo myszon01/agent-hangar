@@ -5,7 +5,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { gitCheckText, type GitCheck } from '../../src/protocol/git.ts';
-import { CAP_NOTE, SPEND_CAP_LIMITS, capText, parseSpendCapUsd, spendText } from '../../src/protocol/spend.ts';
+import { CAP_NOTE, SPEND_CAP_LIMITS, capEndedText, capText, parseSpendCapUsd, spendText } from '../../src/protocol/spend.ts';
 import { nextLaunchToken } from './launch-token.ts';
 import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { AgentInfo } from '../../src/protocol/api.ts';
@@ -77,7 +77,9 @@ function StateCard({ session, noResumeReason, onRun }: { session: SessionView; n
   const [log, setLog] = useState<{ text: string; bytes: number; fromStart: boolean; limitBytes: number } | null | 'loading'>();
   const crashed = session.status === 'crashed';
   const lost = session.status === 'lost';
-  const title = crashed ? `✕ The agent stopped unexpectedly${exitText(session)}` : lost ? 'Hangar lost this session' : `This session has ended${exitText(session)}`;
+  // A stop at the spend cap says so, not just "stopped from Hangar" (its signal is Hangar's own).
+  const atCap = !crashed && !lost && session.stoppedByHangar && session.spendCap?.reached === true ? session.spendCap : undefined;
+  const title = crashed ? `✕ The agent stopped unexpectedly${exitText(session)}` : lost ? 'Hangar lost this session' : atCap !== undefined ? `■ ${capEndedText(atCap)}` : `This session has ended${exitText(session)}`;
   const tip = crashed ? crashTip(session) : undefined;
   const openLog = async () => {
     setLog('loading');
@@ -409,7 +411,7 @@ export function App() {
                 })}
               />
             )}
-            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} claimLaunch={() => {
+            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} endedReason={current.stoppedByHangar && current.spendCap?.reached === true ? capEndedText(current.spendCap) : undefined} claimLaunch={() => {
               const token = launchedHere.current.get(current.id);
               launchedHere.current.delete(current.id);
               return token;
@@ -445,7 +447,7 @@ function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView
             {item.detail?.text !== undefined && item.detail.text !== item.title && (
               // The agent's own words (e.g. Codex's last message), shown as text, never as markup.
               <span className="item-detail">
-                <span className="item-detail-label">{item.kind === 'review' ? 'Agent\'s last message: ' : 'From the agent: '}</span>
+                <span className="item-detail-label">{item.fromHangar === true ? 'Hangar: ' : item.kind === 'review' ? 'Agent\'s last message: ' : 'From the agent: '}</span>
                 {item.detail.text}
                 {item.detail.truncated === true && '…'}
               </span>

@@ -327,7 +327,14 @@ POST /api/sessions {kind, cwd, name?, groupId? | newGroup?, model?, spendCapUsd?
 the launcher says whether it has uncommitted work ("Git: 2 changed files and 1 untracked file not committed yet"),
 isn't a repository, or isn't there. It is a note, never a gate. It runs `git status --porcelain=v1 -z` in the
 canonical folder, read-only and without running anything the repository configures:
-- argument arrays, no shell; one 2 s deadline for both git commands, then they are killed (SIGKILL);
+- argument arrays, no shell; git's absolute path from PATH's absolute entries (`.exe` only on Windows), so never
+  a `git` in the folder being checked, which Windows would search first (the launch's `rev-parse` uses the same);
+- one 2 s deadline for both git commands, then the whole process group is killed (SIGKILL; the process tree with
+  `taskkill /T /F` on Windows), so nothing git started outlives it;
+- no fetch and no transport: `GIT_NO_LAZY_FETCH=1` (git 2.44+) and `GIT_ALLOW_PROTOCOL=none` (every version), plus
+  `-c protocol.allow=never`, `-c core.sshCommand=false` and an empty `core.askPass`. In a partial clone, status
+  would otherwise fetch a missing blob (for `* text=auto` or `core.autocrlf`) through the repository's
+  `remote.<name>.uploadpack` or `core.sshCommand`, a program it names. Each of the two variables alone stops it;
 - `GIT_OPTIONAL_LOCKS=0`, so status doesn't refresh or rewrite the index;
 - `-c core.fsmonitor=false` (otherwise a program the repository names);
 - every filter driver in the config git would read (`git config --get-regexp ^filter\.`, which runs nothing) gets
@@ -352,7 +359,13 @@ and what the adapter adds. Request bodies are parsed in `src/protocol/api.ts`.
 Wording follows the UX review:
 
 - **Hide** (`PATCH {hidden: true}`): dashboard-only; the session keeps running and its inbox items still show.
-  The sidebar then offers "Show N hidden sessions", which lists them dimmed, each with **Show in sidebar**.
+  The sidebar then offers "Show N hidden sessions", which lists them dimmed, each with **Show in sidebar**. A hidden
+  session still counts in its group's summary ("◆ 1 need you · 1 working (1 hidden)"), so one that needs you is
+  never out of sight.
+
+Session names (launch and rename) follow the sidebar's name rules (`checkDisplayName` in `groups.ts`, shared with
+group names): normalised, at most 80 characters, nothing invisible or direction-changing outside emoji.
+Duplicates are allowed, unlike group names.
 
 Each session row's **⋯** menu has Rename…, Colour…, the group moves, Hide from sidebar (or Show in sidebar) and
 Close & remove…, which asks on its own page, "Keep it" first (a running session is stopped, then removed).
@@ -1257,9 +1270,13 @@ ready for when one does); `none` for Codex, which is never shown in dollars: a f
 `spend.cap` (OpenCode and pi). For Claude Code and Codex the launcher's field is disabled and gives the adapter's
 reason, and the API refuses one (`launch_refused`). The launcher says it "may overshoot by one turn" and is "a
 convenience, not a security control". Checked when spend arrives, at the end of a turn: once the spend counted
-against the cap reaches it, the coordinator stops the session (resumable, like a Stop) and the turn's review item
-is replaced by one saying "Stopped at its spend cap: $2.75 of $2.50, as reported by pi", which says it may have
-gone over by up to one turn.
+against the cap reaches it, the coordinator stops the session (resumable, like a Stop). Once the exit is
+confirmed, the turn's review item is replaced by one saying "Stopped at its spend cap: $2.75 of $2.50, as reported
+by pi", whose text (that it may have gone over by up to one turn) is labelled "Hangar:", not as the agent's
+(`fromHangar` on the item; an adapter's signal never carries it). The state card and the terminal's strip say
+"Stopped at its spend cap ($2.75 of $2.50)". If the stop fails or the agent doesn't exit within 15 s, an error
+item says "Couldn't stop it at its spend cap (…): <reason>", nothing says it stopped, and the cap is checked again
+at the next report.
 
 **The resume basis**: the cap counts spend since its basis (`spendCap.basisMicroUsd`), 0 at launch. A Resume (or
 Restart fresh) *after a stop at the cap* is the person allowing another cap's worth: the basis becomes the spend

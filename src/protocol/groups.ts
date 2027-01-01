@@ -8,7 +8,7 @@
 
 import { isRecord } from './json.ts';
 import { isGroupId } from './ids.ts';
-import { isSessionColour, type SessionColour } from './session.ts';
+import { SESSION_LIMITS, isSessionColour, type SessionColour } from './session.ts';
 
 export const GROUP_LIMITS = { maxGroups: 100, maxNameChars: 60 } as const;
 
@@ -348,21 +348,37 @@ export type GroupNameCheck = { ok: true; name: string } | { ok: false; error: st
  * characters `refusedMask` refuses; and unique among `others` by groupNameKey (case and invisible differences ignored).
  */
 export function checkGroupName(raw: unknown, others: readonly { name: string }[] = []): GroupNameCheck {
-  if (typeof raw !== 'string') return { ok: false, error: 'A group needs a name.' };
-  const tooLong = { ok: false, error: `At most ${GROUP_LIMITS.maxNameChars} characters.` } as const;
+  const check = checkDisplayName(raw, GROUP_LIMITS.maxNameChars, 'A group needs a name.');
+  if (!check.ok) return check;
+  const key = groupNameKey(check.name);
+  if (others.some((g) => groupNameKey(g.name) === key)) return { ok: false, error: 'Another group has this name.' };
+  return check;
+}
+
+/**
+ * The character rules of a name people read in the sidebar, for groups and sessions alike: normalised (NFC,
+ * collapsed spaces), at most `maxChars` code points, nothing invisible or format-changing outside emoji (the
+ * mask above), and something visible left. Uniqueness is the caller's (groups need it; sessions don't).
+ */
+export function checkDisplayName(raw: unknown, maxChars: number, emptyError: string): GroupNameCheck {
+  if (typeof raw !== 'string') return { ok: false, error: emptyError };
+  const tooLong = { ok: false, error: `At most ${maxChars} characters.` } as const;
   // Lengths first, so no scan below ever runs on more than a name's worth of text.
-  if (raw.length > MAX_RAW_UNITS) return tooLong;
+  if (raw.length > Math.max(MAX_RAW_UNITS, maxChars * 10)) return tooLong;
   // Line breaks and tabs are refused before spaces are collapsed, so they never quietly become a space.
   if (/[\p{Cc}\u2028\u2029]/u.test(raw)) return { ok: false, error: REFUSED };
   const name = normalGroupName(raw);
-  if (name === '') return { ok: false, error: 'A group needs a name.' };
+  if (name === '') return { ok: false, error: emptyError };
   const chars = [...name];
-  if (chars.length > GROUP_LIMITS.maxNameChars) return tooLong;
+  if (chars.length > maxChars) return tooLong;
   if (refusedMask(chars).includes(true)) return { ok: false, error: REFUSED };
-  const key = groupNameKey(name);
-  if (key === '') return { ok: false, error: REFUSED };
-  if (others.some((g) => groupNameKey(g.name) === key)) return { ok: false, error: 'Another group has this name.' };
+  if (groupNameKey(name) === '') return { ok: false, error: REFUSED };
   return { ok: true, name };
+}
+
+/** A session's name (the launcher's Name, a rename): the display-name rules, 80 characters, duplicates allowed. */
+export function checkSessionName(raw: unknown): GroupNameCheck {
+  return checkDisplayName(raw, SESSION_LIMITS.maxNameChars, 'A session needs a name.');
 }
 
 /** Why a group name can't be used, or undefined when it can (checkGroupName against the model's other groups). */

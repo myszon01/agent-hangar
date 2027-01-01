@@ -9,7 +9,7 @@ import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
-import { checkGit, gitEnv } from '../../src/coordinator/git-check.ts';
+import { checkGit, gitEnv, resolveGit } from '../../src/coordinator/git-check.ts';
 import { countPorcelain, filterDriverNames, gitCheckText, parseGitCheckRequest } from '../../src/protocol/git.ts';
 
 const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'ah-git-')));
@@ -112,6 +112,68 @@ describe('git check against git', { skip: !hasGit && 'git is not installed' }, (
     rmSync(path.join(dir, 'FSMONITOR_RAN'));
     await checkGit(dir);
     assert.equal(existsSync(path.join(dir, 'FSMONITOR_RAN')), false);
+  });
+
+  it('fetches nothing in a partial clone, so no upload-pack or ssh command the repository names runs', { skip: process.platform === 'win32' && 'a shell script stands in for upload-pack' }, async () => {
+    // A server whose .gitattributes says `* text=auto`: a status in a blobless clone of it, with .gitattributes
+    // only in the index, reads the attributes blob it doesn't have, and git would fetch it lazily.
+    const srv = repo();
+    writeFileSync(path.join(srv, '.gitattributes'), '* text=auto\n');
+    writeFileSync(path.join(srv, 't.txt'), 'hi\n');
+    git(srv, 'add', '-A');
+    git(srv, 'commit', '-qm', 'attributes');
+    git(srv, 'config', 'uploadpack.allowFilter', 'true');
+    git(srv, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+    const clone = path.join(root, `partial${n++}`);
+    // The test's own setup may use file:// (the check's guards would refuse it).
+    const setup = { ...env, GIT_ALLOW_PROTOCOL: 'file', GIT_NO_LAZY_FETCH: '0' };
+    execFileSync('git', ['clone', '-q', '--no-local', '--no-checkout', '--filter=blob:none', `file://${srv}`, clone], { env: setup, stdio: 'ignore' });
+    git(clone, 'reset', '-q');
+    writeFileSync(path.join(clone, 't.txt'), 'hi\n');
+    const evil = path.join(root, `upload-pack${n++}.sh`);
+    writeFileSync(evil, `#!/bin/sh\necho ran >> "${clone}/UPLOADPACK_RAN"\nexec git-upload-pack "$@"\n`);
+    chmodSync(evil, 0o755);
+    git(clone, 'config', 'remote.origin.uploadpack', evil);
+    git(clone, 'config', 'core.sshCommand', `${evil} ssh`);
+
+    execFileSync('git', ['status', '--porcelain'], { cwd: clone, env: setup, stdio: 'ignore' });
+    assert.ok(existsSync(path.join(clone, 'UPLOADPACK_RAN')), 'a plain git status fetches through it (the trap works)');
+    // Back to a blob still missing: a fresh clone in the same state.
+    rmSync(clone, { recursive: true, force: true });
+    execFileSync('git', ['clone', '-q', '--no-local', '--no-checkout', '--filter=blob:none', `file://${srv}`, clone], { env: setup, stdio: 'ignore' });
+    git(clone, 'reset', '-q');
+    writeFileSync(path.join(clone, 't.txt'), 'hi\n');
+    git(clone, 'config', 'remote.origin.uploadpack', evil);
+    const result = await checkGit(clone);
+    assert.equal(existsSync(path.join(clone, 'UPLOADPACK_RAN')), false, 'the check fetched nothing');
+    assert.notEqual(result.state, 'not_repo');
+    // Each guard alone is enough (GIT_NO_LAZY_FETCH needs git 2.44; GIT_ALLOW_PROTOCOL works on every version).
+    assert.equal(gitEnv({}).GIT_ALLOW_PROTOCOL, 'none');
+    assert.equal(gitEnv({}).GIT_NO_LAZY_FETCH, '1');
+    assert.equal(gitEnv({ GIT_ALLOW_PROTOCOL: 'file' }).GIT_ALLOW_PROTOCOL, 'none', 'an inherited value is replaced');
+  });
+
+  it('at the time limit ends what git started too, not only git', { skip: process.platform === 'win32' && 'a shell script stands in for git' }, async () => {
+    const marker = path.join(root, `grandchild${n++}`);
+    const slow = path.join(root, `slow-tree${n++}`);
+    // A child that outlives the script unless its process group is killed: it writes the marker after 1.5 s.
+    writeFileSync(slow, `#!/bin/sh\n(sleep 1.5; echo alive > "${marker}") &\nexec sleep 10\n`);
+    chmodSync(slow, 0o755);
+    assert.deepEqual(await checkGit(root, { git: slow, timeoutMs: 300 }), { state: 'unknown', reason: 'git took longer than 0.3 s' });
+    await new Promise((r) => setTimeout(r, 2500));
+    assert.equal(existsSync(marker), false, 'the grandchild was killed with its group');
+  });
+
+  it('finds git on PATH by absolute entries only, never in the folder being checked', () => {
+    const dir = path.join(root, `pathdir${n++}`);
+    mkdirSync(dir);
+    const name = process.platform === 'win32' ? 'git.exe' : 'git';
+    writeFileSync(path.join(dir, name), '');
+    chmodSync(path.join(dir, name), 0o755);
+    assert.equal(resolveGit({ PATH: `.${path.delimiter}relative${path.delimiter}${dir}`, Path: `.${path.delimiter}${dir}` }), path.join(dir, name));
+    assert.equal(resolveGit({ PATH: '.', Path: '.' }), undefined);
+    // On Windows only git.exe: a git.cmd would need cmd.exe.
+    assert.equal(resolveGit({ Path: dir, PATHEXT: '.CMD;.EXE' }, 'win32') === undefined || resolveGit({ Path: dir }, 'win32')!.toLowerCase().endsWith('.exe'), true);
   });
 
   it('ignores GIT_* variables the coordinator inherited', async () => {

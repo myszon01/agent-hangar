@@ -7,8 +7,8 @@ import { sanitizeSessionRecord } from '../../src/protocol/storage.ts';
 describe('session API bodies', () => {
   it('launch: kind allowlist, a path, optional name, group and size; nothing else', () => {
     assert.deepEqual(parseLaunchRequest({ kind: 'claude', cwd: '/w' }), { kind: 'claude', cwd: '/w', cols: TERMINAL_SIZE.defaultCols, rows: TERMINAL_SIZE.defaultRows });
-    assert.deepEqual(parseLaunchRequest({ kind: 'pi', cwd: '/w', name: '  x\u0007y ', groupId: 'g_01JH0000000000000000000000', cols: 80, rows: 24 }), {
-      kind: 'pi', cwd: '/w', name: 'xy', groupId: 'g_01JH0000000000000000000000', cols: 80, rows: 24,
+    assert.deepEqual(parseLaunchRequest({ kind: 'pi', cwd: '/w', name: '  x   y ', groupId: 'g_01JH0000000000000000000000', cols: 80, rows: 24 }), {
+      kind: 'pi', cwd: '/w', name: 'x y', groupId: 'g_01JH0000000000000000000000', cols: 80, rows: 24,
     });
     for (const bad of [
       { kind: 'bash', cwd: '/w' },
@@ -19,6 +19,11 @@ describe('session API bodies', () => {
       { kind: 'claude', cwd: '/w', cols: 80 },
       { kind: 'claude', cwd: '/w', cols: 5, rows: 24 },
       { kind: 'claude', cwd: '/w', groupId: 'nope' },
+      // The sidebar's name rules: a control character, an invisible name, a direction override, too long.
+      { kind: 'claude', cwd: '/w', name: 'x\u0007y' },
+      { kind: 'claude', cwd: '/w', name: '\u00AD' },
+      { kind: 'claude', cwd: '/w', name: 'a\u202Eb' },
+      { kind: 'claude', cwd: '/w', name: 'x'.repeat(81) },
       [],
       null,
     ]) assert.equal(parseLaunchRequest(bad), undefined, JSON.stringify(bad));
@@ -27,7 +32,7 @@ describe('session API bodies', () => {
   it('patch: at least one known key; null clears colour and group', () => {
     assert.deepEqual(parseSessionPatch({ colour: null, groupId: null }), { colour: null, groupId: null });
     assert.deepEqual(parseSessionPatch({ name: 'a', colour: 'teal', groupId: 'auto:dir:/w' }), { name: 'a', colour: 'teal', groupId: 'auto:dir:/w' });
-    for (const bad of [{}, { name: '' }, { colour: 'mauve' }, { groupId: 'x' }, { name: 'a', other: 1 }]) assert.equal(parseSessionPatch(bad), undefined, JSON.stringify(bad));
+    for (const bad of [{}, { name: '' }, { name: '\u00AD' }, { name: 'a\u200Db' }, { colour: 'mauve' }, { groupId: 'x' }, { name: 'a', other: 1 }]) assert.equal(parseSessionPatch(bad), undefined, JSON.stringify(bad));
   });
 
   it('session IDs in paths, and the stop body', () => {

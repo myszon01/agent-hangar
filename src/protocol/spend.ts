@@ -78,6 +78,18 @@ export function capStopTitle(cap: SpendCap, spentMicroUsd: number, agent: string
   return `Stopped at its spend cap: ${formatUsd(capUsed(cap, spentMicroUsd))} of ${formatUsd(cap.microUsd)}, as reported by ${agent}`;
 }
 
+/** The error item when the stop at the cap failed: the session still runs, and the cap is checked again. */
+export function capStopFailedTitle(cap: SpendCap, spentMicroUsd: number, agent: string, reason: string): string {
+  return `Couldn't stop it at its spend cap (${formatUsd(capUsed(cap, spentMicroUsd))} of ${formatUsd(cap.microUsd)}, as reported by ${agent}): ${reason}`;
+}
+
+export const CAP_STOP_FAILED_TEXT = 'It is still running. Stop it from its terminal or with Stop; Hangar tries again when the agent next reports its spend.';
+
+/** The state card's and the terminal strip's words for a session stopped at its cap: "Stopped at its spend cap ($2.75 of $2.50)". */
+export function capEndedText(cap: SpendCapView): string {
+  return `Stopped at its spend cap (${formatUsd(cap.usedMicroUsd)} of ${formatUsd(cap.microUsd)})`;
+}
+
 export const CAP_STOP_TEXT =
   'Spend is reported when a turn ends, so it may have gone over by up to one turn. Resume to carry on: that allows another cap\'s worth.';
 

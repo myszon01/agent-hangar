@@ -52,6 +52,8 @@ export interface CoordinatorOptions {
   log: (line: string) => void;
   /** Hook liveness timeout (section 14); tests shorten it. */
   hookSilenceMs?: number;
+  /** For tests: how long a stop at the spend cap waits for the exit (sessions.ts). */
+  capStopWaitMs?: number;
   /** How long to wait for the coordinator lock (COORDINATOR_LOCK_WAIT_MS). */
   lockWaitMs?: number;
   /** CLI flags, the last settings layer. */
@@ -155,6 +157,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
     hookTokens,
     hookUrl: () => hook.url,
     ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),
+    ...(options.capStopWaitMs !== undefined && { capStopWaitMs: options.capStopWaitMs }),
     adapters: options.adapters ?? defaultAdapters(),
     maxSessions: settings.maxSessions,
     log,

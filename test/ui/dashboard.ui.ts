@@ -779,12 +779,22 @@ describe('dashboard (browser)', () => {
       const id = coordinator.sessions.views().find((v) => v.name === 'capped')!.id;
       await head.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'detached' });
       assert.equal(coordinator.sessions.view(id).status, 'exited');
+      // The card and the terminal's strip give the reason, not "stopped from Hangar" or the signal; the item's
+      // text is labelled as Hangar's, not the agent's.
+      await page.getByRole('region', { name: '■ Stopped at its spend cap ($2.75 of $2.50)' }).waitFor();
+      await page.locator('.terminal-status').filter({ hasText: 'Exited: Stopped at its spend cap ($2.75 of $2.50)' }).waitFor();
+      await page.locator('.item-detail').filter({ hasText: /^Hangar: Spend is reported when a turn ends/ }).waitFor();
 
       // The row's ⋯ menu.
       const side = page.locator('.sidebar');
       const menuButton = side.getByRole('button', { name: 'Actions for capped' });
       await menuButton.click();
       await side.getByRole('menuitem', { name: 'Rename…' }).click();
+      // The sidebar's name rules: an invisible name is refused as you type, and Enter saves nothing.
+      await side.getByLabel('Rename capped').fill('\u00AD');
+      await side.getByText('Use visible characters only: no control, invisible or direction-changing ones.').waitFor();
+      await page.keyboard.press('Enter');
+      assert.equal(coordinator.sessions.view(id).name, 'capped');
       await side.getByLabel('Rename capped').fill('budget');
       await page.keyboard.press('Enter');
       await side.getByRole('button', { name: /^budget/ }).waitFor();
@@ -800,6 +810,8 @@ describe('dashboard (browser)', () => {
       await side.getByRole('menuitem', { name: 'Hide from sidebar' }).click();
       await side.getByRole('button', { name: /^budget/ }).waitFor({ state: 'detached' });
       assert.equal(coordinator.sessions.view(id).hidden, true);
+      // Still counted in its group's summary, which says one is hidden.
+      await side.locator('.group-summary').filter({ hasText: /\(1 hidden\)/ }).first().waitFor();
       await side.getByRole('button', { name: /^Show \d+ hidden sessions?$/ }).click();
       await side.locator('.session-row.hidden-row [data-session]').filter({ hasText: 'budget, hidden' }).waitFor();
       await side.getByRole('button', { name: 'Actions for budget' }).click();

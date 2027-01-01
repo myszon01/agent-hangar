@@ -13,6 +13,7 @@ import {
   GROUP_LIMITS,
   GROUP_LIMIT_TEXT,
   bucketLabel,
+  checkSessionName,
   createGroup,
   deleteGroup,
   groupNameError,
@@ -28,7 +29,6 @@ import {
 } from '../../src/protocol/groups.ts';
 import { makeId } from '../../src/protocol/ids.ts';
 import { SESSION_COLOURS, SESSION_LIMITS, type SessionColour, type SessionView } from '../../src/protocol/session.ts';
-import { cleanLabel } from '../../src/protocol/json.ts';
 import { ApiError, api } from './api.ts';
 import { AGENT_TAG, groupSummaryForms, monogram, statusForms } from './group-labels.ts';
 
@@ -105,7 +105,10 @@ function SessionNameField(props: { label: string; initial: string; onSave: (name
     ref.current?.focus();
     ref.current?.select();
   }, []);
-  const clean = cleanLabel(value, SESSION_LIMITS.maxNameChars);
+  // The coordinator's rules (checkSessionName): said as you type; Enter on a name they refuse does nothing.
+  const check = checkSessionName(value);
+  const clean = check.ok ? check.name : undefined;
+  const id = useRef(`session-name-${Math.random().toString(36).slice(2)}`).current;
   const finish = (save: boolean) => {
     if (done.current) return;
     done.current = true;
@@ -118,7 +121,9 @@ function SessionNameField(props: { label: string; initial: string; onSave: (name
         ref={ref}
         aria-label={props.label}
         value={value}
-        maxLength={SESSION_LIMITS.maxNameChars}
+        maxLength={SESSION_LIMITS.maxNameChars * 2}
+        aria-invalid={!check.ok}
+        aria-describedby={id}
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
@@ -132,6 +137,9 @@ function SessionNameField(props: { label: string; initial: string; onSave: (name
         }}
         onBlur={() => finish(true)}
       />
+      <p id={id} className={`note${check.ok ? '' : ' warn'}`}>
+        {check.ok ? 'Enter saves, Esc keeps the old name.' : check.error}
+      </p>
     </div>
   );
 }
@@ -666,7 +674,9 @@ export function Sidebar(props: {
       )}
       {props.children}
       {sidebar.map((group) => {
-        const members = group.sessionIds.map((id) => sessions.get(id)).filter((s): s is SessionView => s !== undefined && (showHidden || !s.hidden));
+        // Every session counts in the group's summary, hidden ones too; only the listed rows leave them out.
+        const all = group.sessionIds.map((id) => sessions.get(id)).filter((s): s is SessionView => s !== undefined);
+        const members = all.filter((s) => showHidden || !s.hidden);
         const custom = group.kind === 'custom';
         const menuOpen = menu?.for === group.id;
         return (
@@ -763,7 +773,7 @@ export function Sidebar(props: {
                   </span>
                   <span className={`group-name${[...group.name].length <= 8 ? ' short' : ''}`}>{group.name}</span>
                   <span className="visually-hidden">, </span>
-                  <FitText className="group-summary" forms={groupSummaryForms(members)} />
+                  <FitText className="group-summary" forms={groupSummaryForms(all)} />
                 </button>
                 </h2>
               )}
@@ -828,7 +838,7 @@ export function Sidebar(props: {
             )}
             {!group.collapsed && (
               <ul>
-                {members.length === 0 && custom && <li className="note empty">Drag a session here, or use its ⋯ menu.</li>}
+                {all.length === 0 && custom && <li className="note empty">Drag a session here, or use its ⋯ menu.</li>}
                 {members.map((s) => {
                   const rowMenu = menu?.for === s.id;
                   if (renamingSession === s.id) {
