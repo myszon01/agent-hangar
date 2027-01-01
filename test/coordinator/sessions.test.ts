@@ -36,21 +36,48 @@ import { decodeOutputFrame } from '../../src/protocol/terminal.ts';
 const SRC = fileURLToPath(new URL('../../src', import.meta.url));
 const root = mkdtempSync(path.join(tmpdir(), 'ah-sessions-'));
 const hostPids = new Set<number>();
-after(() => {
-  for (const pid of hostPids) {
+/** The fake agents this file started, from the `started-<pid>-….json` each writes in its session folder. */
+function agentPids(dir: string): number[] {
+  const found: number[] = [];
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    if (e.isDirectory()) found.push(...agentPids(path.join(dir, e.name)));
+    else {
+      const m = /^started-(\d+)-/.exec(e.name);
+      if (m !== null) found.push(Number(m[1]));
+    }
+  }
+  return found;
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+after(async () => {
+  // Kill every session host and fake agent this file started, and wait until they have exited: on Windows a
+  // process keeps its working folder (inside root) busy until it is gone, and an agent whose host was killed
+  // can take seconds to go. Then the folder can be removed.
+  const pids = [...hostPids, ...agentPids(root)];
+  for (const pid of pids) {
     try {
       process.kill(pid, 'SIGKILL');
     } catch {
       // Gone already.
     }
   }
+  const until = Date.now() + 30_000;
+  while (pids.some(alive) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 100));
   const unlock = (dir: string) => {
     chmodSync(dir, 0o755);
     for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) unlock(path.join(dir, e.name));
   };
   unlock(root);
-  // Windows keeps a folder busy for a moment after a killed agent (or the host) exits: retry for up to 5 s, so
-  // one failed test doesn't fail the whole file.
+  // Windows can still hold a folder for a moment after its last process has exited: retry for up to 5 s.
   rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 });
 
