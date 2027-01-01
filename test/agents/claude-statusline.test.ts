@@ -60,15 +60,18 @@ function run(stdin: string, env: Record<string, string>, args: string[] = [path.
 }
 const hangarEnv = () => ({ AGENT_HANGAR_SESSION_ID: SESSION, AGENT_HANGAR_URL: `http://127.0.0.1:${port}/`, AGENT_HANGAR_HOOK_TOKEN: TOKEN, CLAUDE_CONFIG_DIR: dir });
 const userLine = (command: string, extra: Record<string, unknown> = {}) => writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command, ...extra } }));
-const input = (used: number) => JSON.stringify({ session_id: 'c', transcript_path: '/private/t.jsonl', model: { display_name: 'M' }, cost: { total_cost_usd: 0.5 }, rate_limits: { five_hour: { used_percentage: used, resets_at: RESET } } });
+// A synthetic status line input (fixtures/claude-statusline-synthetic.json), with its windows set relative to now.
+const fixture = (JSON.parse(readFileSync(new URL('./fixtures/claude-statusline-synthetic.json', import.meta.url), 'utf8')) as { payload: Record<string, unknown> }).payload;
+const input = (used: number) => JSON.stringify({ ...fixture, rate_limits: { five_hour: { used_percentage: used, resets_at: RESET }, seven_day: { used_percentage: 41.2, resets_at: RESET + 86_400 } } });
 
 describe('Claude Code status line wrapper', { skip: !posix && 'runs the user command through /bin/sh' }, () => {
   it("runs the person's own status line with the same input and prints its output unchanged, exit code included", async () => {
     // Echoes stdin and its environment: the hook token must not reach it.
-    userLine('cat; printf "\\n\\033[32m%s\\033[0m|%s" "$COLUMNS" "${AGENT_HANGAR_HOOK_TOKEN:-none}"; exit 3');
+    userLine('cat; printf "\\n\\033[32m%s\\033[0m|%s|%s" "$COLUMNS" "${AGENT_HANGAR_HOOK_TOKEN:-none}" "$(env | grep -c ^AGENT_HANGAR_)"; exit 3');
     const stdin = input(10);
     const result = await run(stdin, { ...hangarEnv(), COLUMNS: '80' });
-    assert.equal(result.out, `${stdin}\n\u001b[32m80\u001b[0m|none`);
+    // No Hangar variable at all reaches it (the hook token least of all), and Hangar's argv holds no token.
+    assert.equal(result.out, `${stdin}\n\u001b[32m80\u001b[0m|none|0`);
     assert.equal(result.code, 3);
   });
 
@@ -84,7 +87,8 @@ describe('Claude Code status line wrapper', { skip: !posix && 'runs the user com
     assert.ok(parsed.ok);
     assert.equal(parsed.body.event, 'statusline');
     assert.deepEqual(Object.keys(parsed.body.payload as object).sort(), ['cost', 'rate_limits']);
-    assert.ok(!posts[0]!.includes('private'));
+    // Nothing but the usage fields leaves: no path, folder, model or session ID of the input.
+    for (const leak of ['/home/someone', 'transcript', 'example-model', '00000000-0000-4000', 'context_window', 'total_lines_added']) assert.ok(!posts[0]!.includes(leak), leak);
     await run(input(10), hangarEnv());
     assert.equal(posts.length, 1, 'unchanged: not sent again');
     await run(input(11), hangarEnv());
