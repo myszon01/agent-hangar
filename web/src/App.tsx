@@ -11,7 +11,7 @@ import type { AgentInfo } from '../../src/protocol/api.ts';
 import { needsYou, needsYouText } from '../../src/protocol/inbox.ts';
 import { Inbox } from './Inbox.tsx';
 import { MODEL_RULE, isAgentKind, isModelName, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
-import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
+import { ApiError, REQUEST_TIMEOUT_MS, api, followEvents, isAborted, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
 import { Sidebar } from './Sidebar.tsx';
 import { UsagePanel } from './UsagePanel.tsx';
@@ -265,6 +265,8 @@ export function App() {
   // The session whose terminal is open: it stays on screen (last output) after the session ends.
   const [confirmRemove, setConfirmRemove] = useState(false);
   const { pending, start } = usePending();
+  /** The launch request on its way, if any: Cancel in the launcher aborts it. */
+  const launchAbort = useRef<AbortController | undefined>(undefined);
   // Esc on the removal question puts focus back on Close & remove, as a dialog returns it to its opener.
   const closeButton = useRef<HTMLButtonElement>(null);
   const refocusClose = useRef(false);
@@ -597,15 +599,32 @@ export function App() {
           </div>
         )}
         {launching && state !== undefined && <Launcher groups={state.groups} onCancel={() => {
+          // Cancel stops waiting for a launch on its way: that frees Start for the next launcher, and its answer,
+          // if it still comes, closes nothing (the session may still start, and then shows in the sidebar).
+          launchAbort.current?.abort();
+          launchAbort.current = undefined;
           setLaunching(false);
           restoreFocus();
-        }} onLaunch={(body) => start('launch', () => run(async () => {
-          // A new group goes with the launch: the coordinator makes it only once the session has started.
-          const res = await api<{ session: SessionView; launchToken?: string }>('POST', '/api/sessions', body);
-          launchedHere.current.set(res.session.id, Promise.resolve(res.launchToken));
-          setLaunching(false);
-          setSelected(res.session.id);
-        }))} />}
+        }} onLaunch={(body) => start('launch', async () => {
+          const abort = new AbortController();
+          launchAbort.current = abort;
+          setError(undefined);
+          try {
+            // A new group goes with the launch: the coordinator makes it only once the session has started.
+            const res = await api<{ session: SessionView; launchToken?: string }>('POST', '/api/sessions', body, undefined, { signal: abort.signal, timeoutMs: REQUEST_TIMEOUT_MS });
+            launchedHere.current.set(res.session.id, Promise.resolve(res.launchToken));
+            // Only the launcher that asked closes: a newer one (this one cancelled and another opened) stays.
+            if (launchAbort.current !== abort) return;
+            setLaunching(false);
+            setSelected(res.session.id);
+          } catch (e) {
+            if (isAborted(e)) return;
+            if (launchAbort.current === abort) setError(e instanceof ApiError && e.code === 'timeout' ? `${e.message} The session may still start: check the sidebar.` : e instanceof Error ? e.message : String(e));
+          } finally {
+            if (launchAbort.current === abort) launchAbort.current = undefined;
+            await refresh();
+          }
+        })} />}
         {current === undefined ? (
           <div className="center">
             {state?.sessions.length ? (

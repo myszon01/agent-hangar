@@ -1667,6 +1667,63 @@ describe('dashboard (browser)', () => {
     await context.close();
   });
 
+  it('Cancel during a hung launch frees Start, and the late answer closes nothing; a launch gives up after 30 s', async () => {
+    const link = await openDashboard(paths, (await findCoordinator(paths))!, { print: true });
+    const context = await browser.newContext();
+    // The 30 s the launch waits, made 1.5 s here: the page's own AbortSignal.timeout, shortened for that one value.
+    await context.addInitScript(() => {
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      AbortSignal.timeout = (ms: number) => timeout(ms === 30_000 ? 1500 : ms);
+    });
+    const page = await context.newPage();
+    const { errors } = await watch(page);
+    await page.goto(link.codeUrl!);
+    let release: () => void = () => {};
+    let hang = true;
+    await page.route('**/api/sessions', async (route) => {
+      if (route.request().method() !== 'POST' || !hang) return route.continue();
+      // The coordinator gets the request at once; only its answer is held back, as from a slow launch.
+      const response = await route.fetch();
+      await new Promise<void>((resolve) => (release = resolve));
+      return route.fulfill({ response }).catch(() => {}); // the page may have stopped waiting
+    });
+    const form = page.getByRole('form', { name: 'New session' });
+    await page.getByRole('button', { name: 'New session' }).click();
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByLabel('Name (optional)').fill('hung-first');
+    await page.getByRole('button', { name: /^Start session/ }).click();
+    await page.getByRole('button', { name: 'Starting…' }).waitFor();
+    await form.getByRole('button', { name: 'Cancel' }).click();
+    await form.waitFor({ state: 'detached' });
+    // Reopened, Start works at once, and what is typed stays when the first request ends.
+    await page.getByRole('button', { name: 'New session' }).click();
+    const start = page.getByRole('button', { name: 'Start session' });
+    assert.equal(await start.getAttribute('aria-disabled'), null, 'Start is free again');
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByLabel('Name (optional)').fill('after-cancel');
+    hang = false;
+    release();
+    await eventually(() => coordinator.sessions.views().some((v) => v.name === 'hung-first'));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(await form.count(), 1, 'the late answer did not close the new launcher');
+    assert.equal(await page.getByLabel('Name (optional)').inputValue(), 'after-cancel', 'nor drop what was typed');
+    await start.click();
+    await form.waitFor({ state: 'detached' });
+    await eventually(() => coordinator.sessions.views().some((v) => v.name === 'after-cancel'));
+    // A launch nobody answers gives up with a message, and Start is free again.
+    hang = true;
+    await page.getByRole('button', { name: 'New session' }).click();
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByLabel('Name (optional)').fill('never-answered');
+    await page.getByRole('button', { name: /^Start session/ }).click();
+    await page.getByText(/Hangar didn't answer within 30 s\. The session may still start: check the sidebar\./).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Start session' }).getAttribute('aria-disabled'), null);
+    hang = false;
+    release();
+    assert.deepEqual(errors.filter((e) => !/Failed to load resource|ERR_FAILED|aborted/i.test(e)), []);
+    await context.close();
+  });
+
   it('a slow launch starts one session: a held Enter on Start or in a field, and Enter pressed again, all wait for it', async () => {
     const link = await openDashboard(paths, (await findCoordinator(paths))!, { print: true });
     const context = await browser.newContext();

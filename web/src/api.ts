@@ -148,22 +148,48 @@ export function resetServerCheck(): void {
   verified = undefined;
 }
 
-export async function api<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
+/** How long a request waits for the coordinator's answer by default before it gives up (the launch uses it). */
+export const REQUEST_TIMEOUT_MS = 30_000;
+
+/** True for the error `api` throws when its `signal` was aborted by the caller (not a timeout). */
+export function isAborted(error: unknown): boolean {
+  return error instanceof ApiError && error.code === 'aborted';
+}
+
+/**
+ * A request to the coordinator. `options.signal` cancels it (the error is then `isAborted`); `options.timeoutMs`
+ * gives up after that long with an ApiError whose code is `timeout`. Aborting only stops waiting: a request the
+ * coordinator already has may still be carried out (a launch may still start its session, which then appears
+ * in the sidebar like any other).
+ */
+export async function api<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<T> {
   if (credential === undefined) throw new ApiError(401, 'unauthorized', 'not signed in');
   await ensureServer();
+  const timeout = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
+  const signals = [options.signal, timeout].filter((s): s is AbortSignal => s !== undefined);
+  const signal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+  const stopped = () => {
+    if (options.signal?.aborted) return new ApiError(0, 'aborted', 'cancelled');
+    if (timeout?.aborted) return new ApiError(0, 'timeout', `Hangar didn't answer within ${Math.round(options.timeoutMs! / 1000)} s.`);
+    return undefined;
+  };
   let res: Response;
+  let text: string;
   try {
     res = await fetch(path, {
-    method,
-    headers: { ...headers, Authorization: `Bearer ${credential}`, ...(body !== undefined && { 'Content-Type': 'application/json' }) },
-    ...(body !== undefined && { body: JSON.stringify(body) }),
-  });
+      method,
+      headers: { ...headers, Authorization: `Bearer ${credential}`, ...(body !== undefined && { 'Content-Type': 'application/json' }) },
+      ...(body !== undefined && { body: JSON.stringify(body) }),
+      ...(signal !== undefined && { signal }),
+    });
+    text = await res.text();
   } catch (error) {
+    const reason = stopped();
+    if (reason !== undefined) throw reason;
     resetServerCheck();
     throw error;
   }
   if (res.status === 401) forget();
-  const text = await res.text();
   const json = text === '' ? {} : (JSON.parse(text) as Record<string, unknown>);
   if (!res.ok) {
     const error = (json['error'] ?? {}) as { code?: string; message?: string };
