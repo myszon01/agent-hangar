@@ -7,8 +7,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { gitCheckText, type GitCheck } from '../../src/protocol/git.ts';
 import { CAP_NOTE, SPEND_CAP_LIMITS, capEndedText, capResumeMinimum, capText, formatUsd, parseSpendCapUsd, spendText } from '../../src/protocol/spend.ts';
 import { nextLaunchToken } from './launch-token.ts';
-import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { AgentInfo } from '../../src/protocol/api.ts';
+import { needsYou, needsYouText } from '../../src/protocol/inbox.ts';
+import { Inbox } from './Inbox.tsx';
 import { MODEL_RULE, isAgentKind, isModelName, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
@@ -231,6 +232,15 @@ export function App() {
   const [error, setError] = useState<string | undefined>();
   const [launching, setLaunching] = useState(false);
   const [connection, setConnection] = useState<'ok' | 'lost' | 'impostor'>('ok');
+  const inboxRef = useRef<HTMLElement | null>(null);
+  // The clock snoozes are read with: it ticks when the next timed snooze ends, so the item shows again.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const ends = (state?.inbox ?? []).flatMap((i) => (i.snooze !== undefined && 'until' in i.snooze ? [Date.parse(i.snooze.until)] : [])).filter((t) => t > now);
+    if (ends.length === 0) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(Math.min(...ends) - Date.now() + 50, 2 ** 31 - 1));
+    return () => clearTimeout(timer);
+  }, [state, now]);
 
   /** Reloads the dashboard's state; false when that failed (the sidebar retries after a refused edit). */
   const refresh = useCallback(async (): Promise<boolean> => {
@@ -310,6 +320,7 @@ export function App() {
     if (s?.attention === 'review' && s.status === 'running') void run(() => api('POST', `/api/sessions/${id}/attention/ack`, {}));
   };
   const running = current !== undefined && (current.status === 'running' || current.status === 'starting');
+  const waiting = needsYou(state?.sessions ?? [], state?.inbox ?? [], now);
 
   if (phase === 'signing-in') return <main className="center">Signing in…</main>;
   if (phase === 'signed-out') {
@@ -335,6 +346,20 @@ export function App() {
             New session
           </button>
         </div>
+        {waiting.count > 0 && (
+          // Sessions with a wait that isn't snoozed, hidden ones too (section 6.1); it takes you to the inbox.
+          <button
+            type="button"
+            className="needs-you-pill"
+            onClick={() => {
+              const first = inboxRef.current?.querySelector<HTMLElement>('.item-open');
+              inboxRef.current?.scrollIntoView({ block: 'nearest' });
+              (first ?? inboxRef.current)?.focus();
+            }}
+          >
+            ◆ {needsYouText(waiting)}
+          </button>
+        )}
         {state?.host.connected === false && <p className="note">The session host is not running yet; it starts with the first session.</p>}
         {(state?.warnings ?? []).map((w) => (
           <p className="note" key={w.file}>
@@ -394,6 +419,7 @@ export function App() {
               <div>
                 <h2>{current.name}</h2>
                 <p className="cwd">{current.cwd}</p>
+                {current.hidden && <p className="note">Hidden from the sidebar; it still counts in "need you" and the inbox.</p>}
                 {(current.spend !== null || current.spendCap !== null) && (
                   <p className="spend">
                     {current.spend !== null && <span>Spend: {spendText(current.spend)}</span>}
@@ -431,6 +457,8 @@ export function App() {
             {current.hooksSilent && running && (
               <p className="note warn" role="status">
                 Status unknown: no Hangar hooks heard from this agent. Its hooks may not be installed or may be failing; the terminal still works.
+                Hangar hears from the agents it starts, through the hooks it gives them: if this agent was started some other way in this
+                terminal, start it from Hangar to get its status. Hangar never installs hooks into your own settings.
               </p>
             )}
             {!running && (
@@ -455,46 +483,23 @@ export function App() {
         )}
       </main>
 
-      <aside className="inbox" aria-label="Inbox">
-        <h2>Inbox</h2>
-        <ItemList items={state?.inbox ?? []} sessions={sessions} empty="Nothing needs you." onOpen={select} onResolve={(item) => run(() => api('POST', `/api/inbox/${item.id}/resolve`, { outcome: 'dismissed' }))} action="Dismiss" />
-        <h2>Ready for review</h2>
-        <ItemList items={state?.review ?? []} sessions={sessions} empty="No finished turns." onOpen={select} onResolve={(item) => {
-          setSelected(item.sessionId);
-          void run(() => api('POST', `/api/inbox/${item.id}/resolve`, { outcome: 'acknowledged' }));
-        }} action="Review" />
-      </aside>
+      <Inbox
+        inbox={state?.inbox ?? []}
+        loaded={state !== undefined}
+        review={state?.review ?? []}
+        sessions={sessions}
+        now={now}
+        onOpen={select}
+        onShow={(id) => {
+          setSelected(id);
+          setConfirmRemove(false);
+        }}
+        onChanged={refresh}
+        onError={setError}
+        onLeave={() => (document.querySelector<HTMLElement>('[data-testid="terminal"] textarea') ?? document.querySelector<HTMLElement>('main'))?.focus()}
+        listRef={inboxRef}
+      />
     </div>
-  );
-}
-
-function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView>; empty: string; action: string; onOpen: (id: string) => void; onResolve: (item: InboxItem) => void }) {
-  if (props.items.length === 0) return <p className="note">{props.empty}</p>;
-  return (
-    <ul className="items">
-      {props.items.map((item) => (
-        <li key={item.id} className={`item item-${item.kind}`}>
-          <button type="button" className="item-open" onClick={() => props.onOpen(item.sessionId)}>
-            <span className="item-title">
-              {item.earlierRun === true && <span className="item-earlier">Previous run: </span>}
-              {item.title}
-            </span>
-            {item.detail?.text !== undefined && item.detail.text !== item.title && (
-              // The agent's own words (e.g. Codex's last message), shown as text, never as markup.
-              <span className="item-detail">
-                <span className="item-detail-label">{item.fromHangar === true ? 'Hangar: ' : item.kind === 'review' ? 'Agent\'s last message: ' : 'From the agent: '}</span>
-                {item.detail.text}
-                {item.detail.truncated === true && '…'}
-              </span>
-            )}
-            <span className="item-session">{props.sessions.get(item.sessionId)?.name ?? 'removed session'}</span>
-          </button>
-          <button type="button" onClick={() => props.onResolve(item)}>
-            {props.action}
-          </button>
-        </li>
-      ))}
-    </ul>
   );
 }
 

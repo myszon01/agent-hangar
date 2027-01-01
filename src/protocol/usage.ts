@@ -389,7 +389,8 @@ export function windowsToWarn(account: AccountRef, report: UsageReport, warnPerc
       // A real reset: the clock has passed the stored reset, so that period truly ended, and the window starts over
       // (maintainer decision: one item per window per reset). Only the clock decides this, not the reporter; the
       // 10-minute floor bounds a reporter whose resets are always just past.
-      const ended = previous !== undefined && previous.reset !== null && now >= previous.reset && now - previous.at >= 600_000;
+      const pastReset = previous !== undefined && previous.reset !== null && now >= previous.reset;
+      const ended = pastReset && now - previous!.at >= 600_000;
       if (previous === undefined || ended) {
         warn.push(w);
         last.set(w.key, { reset: w.resetsAtMs, at: now, armed: false });
@@ -402,10 +403,12 @@ export function windowsToWarn(account: AccountRef, report: UsageReport, warnPerc
       if ((previous.armed || !samePeriod) && rested) {
         warn.push(w);
         last.set(w.key, { reset, at: now, armed: false });
-      } else {
+      } else if (!pastReset) {
         // Follow the drift, so the period is compared with its latest reset time.
         previous.reset = reset;
       }
+      // Past the stored reset but within the floor: the old reset is kept, so the new period's warning is pending,
+      // not lost; the first report at or past the threshold once the floor is over gives it (client A, 8c).
     }
   }
   const next = [...last].map(([key, e]) => `${key}~${e.reset === null ? 'none' : Math.round(e.reset / 60_000)}~${Math.round(e.at / 60_000)}${e.armed ? '~r' : ''}`);

@@ -529,6 +529,7 @@ the hook token instead. Every request must pass the `Host` check (L2). Dashboard
 | `GET /api/sessions/:id/log` | An ended session's full log as plain text (`{log: {text, bytes, fromStart, limitBytes} \| null}`), [4.3](#43-close-stop-resume) |
 | `DELETE /api/sessions/:id` | Close & remove |
 | `GET /api/inbox` · `POST /api/inbox/:id/resolve` | Inbox and Ready-for-review items; v0.1 resolve takes only `acknowledged` (review items: Done) or `dismissed` |
+| `POST /api/inbox/:id/snooze` · `POST /api/inbox/:id/reopen` | Snooze an open wait or error (`{minutes}` 1 min to a week, `{nextTurn: true}`, `{off: true}`); undo a Dismiss or Review from the dashboard within 8 s (`{}`), 409 otherwise ([6.1](#61-model)) |
 | `POST /api/control/stop` | `agent-hangar stop [--logout]`: the control handshake with its own proof role (`cli-stop`), so a launch-code proof can't stop the coordinator; refused with an `Origin`. `logout` revokes every dashboard credential. Sessions keep running |
 | `GET /api/agents` | Detected agents and versions |
 | `GET /api/fs/dirs?path=&q=` | Launcher directory browsing (directories only, no file contents) |
@@ -839,7 +840,7 @@ interface InboxItem {
       | 'connector-write' | 'decide';  // last two reserved: v0.2 MCP gateway, v0.3 plan board
   agentRequestId?: string;        // the agent's own ID for the request (e.g. Claude tool_use_id), when it gives one
   title: string;                  // bounded plain text
-  detail?: { command?: string; cwd?: string; tool?: string; text?: string };  // bounded, as reported
+  detail?: { command?: string; cwd?: string; tool?: string; path?: string; text?: string };  // bounded, as reported; a command keeps its line breaks
   risk: RiskTier;                 // from classifyRisk(); 'unknown' is treated as the highest tier (6.10)
   confidence: 'hook' | 'fallback'; // hook = from the agent's own event; fallback = bell/OSC
   createdAt: string;              // RFC 3339
@@ -882,6 +883,16 @@ Rules:
   twice and adds nothing. Any other hook item (a finished turn's `review`, an `error`) is a different event: a
   wait the agent signals just after it (Codex finishing a turn, then asking for approval) still raises an item. While a hook's wait is open, a fallback signal adds nothing at all: the session already says it needs the
   person, with more than a bell can say.
+- **Snooze** (step 8d): an open wait or error can be snoozed for a time (1 minute to a week) or until the
+  session's next turn starts or ends (`snooze`, persisted). A snoozed item leaves the inbox list for "N snoozed"
+  and leaves the top bar's "N need you", which counts sessions with an open wait that isn't snoozed, hidden
+  sessions included. The session's attention is unchanged (still Needs you: the agent still waits), and nothing is
+  paused. Review items aren't snoozed; they have their own list.
+- **Undo** (step 8d): a Dismiss or Review from the dashboard can be undone for 8 s by the server's clock
+  (`reopenItem`): the item is open again as it was. Nothing the agent or the terminal resolved can be undone, nor
+  a review a newer finished turn replaced, and the open-item limit still holds. Once the session reported anything
+  after the Dismiss or Review (the call ended, a new turn), Undo is refused (`moved_on`, 409) and the toast says
+  "Can't undo: the agent has moved on."
 - Reserved kinds (`decide`, `connector-write`) can't be resolved through `POST /api/inbox/:id/resolve`.
   `expiresAt` is set only by the v0.2 remote flows; an expired item can't be resolved.
 - Attention priority: `needs-you` (open `permission`, `question` or the reserved kinds) → `review` → `error`
@@ -932,6 +943,8 @@ the user's own settings, so their hooks keep running; ours are additive.
 |---|---|---|
 | `SessionStart` | `claude:session-start` | records `session_id` as the conversation reference; `idle` |
 | `UserPromptSubmit` | `claude:prompt` | `running` |
+| `PreToolUse` (every tool) | `claude:tool-start` | `running`; the call is kept in memory for a permission preview (below) |
+| `PostToolUse` (every tool) | `claude:tool-end` | `running`; the call's permission item, matched by `tool_use_id`, superseded |
 | `Notification` (matcher `permission_prompt`) | `claude:permission` | `permission` item |
 | `Notification` (matcher `idle_prompt`) | `claude:idle` | `question` item (idle after asking) |
 | `Stop` | `claude:stop` | `review` item; open permission/question items superseded |
@@ -940,6 +953,41 @@ the user's own settings, so their hooks keep running; ours are additive.
 Resume: `claude --resume=<session_id>` ([6.11](#611-conversation-references-are-untrusted)). The hook JSON on stdin
 carries `session_id`, `cwd` and `hook_event_name`; the adapter reads only those and the notification `message`
 (bounded). `session_id` must be a UUID, or it is ignored.
+
+**Permission previews** (step 8d). The `Notification` hook carries only a message, so the tool hooks say which
+call a permission is for. From `PreToolUse` the adapter reads `tool_use_id`, `tool_name`, `cwd` and, from
+`tool_input`, only the shell `command` or the file (`file_path`, `notebook_path`); never a file's new contents or
+an edit's text. The coordinator keeps the calls still open per session in memory only (`src/coordinator/tool-calls.ts`,
+at most 8), and drops them when they end, at a new prompt, at the end of the turn and when the session ends;
+nothing of them is stored except in the item they preview.
+
+- A permission gets a preview only while exactly one call is open **and every call's end so far matched an open
+  call by its ID**. Then it gets that call's tool, command or file, folder and `tool_use_id` as `agentRequestId`,
+  so that call's end, and no other, resolves it. An end with no ID, or an ID no open call has, could be any call's:
+  the session's calls are ambiguous, with no preview, until nothing is open or the turn ends. Parallel tool calls,
+  a subagent's, and a lost count (over 8) give no preview either. An item without an ID is never resolved by a
+  call's end, only marked stale.
+- notify parses and sends at most 64 KiB. Of a bigger payload (a long command, a large tool result) it reads up
+  to 1 MiB only to find the top-level `tool_use_id` and `tool_name`, which Claude Code puts after the tool's
+  input, by a scan that ignores nested values and strings; nothing else of it is sent. Such a call still owns its
+  wait: its item names the tool, says the command is too long to show, is `unknown`, and its own end closes it.
+- A preview shows at most 2,000 characters or 20 lines of a command, then "… cut short (N more characters)".
+- Shown exactly, with hidden characters as `<U+XXXX>`; any of them, or a cut, makes the risk `unknown`.
+- OpenCode reports a bash permission's command as its one pattern: it is shown as the command and rated by the
+  same classifier, so "Why:" matches it (when it arrived whole, with no hidden characters). Codex's waits come
+  only from terminal notifications, which any program's output could forge, so they stay `unknown`; pi has no
+  permission prompts.
+- The preview also needs the prompt to name the open call's tool (Claude Code's "… permission to use Bash"): a
+  call whose start was lost can't lend its preview to another call's prompt.
+- The risk comes from the classifier ([6.10](#610-risk-classifier)). A shell command is never `writes-local`, and
+  `read-only` only in a plain form. The call's folder must resolve inside the session's, and a file tool's target
+  is resolved component by component with `lstat`/`readlink` (never `realpath`). A UNC, device or network-mount
+  path (`\\`, `//`, `/net`, `/Volumes`, `/mnt`, ...), as given or as a link's target, is never looked up. The
+  lookups are asynchronous, at most 32 per call and 200 ms in all; past either, `unknown`. A hook's signals are
+  applied in order behind a preview's check.
+- Both hooks run `notify`, which never decides, prints or exits 2; each hook also has a 5 s `timeout` in the
+  injected settings. Each tool call waits for one short `notify` run (at most 750 ms, usually far less), and the
+  agent's own permission prompt is unchanged. A tool call that changes nothing writes nothing to `inbox.json`.
 
 Model: `--model=<alias or ID>` (aliases such as `sonnet`, `opus`, `sonnet[1m]`); it works with `--resume` too.
 Spend: none from hooks, verified at 2.1.358 ([6.12](#612-spend-as-reported-by-the-agent)).
@@ -1177,8 +1225,8 @@ step 2 and used in v0.1 only to label inbox items.
 
 | Tier | Examples |
 |---|---|
-| `read-only` | reading files, `git status`, `ls`, searches |
-| `writes-local` | editing files in the session's cwd, `cp`/`mv`/`>` to relative paths inside it, local commits |
+| `read-only` | the read tools; a shell command only in the plain form below (`ls`, `cat`, `grep`, …; never git) |
+| `writes-local` | a file tool (Write, Edit, …) whose target resolves inside the session's folder; never a shell command |
 | `touches-remote` | `git push`, `kubectl`, `terraform apply`, network writes, connector writes |
 | `destructive` | `rm -rf`, `git reset --hard`, force-push, deleting branches or worktrees |
 | `unknown` | anything not matched |
@@ -1195,11 +1243,29 @@ failure yields `unknown`. In particular `unknown` covers:
 - `rsync` to a local destination outside the cwd (a remote destination is `touches-remote`, `--delete`
   `destructive`).
 
-The classifier is pure and sees only words, so a relative path that is a symlink out of the cwd (`git -C sub`,
-`cp a sub/x`) looks local. Before classifying, the coordinator (step 4) resolves `-C`/`--git-dir`/`--work-tree`
-values and the write targets with `fs.realpath.native` against the session's cwd. Any path that resolves outside
-the cwd is passed to the classifier as that absolute path, which makes it `unknown`; so is any path that can't be
-resolved (except a not-yet-existing file whose parent resolves inside).
+**Shell commands are never `writes-local`** (step 8d security review). The shell can't be parsed well enough to
+prove where a command writes: symlinks (dangling ones too), characters the shell doesn't split on (NBSP), option
+bundles (`-vtdir`) and more each broke an earlier attempt. So a command is `destructive` or `touches-remote`
+when it matches those rules, `read-only` only in a plain form, and `unknown` otherwise, with the "Why:" line
+"Runs a shell command; Hangar can't tell what it touches." The plain form: printable ASCII split on spaces; one
+of `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `pwd`; options with no value attached; operands that are
+relative paths with no `..` segment; no redirection, pipe, chain, quote or other shell syntax. No git command is
+`read-only`: even `git status` and `git diff` run programs a repository's config names (`core.fsmonitor`,
+`diff.external`). `npm i -g`, `pip install --user` and other writes are `unknown` with it. Partial information
+only ever raises a rating: OpenCode's bash pattern leaves out a `cd` before the command, so from it only
+`destructive` and `touches-remote` are taken, and the preview says it is as the agent reported it.
+
+A file tool's target is resolved by the coordinator one component at a time (`src/coordinator/tool-calls.ts`),
+with `lstat` and `readlink` only, never `realpath` (which follows a link before it is checked). A symlink whose
+target is absolute or remote-looking, or that leads out of the folder, puts the path outside it (`unknown`); a
+missing link target counts as the target; `..` applies after the links before it (`link/../z` follows `link`).
+The session's folder itself is taken as given. The walk is asynchronous and bounded (see 6.3). A file tool's
+path with a `..` component is `unknown` before any lookup (a link's target may have one: after a missing
+component the walk climbs back and looks things up again). A write under `.git/` (at any depth) or to an agent's
+own folder or config file at the top (`.claude/`, `.codex/`, `.opencode/`, `.pi/`, `opencode.json`,
+`opencode.jsonc`, `.mcp.json`) is `unknown` with "it changes tool
+configuration": it can make later commands run programs. So is a file with another hard link, and on Windows
+any 8.3 short name or `:` stream; names are compared case-folded, with Windows' trailing dots and spaces dropped.
 - anything that runs scripts or a configured program: `npm install`/`run`/`test` and the like, `make`, linters
   and formatters with JS configs, `git -c`, `git --config-env`, `git rebase -x`, `git bisect run`, `git grep -O`,
   `--output`, `--ext-diff`, `fd -x` and `rg --pre`.
@@ -1375,7 +1441,8 @@ a router except its spend limit. A period is recognised by its reset time even w
 report: a window warns again only once its reset has moved on by half a window or more, or after a report below
 the threshold; a report with no reset time changes nothing. Once the clock has passed the stored reset (the old
 window truly ended, and at least 10 min after the last warning), the window starts over and a report past the
-threshold warns again at once: one item per window per reset. Before that, whatever the resets say, a window warns
+threshold warns again at once: one item per window per reset. A reset that passes within those 10 min keeps the
+new period's warning pending: the first report past the threshold after them gives it. Before that, whatever the resets say, a window warns
 at most once per its own length, at least an hour (`windowsToWarn`; 50 reports with the reset drifting 10 min each, resets
 alternating by half a window, or alternating with none, each give one warning).
 
@@ -1827,6 +1894,12 @@ Small PRs, each green on all three OSes, each merged by the maintainer:
   - **8c**: account usage ([6.13](#613-account-usage)): Claude Code's status line wrapper, Codex plan limits
     (opt-in, unofficial), cloud and router cards, the warning at a threshold, and Claude's cost as a display-only
     estimate. The usage-provider extensions it leaves a seam for are planned in step 9.
+  - **8d**: the inbox ([6.1](#61-model)): the "N need you" pill, Claude Code's permission previews from its tool
+    hooks ([6.3](#63-claude-code)) with "Why:" from the classifier, snooze, undo, "N new", the inbox keys, the
+    status-unknown hint, and each agent's waits checked against 6.1. Still no decision from Hangar (6.9 stays
+    reserved) and nothing paused.
+  - **8e**: the command palette (Tab actions, the `>` prefix), Ctrl+N, the focus toggle and the full
+    accessibility pass.
 - **9. Packs**: crew-core loader and per-session apply (depends on hangar-crew PR #1). Also **usage-provider
   extensions** (`usage-provider/1`, [6.13](#613-account-usage)), with LiteLLM as the reference extension in a
   separate pack; each needs the maintainer's go-ahead, as the later items of 6.13 do.
@@ -1848,29 +1921,29 @@ dashboard shows the session status once a session has ended. Viewing never accep
 
 | Mock element | Step |
 |---|---|
-| Top-bar "N need you" pill | 8 |
-| Command preview and context line on permission items. Needs the `PreToolUse` hook (the `Notification` hook has only a message), which also gives `agentRequestId` for matching ([6.1](#61-model)). | 8 (with the hook added to the Claude adapter then; it stays read-only, no decision) |
-| The "Why:" rationale on items | 8, from the risk classifier's reason ([6.10](#610-risk-classifier)); text from the agent itself is not shown as a reason |
-| Inbox keymap (`]` next, `⏎` open, `d` dismiss, `Esc`) | 8 (accessibility pass) |
-| Undo toast after Dismiss / Review | 8 (the resolve route needs an undo window) |
+| Top-bar "N need you" pill | Done in 8d: sessions whose attention is Needs you, hidden ones included (the pill says how many are hidden); it opens the session of the oldest such item |
+| Command preview and context line on permission items. Needs the `PreToolUse` hook (the `Notification` hook has only a message), which also gives `agentRequestId` for matching ([6.1](#61-model)). | Done in 8d ([6.3](#63-claude-code)): `PreToolUse` and `PostToolUse`, read-only, no decision |
+| The "Why:" rationale on items | Done in 8d, on permission items: the classifier's tier and its reason in words (`riskReason`, [6.10](#610-risk-classifier)); text from the agent itself is never shown as a reason |
+| Inbox keymap (`]` next, `⏎` open, `d` dismiss, `Esc`) | Done in 8d, with `[` previous; keys act only with focus in the inbox, never in the terminal or a field (the full accessibility pass: 8e) |
+| Undo toast after Dismiss / Review | Done in 8d: `POST /api/inbox/:id/reopen`, 8 s by the server's clock ([6.1](#61-model)) |
 | `cols×rows` readout in the terminal header | Done in 8a |
 | Model choice in the launcher | 7a (per adapter: each agent's own flag, in `src/agents/<kind>.ts`) |
 | Spend cap in the launcher | 7a (the source per adapter, [6.12](#612-spend-as-reported-by-the-agent)); done in 8b2: the launcher field (OpenCode and pi; disabled with the reason for Claude Code and Codex), a stop at the cap (resumable) and the review item saying why, the resume basis; in the 8c follow-up it stays capped on Resume until the cap is raised, and Restart fresh counts from $0 (maintainer decision 2027-01-01). maintainer decision 2026-12-31: enforced only from spend the agent reports |
 | Cost "as reported by agents" | 7a (recorded on the session); done in 8b2: shown on the session's header, labelled "as reported by <agent>" (Claude Code's figure, if one arrives, as its estimate at API list prices; Codex never in dollars); never estimated by Hangar |
 | The "git clean" check in the launcher | Done in 8b2: read-only `git status --porcelain` in the cwd, 2 s limit, nothing the repository configures runs ([4.2](#42-launch)) |
-| Snooze on inbox items | 8 |
-| "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint in 8 |
+| Snooze on inbox items | Done in 8d: 15 min, 1 h, or until the next turn; "N snoozed", and left out of "N need you" ([6.1](#61-model)) |
+| "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint: done in 8d, on the "Status unknown" note |
 | Last output and **Open full log** for a crashed session | Last output: done in 6 (the last 64 KiB, kept by the coordinator at exit, so it survives a reload and a coordinator restart; not when the host itself died). Full log: done in 8a (the last 256 KiB as plain text, [4.3](#43-close-stop-resume)) |
 | The crash tip | Done in 8a, only from the exit code or signal (the mock's "tests in watch mode" tip would need the agent's output read as fact, which Hangar doesn't do) |
-| Focus toggle (hide the sidebar and inbox) | 8 |
+| Focus toggle (hide the sidebar and inbox) | 8e |
 | Terminal footer: "Typing on" (who has the size) and `cols×rows` | Done in 8a |
 | The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | The row's ⋯ menu: move to group done in 8b; rename, colour, hide and Close & remove done in 8b2. The header keeps its Stop and Close & remove buttons |
 | The launcher's Group field | Done in 8b (automatic, a custom group, or a new one named there) |
 | Custom groups: create, rename, colour, collapse, reorder, delete, and moving sessions by menu, keyboard and drag | Done in 8b ([2.2](#22-coordinator)). Selecting several sessions at once: not in v0.1 |
 | The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | Done in 8a as state cards: crashed, exited and lost sessions, and first run. The first-run card's "an agent is detected, and Hangar offers to install its hooks" is not in 8a: detection comes with `doctor` (10), and Hangar never installs hooks into the user's settings ([6.3](#63-claude-code)); sessions it starts get them. "Plan coordinator stopped" comes with the plan board (v0.3); "Hangar isn't running" is the existing banner |
-| Command palette Tab actions and the `>` command prefix | 8, with the palette |
-| Ctrl+N for New session | 8 (accessibility pass: every shortcut is listed and avoids keys the terminal needs) |
-| "1 new ↑" in the inbox when items arrive above the fold | 8 |
+| Command palette Tab actions and the `>` command prefix | 8e, with the palette |
+| Ctrl+N for New session | 8e (accessibility pass: every shortcut is listed and avoids keys the terminal needs) |
+| "1 new ↑" in the inbox when items arrive above the fold | Done in 8d: "N new ↑" or "↓", whichever way the new items are out of view (the inbox is oldest first, so usually ↓) |
 | Install from a git URL (`npm install -g git+https://…#<sha>`) fails in npm's git-dependency prepare step (ENOTDIR), leaving a dangling global link (client acceptance B). Unsupported until then; try-it says so. Look at `prepack` and `files` first | 10 (packaging) |
 | A "Lost connection to Hangar" banner | Done in 5; reconnecting with resync (backoff, `Last-Event-ID`, terminals reattach at their offset, input dropped while disconnected) done in 6 |
 | **Restart fresh** for a crashed session (a new conversation in the same folder, [4.3](#43-close-stop-resume)) | Done in 8a, for any ended session |

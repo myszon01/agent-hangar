@@ -49,7 +49,15 @@ const notify = (event, payload) => {
   if (notifyArgv === undefined) return;
   const child = spawn(notifyArgv[0], [...notifyArgv.slice(1), `claude:${event}`], { stdio: ['pipe', 'ignore', 'ignore'] });
   child.stdin.end(JSON.stringify({ session_id: conversation, hook_event_name: event, ...payload }));
+  return child;
 };
+/** One event, then the next once the first is reported, so they arrive in order. */
+const notifyThen = (event, payload, next) => {
+  const child = notify(event, payload);
+  if (KIND !== undefined || child === undefined) return next();
+  child.on('exit', next);
+};
+const FAKE_TOOL_ID = 'toolu_fake1';
 // Like an Ink program at startup: asks the terminal where the cursor is and what it is. Only the tab that owns
 // the terminal, live, should answer (not a replay, not a second tab): tests read input-<pid>.log for that.
 const standIn = KIND === undefined ? undefined : await makeStandIn(KIND);
@@ -72,6 +80,11 @@ process.stdin.on('data', (data) => {
     line = '';
     if (standIn !== undefined && ['prompt', 'permission', 'allow', 'idle', 'question', 'answer', 'stop', 'error'].includes(word)) standIn.word(word);
     else if (word === 'permission') notify('permission', { message: 'Fake agent needs your permission to use Bash' });
+    // Like Claude Code before a command it must ask about: the tool call (PreToolUse), then the prompt.
+    else if (word === 'tool') {
+      const call = { tool_name: 'Bash', tool_use_id: FAKE_TOOL_ID, cwd: process.cwd(), tool_input: { command: 'git push origin main', description: 'Push' } };
+      notifyThen('tool-start', call, () => notify('permission', { message: 'Fake agent needs your permission to use Bash' }));
+    } else if (word === 'tool-done') notify('tool-end', { tool_name: 'Bash', tool_use_id: FAKE_TOOL_ID, tool_response: { stdout: '' } });
     else if (word === 'idle') notify('idle', { message: 'Fake agent is waiting for your input' });
     else if (word === 'prompt' || word === 'stop') notify(word, {});
     // A spend report of this run's total (the fake adapter reads it as OpenCode and pi report theirs).

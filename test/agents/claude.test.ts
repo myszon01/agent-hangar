@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { LaunchRefusedError } from '../../src/agents/adapter.ts';
-import { CLAUDE_HOOKS, claudeAdapter, claudeHookCommand, claudeSettings, parseClaudeHook, resolveNpmShim } from '../../src/agents/claude.ts';
+import { CLAUDE_HOOKS, claudeAdapter, claudeHookCommand, claudeSettings, claudeToolCall, parseClaudeHook, resolveNpmShim } from '../../src/agents/claude.ts';
 import { firstUnsafeBatchArgument, isUuid, posixQuote } from '../../src/protocol/argv.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'ah-claude-'));
@@ -38,10 +38,14 @@ describe('the POSIX hook encoder', () => {
 describe('Claude settings and launch', () => {
   it('adds a hook per event, with the permission and idle matchers', () => {
     const settings = claudeSettings(['/n', '/notify.js'], 'linux') as { hooks: Record<string, { matcher?: string; hooks: { type: string; command: string }[] }[]> };
-    assert.deepEqual(Object.keys(settings.hooks).sort(), ['Notification', 'SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit']);
+    assert.deepEqual(Object.keys(settings.hooks).sort(), ['Notification', 'PostToolUse', 'PreToolUse', 'SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit']);
+    // Every tool call, so no matcher.
+    assert.equal(settings.hooks['PreToolUse']![0]!.matcher, undefined);
+    assert.equal(settings.hooks['PreToolUse']![0]!.hooks[0]!.command, `'/n' '/notify.js' 'claude:tool-start'`);
+    for (const entries of Object.values(settings.hooks)) for (const e of entries) assert.equal((e.hooks[0] as { timeout?: number }).timeout, 5);
     assert.deepEqual(settings.hooks['Notification']!.map((h) => h.matcher), ['permission_prompt', 'idle_prompt']);
     assert.equal(settings.hooks['Stop']![0]!.hooks[0]!.command, `'/n' '/notify.js' 'claude:stop'`);
-    assert.equal(CLAUDE_HOOKS.length, 6);
+    assert.equal(CLAUDE_HOOKS.length, 8);
   });
 
   it('builds an argument array with --settings, and --resume=<uuid> only for a valid UUID', () => {
@@ -80,6 +84,38 @@ describe('Claude settings and launch', () => {
     mkdirSync(percent);
     assert.throws(() => adapter.buildLaunch({ ...base, sessionDir: percent, install: cmd }), LaunchRefusedError);
     assert.equal(firstUnsafeBatchArgument(['ok', 'a!b']), 'a!b');
+  });
+});
+
+describe('Claude tool calls (PreToolUse / PostToolUse)', () => {
+  it('reads only the tool, the command or file, the folder and the ID', () => {
+    const payload = {
+      session_id: UUID,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Bash',
+      tool_use_id: 'toolu_01ABC',
+      cwd: '/work/repo',
+      transcript_path: '/home/me/.claude/projects/x.jsonl',
+      tool_input: { command: 'git push\nnpm test', description: 'Push it', timeout: 5 },
+    };
+    const result = parseClaudeHook('tool-start', payload);
+    assert.deepEqual(result.toolCall, { agentRequestId: 'toolu_01ABC', tool: 'Bash', cwd: '/work/repo', command: 'git push\nnpm test' });
+    assert.deepEqual(result.signals, [{ type: 'tool-started', agentRequestId: 'toolu_01ABC' }]);
+    // A file tool: the path, never the new contents.
+    const write = claudeToolCall({ tool_name: 'Write', tool_use_id: 't2', tool_input: { file_path: '/work/repo/a.txt', content: 'secret contents' } });
+    assert.deepEqual(write, { agentRequestId: 't2', tool: 'Write', path: '/work/repo/a.txt' });
+    assert.ok(!JSON.stringify(write).includes('secret'));
+    assert.deepEqual(parseClaudeHook('tool-end', { tool_use_id: 'toolu_01ABC', tool_response: { stdout: 'x' } }).signals, [{ type: 'tool-finished', agentRequestId: 'toolu_01ABC' }]);
+  });
+
+  it('marks a cut or cleaned field inexact, and gives an empty call for an unreadable payload', () => {
+    assert.deepEqual(claudeToolCall(null), {});
+    assert.deepEqual(parseClaudeHook('tool-start', null).signals, [{ type: 'tool-started' }]);
+    assert.equal(claudeToolCall({ tool_name: 'Bash', tool_input: { command: 'x'.repeat(5000) } }).inexact, true);
+    // A hidden character is shown, not dropped, and the call's risk stays unknown.
+    assert.deepEqual(claudeToolCall({ tool_name: 'Bash', tool_input: { command: 'echo \u001b[2Jhi \u202eok' } }), { tool: 'Bash', command: 'echo <U+001B>[2Jhi <U+202E>ok', inexact: true });
+    // A relative or odd cwd, or an ID with other characters, is left out.
+    assert.deepEqual(claudeToolCall({ tool_name: 'Read', cwd: 'relative', tool_use_id: 'a b' }), { tool: 'Read' });
   });
 });
 
@@ -122,6 +158,17 @@ describe('Claude hooks', () => {
   it('makes permission and idle items from a bounded, cleaned message; a stop finishes the turn', () => {
     const permission = parseClaudeHook('permission', { message: 'Claude needs your permission to use Bash\u0007\u001b[31m', session_id: UUID });
     assert.deepEqual(permission.signals, [{ type: 'permission', title: 'Claude needs your permission to use Bash[31m', detail: { text: 'Claude needs your permission to use Bash[31m' } }]);
+    // A cut command keeps its whole length, so the preview counts what it leaves out from the real command.
+    const long = parseClaudeHook('tool-start', { tool_use_id: 't9', tool_name: 'Bash', tool_input: { command: 'y'.repeat(10_000) } }).toolCall!;
+    assert.equal(long.commandChars, 10_000);
+    assert.equal(long.inexact, true);
+    // A call notify could only scan (a 100 KB command): its ID and tool, no command, and inexact.
+    assert.deepEqual(parseClaudeHook('tool-start', { tool_use_id: 'toolu_big', tool_name: 'Bash', hangar_cut: true }).toolCall, { agentRequestId: 'toolu_big', tool: 'Bash', inexact: true });
+    assert.deepEqual(parseClaudeHook('tool-start', { tool_use_id: 'toolu_big', tool_name: 'Ba sh', hangar_cut: true }).toolCall, { agentRequestId: 'toolu_big', inexact: true });
+    // The tool the prompt names, only from an exact tail: a preview must be for that tool's call.
+    assert.deepEqual(parseClaudeHook('permission', { message: 'Claude needs your permission to use Bash' }).signals[0], { type: 'permission', title: 'Claude needs your permission to use Bash', detail: { text: 'Claude needs your permission to use Bash' }, forTool: 'Bash' });
+    assert.equal((parseClaudeHook('permission', { message: 'Claude needs your permission to use mcp__gh__create_pr' }).signals[0] as { forTool?: string }).forTool, 'mcp__gh__create_pr');
+    assert.equal((parseClaudeHook('permission', { message: 'Claude needs your permission to use Bash now' }).signals[0] as { forTool?: string }).forTool, undefined);
     assert.equal((parseClaudeHook('permission', { message: 'x'.repeat(5000) }).signals[0] as { title: string }).title.length, 300);
     assert.deepEqual(parseClaudeHook('permission', {}).signals, [{ type: 'permission', title: 'Claude Code needs your permission' }]);
     assert.equal(parseClaudeHook('idle', { message: 'Claude is waiting for your input' }).signals[0]!.type, 'question');

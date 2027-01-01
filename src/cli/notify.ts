@@ -19,10 +19,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOOK_LIMITS, HOOK_PROOF_PATTERN, encodeHookIngress, hookProofInput } from '../protocol/events.ts';
 import { HTTP_LIMITS, parseDiscoveryFile } from '../protocol/http.ts';
+import { topLevelStringField } from '../protocol/json.ts';
 import { isSessionId } from '../protocol/ids.ts';
 import { isAgentKind, type AgentKind } from '../protocol/session.ts';
 
-export const NOTIFY_LIMITS = { totalMs: 750, stdinMs: 400, maxPayloadBytes: HOOK_LIMITS.maxBodyBytes - 1024 } as const;
+/**
+ * maxPayloadBytes is what notify parses and sends; a bigger payload (a large command or tool result) is read up to
+ * maxScanBytes only to find its top-level tool_use_id and tool_name, which come after the tool's input.
+ */
+export const NOTIFY_LIMITS = { totalMs: 750, stdinMs: 400, maxPayloadBytes: HOOK_LIMITS.maxBodyBytes - 1024, maxScanBytes: 1024 * 1024 } as const;
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
@@ -132,14 +137,26 @@ export function parseEventArg(arg: string | undefined): { agent: AgentKind; even
   return { agent: match[1], event: match[2]! };
 }
 
-/** The payload as JSON, or null for none, invalid JSON or an oversized one (the event still counts). */
+/**
+ * The payload as JSON, or null for none, invalid JSON or an oversized one (the event still counts). An oversized
+ * or invalid one keeps its top-level `tool_use_id`, read before the cut, so a tool call's end can still be matched
+ * to its call (section 6.3): `{tool_use_id, hangar_cut: true}`.
+ */
 export function parsePayload(text: string): unknown {
-  if (text.trim() === '' || Buffer.byteLength(text) > NOTIFY_LIMITS.maxPayloadBytes) return null;
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    return null;
+  if (text.trim() === '') return null;
+  if (Buffer.byteLength(text) <= NOTIFY_LIMITS.maxPayloadBytes) {
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      // fall through: keep the ID if there is one
+    }
   }
+  // Only what notify reads (readStdin stops at the scan limit), whatever the caller passes.
+  const scanned = text.slice(0, NOTIFY_LIMITS.maxScanBytes);
+  const id = topLevelStringField(scanned, 'tool_use_id', 128);
+  if (id === undefined || !/^[A-Za-z0-9_.:-]{1,128}$/.test(id)) return null;
+  const tool = topLevelStringField(scanned, 'tool_name', 128);
+  return { tool_use_id: id, ...(tool !== undefined && /^[A-Za-z0-9_.:-]{1,128}$/.test(tool) && { tool_name: tool }), hangar_cut: true };
 }
 
 /** Reads stdin up to the payload limit, for at most `ms`; a terminal or a closed stdin gives ''. */
@@ -159,9 +176,9 @@ export function readStdin(stdin: NodeJS.ReadStream, ms: number): Promise<string>
     };
     const timer = setTimeout(finish, ms);
     stdin.on('data', (chunk: Buffer) => {
-      if (size + chunk.length > NOTIFY_LIMITS.maxPayloadBytes + 1) {
-        chunks.push(chunk.subarray(0, NOTIFY_LIMITS.maxPayloadBytes + 1 - size));
-        size = NOTIFY_LIMITS.maxPayloadBytes + 1;
+      if (size + chunk.length > NOTIFY_LIMITS.maxScanBytes + 1) {
+        chunks.push(chunk.subarray(0, NOTIFY_LIMITS.maxScanBytes + 1 - size));
+        size = NOTIFY_LIMITS.maxScanBytes + 1;
         finish();
         return;
       }

@@ -184,13 +184,105 @@ describe('dashboard (browser)', () => {
     await page.keyboard.press('Enter');
     const inbox = page.getByRole('complementary', { name: 'Inbox' });
     await inbox.getByText('Fake agent needs your permission to use Bash').waitFor();
-    await page.getByRole('navigation').or(page.getByRole('complementary', { name: 'Sessions' })).getByText('Needs you').waitFor();
+    await page.locator('.session-row').getByText('Needs you').waitFor();
+    // The top bar's pill counts it.
+    await page.getByRole('button', { name: '◆ 1 needs you' }).waitFor();
+    await page.locator('[data-testid="terminal"]').click();
     await page.keyboard.type('stop');
     await page.keyboard.press('Enter');
     await inbox.getByRole('button', { name: 'Review' }).waitFor();
     assert.equal(await inbox.getByText('Fake agent needs your permission to use Bash').count(), 0, 'the turn ended, so the permission is superseded');
+    assert.equal(await page.locator('.needs-you-pill').count(), 0, 'nothing needs you now');
     await inbox.getByRole('button', { name: 'Review' }).click();
     await inbox.getByText('No finished turns.').waitFor();
+    // The undo toast: Review is undone within its window, and done again.
+    await inbox.getByRole('status').getByText('Reviewed: Claude Code finished its turn').waitFor();
+    await inbox.getByRole('status').getByRole('button', { name: 'Undo' }).click();
+    await inbox.getByRole('button', { name: 'Review' }).click();
+    await inbox.getByText('No finished turns.').waitFor();
+
+    // A tool call, then the permission prompt: the item previews the call, with the classifier's reason (6.3, 6.10).
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.type('tool');
+    await page.keyboard.press('Enter');
+    await inbox.locator('.item-command', { hasText: 'git push origin main' }).waitFor();
+    await inbox.getByText('Why: Touches a remote: it reaches the network or another machine.').waitFor();
+    assert.match(await inbox.locator('.item-context').innerText(), /^Bash · in \//);
+
+    // The pill takes you to the inbox: focus on its first item.
+    await page.getByRole('button', { name: '◆ 1 needs you' }).click();
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('item-open')), true, 'focus is on the first inbox item');
+    // Snooze: it leaves the list and the count, under "1 snoozed"; the session still says Needs you.
+    await inbox.getByRole('button', { name: /^Snooze: / }).click();
+    await inbox.getByRole('group', { name: 'Snooze for' }).getByRole('button', { name: '15 minutes' }).click();
+    await inbox.getByText('Nothing needs you now.').waitFor();
+    assert.equal(await page.locator('.needs-you-pill').count(), 0, 'a snoozed wait leaves the count');
+    await page.locator('.session-row').getByText('Needs you').waitFor();
+    await inbox.getByRole('button', { name: '1 snoozed' }).click();
+    await inbox.getByText(/^Snoozed until /).waitFor();
+    await inbox.getByRole('button', { name: 'Unsnooze' }).click();
+    await inbox.locator('.item-command', { hasText: 'git push origin main' }).waitFor();
+    // The keys: d dismisses the focused item, and Undo brings it back; ] moves to the next item.
+    await page.getByRole('button', { name: '◆ 1 needs you' }).click();
+    await page.keyboard.press('d');
+    await inbox.getByRole('status').getByText('Dismissed: Fake agent needs your permission to use Bash').waitFor();
+    await inbox.getByText('Nothing needs you.').waitFor();
+    await inbox.getByRole('status').getByRole('button', { name: 'Undo' }).click();
+    await inbox.locator('.item-command', { hasText: 'git push origin main' }).waitFor();
+    await inbox.locator('.item-open').first().focus();
+    await page.keyboard.press(']');
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('item-open')), true, '] stays on an item (it wraps)');
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => document.activeElement?.closest('[data-testid="terminal"]') !== null), true, 'Esc goes back to the terminal');
+    // Dismissed, then the call ends (answered in the terminal): Undo is refused, the agent has moved on.
+    await inbox.getByRole('button', { name: 'Dismiss' }).click();
+    await inbox.getByRole('status').getByRole('button', { name: 'Undo' }).waitFor();
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.type('tool-done');
+    await page.keyboard.press('Enter');
+    await page.locator('.session-head .badge', { hasText: 'Running' }).waitFor();
+    await inbox.getByRole('status').getByRole('button', { name: 'Undo' }).click();
+    await inbox.getByRole('status').getByText("Can't undo: the agent has moved on.").waitFor();
+    await inbox.getByText('Nothing needs you.').waitFor();
+    // Items arriving out of view: "N new ↓" takes you to them. A short window, several waits.
+    const size = page.viewportSize()!;
+    await page.setViewportSize({ width: size.width, height: 420 });
+    for (let i = 0; i < 6; i++) {
+      await page.locator('[data-testid="terminal"]').click();
+      await page.keyboard.type('permission');
+      await page.keyboard.press('Enter');
+      await inbox.locator('.item').nth(i).waitFor();
+    }
+    await inbox.getByRole('button', { name: /^\d+ new ↓$/ }).click();
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('item-open')), true, 'focus on the first new item');
+    // A tab that loads with those waits out of view counts none as new; one that arrives after is "1 new ↓",
+    // and the click shows and focuses that one.
+    const later = await context.newPage();
+    await later.setViewportSize({ width: size.width, height: 420 });
+    await later.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
+    const laterInbox = later.getByRole('complementary', { name: 'Inbox' });
+    await laterInbox.locator('.item').nth(5).waitFor({ state: 'attached' });
+    await later.waitForTimeout(300);
+    assert.equal(await laterInbox.locator('.new-items').count(), 0, 'waits there at load are not new');
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.type('permission');
+    await page.keyboard.press('Enter');
+    await laterInbox.locator('.item').nth(6).waitFor({ state: 'attached' });
+    await laterInbox.getByRole('button', { name: '1 new ↓' }).click();
+    const newest = laterInbox.locator('.item').nth(6);
+    assert.equal(await newest.evaluate((el) => el.contains(document.activeElement)), true, 'the new one is focused');
+    const inView = await newest.evaluate((el) => {
+      const box = el.closest('.inbox')!.getBoundingClientRect();
+      const r = el.getBoundingClientRect();
+      return r.top >= box.top - 1 && r.bottom <= box.bottom + 1;
+    });
+    assert.equal(inView, true, 'and scrolled into view');
+    await later.close();
+    await page.setViewportSize(size);
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.type('stop');
+    await page.keyboard.press('Enter');
+    await inbox.getByText('Nothing needs you.').waitFor();
     assert.match(await terminalText(page), /got permission[\s\S]*got stop/);
     if (process.env['AGENT_HANGAR_SCREENSHOT'] !== undefined) await page.screenshot({ path: process.env['AGENT_HANGAR_SCREENSHOT'] });
 
@@ -262,7 +354,11 @@ describe('dashboard (browser)', () => {
     await page.getByRole('button', { name: /^ui-test/ }).waitFor();
 
     assert.deepEqual([...firstViolations, ...(await watched.violations())], [], 'no CSP violations');
-    assert.deepEqual([...errors, ...watched.errors], [], 'no page errors');
+    // One 409 is expected: the refused Undo once the agent had moved on. The browser logs any error response.
+    const conflict = 'Failed to load resource: the server responded with a status of 409 (Conflict)';
+    const all = [...errors, ...watched.errors];
+    assert.equal(all.filter((e) => e === conflict).length, 1, 'the refused Undo, once');
+    assert.deepEqual(all.filter((e) => e !== conflict), [], 'no page errors');
     await context.close();
   });
 

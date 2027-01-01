@@ -15,12 +15,17 @@ import {
   deriveSessionAttention,
   openInbox,
   readyForReview,
+  reopenItem,
   resolveItem,
   restartSession,
+  snoozeItem,
   type AttentionSignal,
   type InboxItem,
+  type ReopenError,
   type ResolveError,
   type ResolveRequest,
+  type SnoozeError,
+  type SnoozeRequest,
   type SessionAttention,
   type SessionInboxState,
   type TransitionResult,
@@ -37,8 +42,8 @@ export interface InboxOptions {
 
 export class InboxError extends Error {
   override name = 'InboxError';
-  readonly code: ResolveError;
-  constructor(code: ResolveError, message: string) {
+  readonly code: ResolveError | SnoozeError | ReopenError;
+  constructor(code: ResolveError | SnoozeError | ReopenError, message: string) {
     super(message);
     this.code = code;
   }
@@ -49,6 +54,10 @@ export class InboxManager {
   readonly #now: () => number;
   readonly #sessions = new Map<string, SessionInboxState>();
   #writing: Promise<void> = Promise.resolve();
+  /** For undo (in memory: the window is seconds): the order of each session's latest signal and of each resolve. */
+  #seq = 0;
+  readonly #lastSignal = new Map<string, number>();
+  readonly #resolvedSeq = new Map<string, number>();
   #dirty = false;
 
   constructor(options: InboxOptions) {
@@ -110,6 +119,7 @@ export class InboxManager {
   }
 
   apply(sessionId: string, signals: readonly AttentionSignal[]): void {
+    if (signals.length > 0) this.#lastSignal.set(sessionId, ++this.#seq);
     for (const signal of signals) {
       const before = this.attention(sessionId);
       const result = applySignal(sessionId, this.#state(sessionId), signal, { now: this.#now(), newId: (kind) => makeId(kind, this.#now(), randomBytes(10)) });
@@ -133,11 +143,42 @@ export class InboxManager {
   }
 
   resolve(itemId: string, request: ResolveRequest): InboxItem {
+    const item = this.#change(itemId, (state) => resolveItem(state, itemId, request, LOCAL_OWNER, this.#now()), "the item can't be resolved");
+    this.#resolvedSeq.set(itemId, ++this.#seq);
+    // Only the latest few are kept: an undo is for the last seconds.
+    if (this.#resolvedSeq.size > 64) this.#resolvedSeq.delete(this.#resolvedSeq.keys().next().value!);
+    return item;
+  }
+
+  /** Snoozes an open inbox item, or ends its snooze (section 6.1). */
+  snooze(itemId: string, request: SnoozeRequest): InboxItem {
+    return this.#change(itemId, (state) => snoozeItem(state, itemId, request, this.#now()), "the item can't be snoozed");
+  }
+
+  /** Undoes a Dismiss or Review from the dashboard, within its undo window. */
+  reopen(itemId: string): InboxItem {
+    const resolved = this.#resolvedSeq.get(itemId);
+    const sessionId = [...this.#sessions].find(([, s]) => s.items.some((i) => i.id === itemId))?.[0];
+    // The agent reported anything since (the call ended, a new turn): the item is no longer what it was.
+    if (sessionId !== undefined && resolved !== undefined && (this.#lastSignal.get(sessionId) ?? 0) > resolved) {
+      throw new InboxError('moved_on', "can't undo: the agent has moved on");
+    }
+    if (sessionId !== undefined && resolved === undefined) throw new InboxError('undo_expired', "the item can't be reopened: undo expired");
+    const item = this.#change(itemId, (state) => reopenItem(state, itemId, LOCAL_OWNER, this.#now()), "the item can't be reopened");
+    this.#resolvedSeq.delete(itemId);
+    return item;
+  }
+
+  #change<E extends ResolveError | SnoozeError | ReopenError>(
+    itemId: string,
+    transition: (state: SessionInboxState) => { ok: true; result: TransitionResult } | { ok: false; error: E },
+    what: string,
+  ): InboxItem {
     for (const [sessionId, state] of this.#sessions) {
       if (!state.items.some((i) => i.id === itemId)) continue;
       const before = this.attention(sessionId);
-      const result = resolveItem(state, itemId, request, LOCAL_OWNER, this.#now());
-      if (!result.ok) throw new InboxError(result.error, `the item can't be resolved: ${result.error.replace(/_/g, ' ')}`);
+      const result = transition(state);
+      if (!result.ok) throw new InboxError(result.error, `${what}: ${result.error.replace(/_/g, ' ')}`);
       this.#commit(sessionId, result.result, before);
       return result.result.updated[0]!;
     }
@@ -151,7 +192,10 @@ export class InboxManager {
   }
 
   #commit(sessionId: string, result: TransitionResult, before: SessionAttention): void {
+    const previous = this.#sessions.get(sessionId);
     this.#sessions.set(sessionId, result.state);
+    // Nothing changed (a tool call while already running, Claude Code's hooks report every one): no write, no event.
+    if (previous !== undefined && previous.lifecycle === result.state.lifecycle && result.created.length === 0 && result.updated.length === 0 && result.removed.length === 0) return;
     for (const item of result.created) this.#o.events.publish('inbox.created', { item });
     for (const item of result.updated) this.#o.events.publish('inbox.updated', { item });
     const after = this.attention(sessionId);

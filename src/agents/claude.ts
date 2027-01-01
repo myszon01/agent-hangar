@@ -9,8 +9,8 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { isUuid, posixQuote } from '../protocol/argv.ts';
-import type { AttentionSignal } from '../protocol/inbox.ts';
-import { cleanText, isRecord } from '../protocol/json.ts';
+import type { AttentionSignal, ToolCall } from '../protocol/inbox.ts';
+import { cleanText, isRecord, showText } from '../protocol/json.ts';
 import { readUserStatusLine, type UserStatusLine } from './claude-statusline.ts';
 import { detectAgent, refuseUnsafeBatch } from './shim.ts';
 import { LaunchRefusedError, type AccountInfo, type AgentAdapter, type HookResult, type LaunchInput, type LaunchSpec } from './adapter.ts';
@@ -24,6 +24,10 @@ export const CLAUDE_SETTINGS_FILE = 'claude-settings.json';
 export const CLAUDE_HOOKS = [
   { hook: 'SessionStart', event: 'session-start' },
   { hook: 'UserPromptSubmit', event: 'prompt' },
+  // Every tool call, read-only: the call's tool, command or file give a permission item that follows its preview.
+  // The hook never decides (notify never exits 2 or prints), so the agent's own permission prompt is unchanged.
+  { hook: 'PreToolUse', event: 'tool-start' },
+  { hook: 'PostToolUse', event: 'tool-end' },
   { hook: 'Notification', matcher: 'permission_prompt', event: 'permission' },
   { hook: 'Notification', matcher: 'idle_prompt', event: 'idle' },
   { hook: 'Stop', event: 'stop' },
@@ -31,6 +35,57 @@ export const CLAUDE_HOOKS = [
 ] as const;
 
 const MAX_MESSAGE_CHARS = 300;
+/** The `timeout` of each hook Hangar injects, in seconds (Claude Code's unit). */
+export const CLAUDE_HOOK_TIMEOUT_S = 5;
+const MAX_TOOL_CHARS = 64;
+const MAX_COMMAND_CHARS = 4096;
+const MAX_PATH_CHARS = 4096;
+const REQUEST_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+/** `tool_use_id`, if it is a plain ID. */
+function toolUseId(payload: unknown): string | undefined {
+  return isRecord(payload) && typeof payload.tool_use_id === 'string' && REQUEST_ID.test(payload.tool_use_id) ? payload.tool_use_id : undefined;
+}
+
+/**
+ * The tool call of a `PreToolUse` payload: only `tool_use_id`, `tool_name`, `cwd` and, from `tool_input`, the
+ * shell `command` or the file (`file_path`, `notebook_path`). Nothing else of the input (a file's new contents, an
+ * edit's text) is read. Hidden characters are shown as `<U+XXXX>`; a field cut or with any of them makes the call
+ * `inexact`. An unreadable payload (too big
+ * for notify, say) still gives a call, with nothing in it: the coordinator then knows a call it can't name is open.
+ */
+export function claudeToolCall(payload: unknown): ToolCall {
+  const call: ToolCall = {};
+  const id = toolUseId(payload);
+  if (id !== undefined) call.agentRequestId = id;
+  if (!isRecord(payload)) return call;
+  // notify kept only the ID and tool name of a payload too big to read: the call is known, what it does isn't.
+  if (payload.hangar_cut === true) {
+    call.inexact = true;
+    if (typeof payload.tool_name === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(payload.tool_name)) call.tool = payload.tool_name;
+    return call;
+  }
+  // Shown as it is, with hidden characters as <U+XXXX>: a preview never hides part of a command.
+  const field = (value: unknown, max: number, multiline = false): string | undefined => {
+    if (typeof value !== 'string' || value === '') return undefined;
+    const cleaned = showText(value, max, { multiline });
+    if (cleaned !== value) call.inexact = true;
+    return cleaned === '' ? undefined : cleaned;
+  };
+  const tool = field(payload.tool_name, MAX_TOOL_CHARS);
+  if (tool !== undefined) call.tool = tool;
+  const cwd = field(payload.cwd, MAX_PATH_CHARS);
+  if (cwd !== undefined && path.isAbsolute(cwd)) call.cwd = cwd;
+  const input = payload.tool_input;
+  if (isRecord(input)) {
+    const command = field(input.command, MAX_COMMAND_CHARS, true);
+    if (command !== undefined) call.command = command;
+    if (command !== undefined && typeof input.command === 'string' && input.command.length > command.length) call.commandChars = input.command.length;
+    const file = field(input.file_path ?? input.notebook_path, MAX_PATH_CHARS);
+    if (file !== undefined) call.path = file;
+  }
+  return call;
+}
 
 /** The hook command string Claude Code runs (through a POSIX shell, Git Bash on Windows). */
 export function claudeHookCommand(notifyCommand: readonly string[], event: string, platform: NodeJS.Platform = process.platform): string {
@@ -61,9 +116,10 @@ export function statusLineScript(notifyCommand: readonly string[]): string | und
  * padding, refresh interval and vim-indicator choice.
  */
 export function claudeSettings(notifyCommand: readonly string[], platform: NodeJS.Platform = process.platform, statusLine?: { script: string; cacheFile: string; own?: UserStatusLine | undefined }): unknown {
-  const hooks: Record<string, { matcher?: string; hooks: { type: 'command'; command: string }[] }[]> = {};
+  const hooks: Record<string, { matcher?: string; hooks: { type: 'command'; command: string; timeout: number }[] }[]> = {};
   for (const h of CLAUDE_HOOKS) {
-    const entry = { ...('matcher' in h && { matcher: h.matcher }), hooks: [{ type: 'command' as const, command: claudeHookCommand(notifyCommand, h.event, platform) }] };
+    // A timeout (seconds) as well as notify's own 750 ms: Claude Code is never held up long by a hook of ours.
+    const entry = { ...('matcher' in h && { matcher: h.matcher }), hooks: [{ type: 'command' as const, command: claudeHookCommand(notifyCommand, h.event, platform), timeout: CLAUDE_HOOK_TIMEOUT_S }] };
     (hooks[h.hook] ??= []).push(entry);
   }
   if (statusLine === undefined) return { hooks };
@@ -89,7 +145,10 @@ function boundedMessage(payload: unknown): string | undefined {
   return text === '' ? undefined : text;
 }
 
-/** Interprets a Claude Code hook. Only `session_id` (a UUID) and the notification `message` are read. */
+/**
+ * Interprets a Claude Code hook. Only `session_id` (a UUID), the notification `message` and, for tool hooks, what
+ * claudeToolCall reads are read.
+ */
 export function parseClaudeHook(event: string, payload: unknown): HookResult {
   const signals: AttentionSignal[] = [];
   const result: HookResult = { signals };
@@ -103,9 +162,23 @@ export function parseClaudeHook(event: string, payload: unknown): HookResult {
     case 'prompt':
       signals.push({ type: 'prompt-submitted' });
       break;
-    case 'permission':
-      signals.push({ type: 'permission', title: message ?? 'Claude Code needs your permission', ...(message !== undefined && { detail: { text: message } }) });
+    case 'tool-start': {
+      const call = claudeToolCall(payload);
+      result.toolCall = call;
+      signals.push({ type: 'tool-started', ...(call.agentRequestId !== undefined && { agentRequestId: call.agentRequestId }) });
       break;
+    }
+    case 'tool-end': {
+      const id = toolUseId(payload);
+      signals.push({ type: 'tool-finished', ...(id !== undefined && { agentRequestId: id }) });
+      break;
+    }
+    case 'permission': {
+      // Claude Code's prompt names the tool: "Claude needs your permission to use Bash".
+      const forTool = message !== undefined ? /needs your permission to use ([A-Za-z0-9_.:-]{1,128})$/.exec(message)?.[1] : undefined;
+      signals.push({ type: 'permission', title: message ?? 'Claude Code needs your permission', ...(message !== undefined && { detail: { text: message } }), ...(forTool !== undefined && { forTool }) });
+      break;
+    }
     case 'idle':
       signals.push({ type: 'question', title: message ?? 'Claude Code is waiting for your input', ...(message !== undefined && { detail: { text: message } }) });
       break;

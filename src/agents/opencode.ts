@@ -19,7 +19,8 @@ import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { AttentionSignal } from '../protocol/inbox.ts';
-import { cleanText, isRecord } from '../protocol/json.ts';
+import { cleanText, isRecord, showText } from '../protocol/json.ts';
+import { classifyRisk } from '../protocol/risk.ts';
 import { LaunchRefusedError, type AgentAdapter, type HookResult, type LaunchInput, type LaunchSpec } from './adapter.ts';
 import { notifySender, payloadSpend, payloadText } from './script.ts';
 import { detectAgent, refuseUnsafeBatch } from './shim.ts';
@@ -106,10 +107,18 @@ export function parseOpencodeHook(event: string, payload: unknown): HookResult {
       const patterns = isRecord(payload) && Array.isArray(payload['patterns']) ? payload['patterns'].slice(0, 3).map((p) => (typeof p === 'string' ? cleanText(p, 100).trim() : '')).filter((p) => p !== '') : [];
       const id = payloadText(payload, 'id');
       const what = permission !== undefined ? `${permission}${patterns.length > 0 ? `: ${patterns.join(', ')}` : ''}` : undefined;
+      // A bash permission's one pattern is its command as OpenCode reports it, which leaves parts out (cd, pushd,
+      // set-location). So it may only raise the rating: destructive or touches-remote from the classifier, never
+      // lower than unknown. Only when it arrived whole (the plugin cuts at 300) with no hidden characters.
+      const raw = isRecord(payload) && Array.isArray(payload['patterns']) && payload['patterns'].length === 1 ? payload['patterns'][0] : undefined;
+      const command = permission === 'bash' && typeof raw === 'string' && raw !== '' && raw.length < 300 ? raw : undefined;
+      const exact = command !== undefined && showText(command, 300) === command;
+      const raises = exact && ['destructive', 'touches-remote'].includes(classifyRisk({ tool: 'bash', command }));
       signals.push({
         type: 'permission',
         title: permission !== undefined ? `OpenCode asks to use ${permission}` : 'OpenCode needs your permission',
-        ...(what !== undefined && { detail: { text: what.slice(0, 300) } }),
+        ...(what !== undefined && { detail: { text: what.slice(0, 300), ...(command !== undefined && { tool: 'bash', command: showText(command, 300), note: 'as-reported' as const }) } }),
+        ...(raises && { request: { tool: 'bash', command } }),
         ...(id !== undefined && REQUEST_PATTERN.test(id) && { agentRequestId: id }),
       });
       break;

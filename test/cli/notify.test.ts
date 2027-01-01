@@ -81,6 +81,8 @@ function run(args: string[], env: Record<string, string>, stdin = ''): Promise<{
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => (err += d));
     child.on('exit', (code) => resolve({ code, out, err, ms: Date.now() - started }));
+    // notify reads at most its payload limit and may exit before a bigger payload is written.
+    child.stdin.on('error', () => {});
     child.stdin.end(stdin);
   });
 }
@@ -101,6 +103,25 @@ describe('notify', () => {
     const parsed = parseHookIngress(r!.body);
     assert.ok(parsed.ok);
     if (parsed.ok) assert.deepEqual(parsed.body, { v: 1, agent: 'claude', event: 'stop', payload: { session_id: 'x', hook_event_name: 'Stop' } });
+  });
+
+  it('runs as PreToolUse and PostToolUse without a word on stdout and exits 0, so it never decides for Claude', async () => {
+    // Claude Code reads a PreToolUse hook's stdout (a JSON decision) and exit code (2 blocks the tool): both stay
+    // empty and 0, with a coordinator, without one, and with a payload too big to read.
+    const call = { session_id: 'x', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'toolu_1', tool_input: { command: 'rm -rf /' } };
+    const big = { ...call, tool_input: { command: 'x'.repeat(200_000) } };
+    const nobody = { ...env(), AGENT_HANGAR_URL: `http://127.0.0.1:${squatterPort + 1}/` };
+    for (const [event, payload, environment] of [
+      ['claude:tool-start', call, env()],
+      ['claude:tool-end', { ...call, hook_event_name: 'PostToolUse', tool_response: {} }, env()],
+      ['claude:tool-start', big, env()],
+      ['claude:tool-start', call, nobody],
+      ['claude:tool-start', call, {}],
+    ] as const) {
+      received.length = 0;
+      const result = await run([event], environment, JSON.stringify(payload));
+      assert.deepEqual([result.code, result.out, result.err], [0, '', ''], `${event} ${JSON.stringify(environment).length}`);
+    }
   });
 
   it('takes the payload from the last argument (Codex)', async () => {
@@ -175,6 +196,19 @@ describe('notify', () => {
     }
     assert.equal(notifyTarget({ ...env(), AGENT_HANGAR_SESSION_ID: '../x' }), undefined);
     assert.equal(notifyTarget({ ...env(), AGENT_HANGAR_HOOK_TOKEN: 'short' }), undefined);
+  });
+
+  it('keeps the tool_use_id of a payload too big to read, and nothing else of it', () => {
+    const big = JSON.stringify({ session_id: 'x', tool_use_id: 'toolu_9', tool_response: { stdout: 'z'.repeat(200_000) } });
+    assert.deepEqual(parsePayload(big), { tool_use_id: 'toolu_9', hangar_cut: true });
+    // Claude Code's order: the ID and tool name after a 100 KB command are still found (scanned, not sent).
+    const pre = JSON.stringify({ session_id: 'x', tool_name: 'Bash', tool_input: { command: 'z'.repeat(100_000) }, tool_use_id: 'toolu_big' });
+    assert.deepEqual(parsePayload(pre), { tool_use_id: 'toolu_big', tool_name: 'Bash', hangar_cut: true });
+    // Past the scan limit, a nested one, or one with other characters: none.
+    assert.equal(parsePayload(JSON.stringify({ tool_response: { stdout: 'z'.repeat(NOTIFY_LIMITS.maxScanBytes) }, tool_use_id: 'late' })), null);
+    assert.equal(parsePayload(`{"tool_input":{"tool_use_id":"forged"},"x":"${'z'.repeat(200_000)}"}`), null);
+    assert.equal(parsePayload('{"tool_use_id":"a b","x":'), null);
+    assert.deepEqual(parsePayload('{"tool_use_id":"t1","x":'), { tool_use_id: 't1', hangar_cut: true }, 'invalid JSON keeps it too');
   });
 
   it('parses its arguments and payload strictly', () => {
