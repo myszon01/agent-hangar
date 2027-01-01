@@ -9,6 +9,7 @@ import { INBOX_LIMITS, displayPath, isSnoozed, previewText, type InboxItem } fro
 import { riskReason } from '../../src/protocol/risk.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api } from './api.ts';
+import { composing } from './key-guard.ts';
 
 const RISK_LABEL: Record<InboxItem['risk'], string> = {
   'read-only': 'Read-only',
@@ -135,7 +136,7 @@ export function Inbox(props: InboxProps) {
   }, [unseen, props.listRef]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
-    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.altKey || e.ctrlKey || e.metaKey || composing(e.nativeEvent)) return;
     const target = e.target as HTMLElement;
     if (target.closest('input, select, textarea, [contenteditable="true"]') !== null) return;
     const opens = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('.item-open')];

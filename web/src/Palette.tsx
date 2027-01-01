@@ -5,6 +5,7 @@
  * & remove's confirmation), so the confirmation is the same as with the mouse. Names are text, rendered as text.
  */
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { composing } from './key-guard.ts';
 
 export interface PaletteEntry {
   id: string;
@@ -72,6 +73,8 @@ export function Palette(props: PaletteProps) {
     entry.run();
   };
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    // Committing IME text (Enter, Tab) is typing, not a choice.
+    if (composing(e.nativeEvent)) return;
     const selected = shown[active];
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();

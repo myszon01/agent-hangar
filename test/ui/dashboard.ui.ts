@@ -1550,11 +1550,107 @@ describe('dashboard (browser)', () => {
     await page.keyboard.press('Tab');
     await palette.getByRole('option', { name: /^Close & remove .*\(asks first\)$/ }).click();
     await page.getByRole('group', { name: 'Confirm removal' }).waitFor();
-    await page.waitForFunction(() => document.activeElement?.textContent === 'Remove');
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Keep');
     assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'nothing removed yet');
     await page.keyboard.press('Escape');
     await page.getByRole('group', { name: 'Confirm removal' }).waitFor({ state: 'detached' });
     assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'kept');
+    await context.close();
+  });
+
+  it('a held key acts only where it went down: held Enter never reaches the agent, Stop or Remove after a palette entry or a button moved focus', async () => {
+    const link = await openDashboard(paths, (await findCoordinator(paths))!, { print: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const { errors } = await watch(page);
+    await page.goto(link.codeUrl!);
+    /** Enter pressed and held: the first keydown, `repeats` auto-repeat keydowns ~30 ms apart, then the keyup. */
+    const holdEnter = async (repeats = 5) => {
+      await page.keyboard.down('Enter');
+      await new Promise((resolve) => setTimeout(resolve, 550));
+      for (let i = 0; i < repeats; i++) {
+        await page.keyboard.down('Enter'); // already down: Playwright sends it as a repeat
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      await page.keyboard.up('Enter');
+    };
+    const gots = async () => ((await terminalText(page)).match(/got/g) ?? []).length;
+
+    // A held Enter on New session opens the launcher once and doesn't submit it.
+    await page.getByRole('button', { name: 'New session' }).focus();
+    await holdEnter();
+    await page.getByRole('form', { name: 'New session' }).waitFor();
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByLabel('Name (optional)').fill('held-keys');
+    await page.getByRole('button', { name: 'Start session' }).click();
+    await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+    const id = coordinator.sessions.views().find((v) => v.name === 'held-keys')!.id;
+
+    // In the terminal a held key still repeats for the agent.
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.down('x');
+    for (let i = 0; i < 4; i++) await page.keyboard.down('x');
+    await page.keyboard.up('x');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got xxxxx'));
+
+    // 1. Palette, Tab, Open with a held Enter: focus lands in the terminal, and no repeat reaches the agent.
+    await page.keyboard.press('F6');
+    const before = await gots();
+    await page.keyboard.press('Control+KeyK');
+    const palette = page.getByRole('dialog', { name: 'Command palette' });
+    await palette.waitFor();
+    await page.keyboard.type('held-keys');
+    await page.keyboard.press('Tab');
+    await palette.getByRole('option').filter({ hasText: /^Open held-keys/ }).waitFor();
+    await holdEnter();
+    await palette.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.closest('[data-testid="terminal"]') !== null);
+    await page.keyboard.type('marker');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got marker'));
+    assert.equal(await gots(), before + 1, 'only the line typed afterwards reached the agent');
+
+    // 2. Palette, Stop… with a held Enter: focus on Stop, and the session still runs.
+    await page.keyboard.press('F6');
+    await page.keyboard.press('Control+KeyK');
+    await page.keyboard.type('held-keys');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('ArrowDown');
+    await holdEnter();
+    await palette.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-action') === 'stop');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(coordinator.sessions.views().find((v) => v.id === id)?.status, 'running', 'a held Enter did not press Stop');
+
+    // IME: an Enter that commits composed text runs nothing in the palette, and a composing key is no shortcut.
+    await page.keyboard.press('Control+KeyK');
+    await page.keyboard.type('held');
+    await page.locator('#palette-input').dispatchEvent('keydown', { key: 'Enter', code: 'Enter', isComposing: true, keyCode: 229, bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await palette.count(), 1, 'the palette is still open');
+    await page.keyboard.press('Escape');
+    await palette.waitFor({ state: 'detached' });
+    await page.locator('.session-head [data-action="stop"]').dispatchEvent('keydown', { key: '?', code: 'Slash', shiftKey: true, isComposing: true, keyCode: 229, bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await page.locator('dialog[open]').count(), 0, 'no shortcut while composing');
+
+    // 3. Stopped: a held Enter on Close & remove opens the confirmation with Keep focused, and removes nothing;
+    // holding Enter on Remove itself needs a fresh press there.
+    await page.getByRole('button', { name: 'Stop' }).click();
+    await page.getByRole('button', { name: 'Close & remove' }).waitFor();
+    await page.getByRole('button', { name: 'Close & remove' }).focus();
+    await holdEnter();
+    const confirm = page.getByRole('group', { name: 'Confirm removal' });
+    await confirm.waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Keep');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'a held Enter removed nothing');
+    await confirm.getByRole('button', { name: 'Keep' }).click();
+    await confirm.waitFor({ state: 'detached' });
+    assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'kept');
+    assert.deepEqual(errors, []);
     await context.close();
   });
 

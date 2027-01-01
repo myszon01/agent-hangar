@@ -647,12 +647,13 @@ export function App() {
                   }}
                 >
                   Remove this session and its inbox items?
-                  <button type="button" className="danger" autoFocus onClick={() => void run(async () => {
+                  {/* Keep has focus: Enter or a held key never removes (section 6.14). */}
+                  <button type="button" className="danger" onClick={() => void run(async () => {
                     await api('DELETE', `/api/sessions/${current.id}`);
                     setConfirmRemove(false);
                     setSelected(undefined);
                   })}>Remove</button>
-                  <button type="button" onClick={() => setConfirmRemove(false)}>Keep</button>
+                  <button type="button" autoFocus onClick={() => setConfirmRemove(false)}>Keep</button>
                 </span>
               )}
             </header>

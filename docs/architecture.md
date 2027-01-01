@@ -1505,8 +1505,19 @@ Browsers keep Ctrl+N, Ctrl+T and Ctrl+W for themselves in a normal tab (Chrome n
 New session is **Alt+N**; Ctrl+N works as well where the browser does pass it on (an installed app window,
 some other browsers), and the palette's New session always works. The Alt shortcuts are matched by key
 position (`KeyboardEvent.code`), since on a Mac Alt+N types a character. Ctrl+Alt combinations are never taken
-(AltGr is Ctrl+Alt on Windows). The inbox keys (`]`, `[`, `d`, `Esc`, [6.1](#61-model)) and the sidebar's
+(AltGr is Ctrl+Alt on Windows), nor any key that is part of an IME composition (`isComposing`, or key code 229),
+in the global shortcuts, the palette and the inbox. The inbox keys (`]`, `[`, `d`, `Esc`, [6.1](#61-model)) and the sidebar's
 Alt+↑/↓ act only with focus there.
+
+**A held key acts only where it went down** (`web/src/key-guard.ts`, one listener on the window, in the capture
+phase, before React, xterm.js and the browser's default actions). When a press runs something that moves focus
+(a palette entry, a shortcut, a button opening a confirmation), the key's auto-repeats would otherwise land on
+the new focus: a held Enter would answer the agent's prompt in the terminal, or press Stop or Remove. So a
+repeat counts only on the element where the key went down; anywhere else that key is dropped until its keyup,
+the keyup too (Space presses a button on keyup). A repeat of a key the page never saw go down is dropped. Keys
+that only move focus (Tab, the arrows, Home, End, Page Up/Down) may follow it, except into the terminal. A key
+held in the terminal repeats for the agent as usual. Every confirmation opens with its safe choice focused
+(Keep, Keep it, Cancel), so Enter there never removes; removing takes a press on Remove itself.
 
 **The palette** (Ctrl+K) finds a session by name, group, folder or agent and opens it. **Tab** lists the
 selected session's actions, and **`>`** lists the commands, each with its shortcut. An action that ends or

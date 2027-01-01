@@ -203,6 +203,10 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    - **Ctrl+K** and type `>`: every command with its shortcut. `>focus`, **Enter**: the sidebar and the inbox go,
      and a bar says "Focus mode" (with "◆ 1 needs you" when something waits). **Alt+Z** brings them back;
    - **?** lists every shortcut; **Esc** closes it, and focus is back where it was;
+   - a held key acts only where you pressed it: in the palette, pick **Open** for a running session and hold
+     **Enter** for a second. You land in its terminal and the agent gets no Enter (a held key in the terminal still
+     repeats as usual). Holding Enter on **Close & remove** opens the question with **Keep** selected, and removes
+     nothing;
    - with a screen reader (VoiceOver, NVDA): when an item reaches the inbox it says "New in the inbox: …" and "1
      needs you", at most every few seconds. With reduced motion turned on in your system, nothing animates and the
      terminal cursor doesn't blink.

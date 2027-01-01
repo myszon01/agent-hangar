@@ -43,6 +43,8 @@ export function shortcutKeys(id: ShortcutId): string {
 export type GlobalAction = 'palette' | 'new-session' | 'focus-mode' | 'help' | 'next-pane' | 'previous-pane';
 
 interface KeyLike {
+  isComposing?: boolean;
+  keyCode?: number;
   key: string;
   code: string;
   altKey: boolean;
@@ -56,6 +58,8 @@ interface KeyLike {
  * character, and `e.key` is that character.
  */
 export function globalAction(e: KeyLike): GlobalAction | undefined {
+  // Part of an IME composition: typing, never a shortcut.
+  if (e.isComposing === true || e.keyCode === 229) return undefined;
   const mod = e.ctrlKey !== e.metaKey; // exactly one of them
   if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyK') return 'palette';
   if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyN') return 'new-session';
