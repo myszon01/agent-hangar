@@ -26,7 +26,7 @@ export interface SpendView {
 export interface SpendCapView {
   microUsd: number;
   usedMicroUsd: number;
-  /** The session was stopped at it; a Resume allows another cap's worth. */
+  /** The session was stopped at it; it stays capped: Resume only with a cap above its use, or Restart fresh. */
   reached: boolean;
   /** The session's whole spend, when the cap counts from a resume after a stop at it (else null). */
   totalMicroUsd: number | null;
@@ -83,8 +83,8 @@ export function spendText(spend: SpendView): string {
 }
 
 export function capText(cap: SpendCapView): string {
-  if (cap.reached) return `Stopped at its spend cap of ${formatUsd(cap.microUsd)}. Resume allows another ${formatUsd(cap.microUsd)}.`;
-  if (cap.totalMicroUsd !== null) return `Spend cap ${formatUsd(cap.microUsd)}: ${formatUsd(cap.usedMicroUsd)} used since the resume (${formatUsd(cap.totalMicroUsd)} in total)`;
+  if (cap.reached) return `Stopped at its spend cap of ${formatUsd(cap.microUsd)}. Raise the cap to resume, or Restart fresh to count from $0.`;
+  if (cap.totalMicroUsd !== null) return `Spend cap ${formatUsd(cap.microUsd)}: ${formatUsd(cap.usedMicroUsd)} used since Restart fresh (${formatUsd(cap.totalMicroUsd)} in total)`;
   return `Spend cap ${formatUsd(cap.microUsd)}: ${formatUsd(cap.usedMicroUsd)} used`;
 }
 
@@ -106,7 +106,21 @@ export function capEndedText(cap: SpendCapView): string {
 }
 
 export const CAP_STOP_TEXT =
-  'Spend is reported when a turn ends, so it may have gone over by up to one turn. Resume to carry on: that allows another cap\'s worth.';
+  'Spend is reported when a turn ends, so it may have gone over by up to one turn. It stays capped: to resume, raise the cap above what it has used. Restart fresh starts a new conversation that counts from $0.';
+
+/**
+ * Why Resume is refused at the cap (maintainer decision 2027-01-01: a session stopped at its cap stays capped).
+ * Also the reason the dashboard shows next to a disabled Resume.
+ */
+export function capResumeRefusal(cap: SpendCap, spentMicroUsd: number): string {
+  const used = capUsed(cap, spentMicroUsd);
+  return `${capEndedText({ microUsd: cap.microUsd, usedMicroUsd: used, reached: true, totalMicroUsd: null })}: raise the cap above ${formatUsd(used)} to resume`;
+}
+
+/** The smallest raised cap, in micro-dollars, that lets a capped session resume: the next cent above its use. */
+export function capResumeMinimum(usedMicroUsd: number): number {
+  return (Math.floor(usedMicroUsd / 10_000) + 1) * 10_000;
+}
 
 /** For the launcher: what the cap is and isn't. */
 export const CAP_NOTE =

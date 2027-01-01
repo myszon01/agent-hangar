@@ -50,6 +50,15 @@ export function isPlausiblePath(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= SESSION_LIMITS.maxPathChars && !value.includes('\0');
 }
 
+/** `POST /api/sessions/:id/resume`'s optional body: a raised spend cap, for a session stopped at its cap. */
+export function parseResumeRequest(body: unknown): { spendCapMicroUsd?: number } | undefined {
+  if (body === undefined || body === null) return {};
+  if (!isRecord(body) || !onlyKeys(body, ['spendCapUsd'])) return undefined;
+  if (body['spendCapUsd'] === undefined) return {};
+  const cap = parseSpendCapUsd(body['spendCapUsd']);
+  return cap === undefined ? undefined : { spendCapMicroUsd: cap };
+}
+
 export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
   if (!isRecord(body) || !onlyKeys(body, ['kind', 'cwd', 'name', 'groupId', 'newGroup', 'model', 'spendCapUsd', 'cols', 'rows'])) return undefined;
   const { kind, cwd, name, groupId, newGroup, model, spendCapUsd, cols, rows } = body;

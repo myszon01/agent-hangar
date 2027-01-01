@@ -33,7 +33,7 @@ import {
   type HealthResponse,
 } from '../protocol/http.ts';
 import { isRecord, parseJsonStrict } from '../protocol/json.ts';
-import { MODEL_RULE, isModelName } from '../protocol/session.ts';
+import { MODEL_RULE, isModelName, type SessionView } from '../protocol/session.ts';
 import { TERMINAL_SUBPROTOCOL } from '../protocol/version.ts';
 import { terminalText } from '../protocol/terminal-text.ts';
 import { CREDENTIAL_PATTERN, TERMINAL_CLOSE, parseResumeOffset, parseTerminalAuthFrame } from '../protocol/terminal.ts';
@@ -45,7 +45,7 @@ import { InboxError, type InboxManager } from './inbox.ts';
 import { parseResolveRequest } from '../protocol/inbox.ts';
 import { isInboxItemId } from '../protocol/ids.ts';
 import { FULL_LOG_BYTES, SessionError, type SessionManager } from './sessions.ts';
-import { SESSION_ERRORS, parseLaunchRequest, parseSessionPatch, sessionIdFromPath } from '../protocol/api.ts';
+import { SESSION_ERRORS, parseLaunchRequest, parseResumeRequest, parseSessionPatch, sessionIdFromPath } from '../protocol/api.ts';
 import { parseGitCheckRequest } from '../protocol/git.ts';
 import { checkSessionName } from '../protocol/groups.ts';
 import { SPEND_CAP_LIMITS, parseSpendCapUsd } from '../protocol/spend.ts';
@@ -412,13 +412,19 @@ export class CoordinatorServer {
         return sendJson(res, 200, { session: sessions.patch(id, patch) });
       }
       if (method !== 'POST' || (action !== 'stop' && action !== 'resume' && action !== 'restart' && action !== 'attention/ack')) throw notFound();
-      await readJsonBody(req);
+      const actionBody = await readJsonBody(req);
       if (action === 'attention/ack') {
         sessions.acknowledge(id);
         return sendJson(res, 200, { session: sessions.view(id) });
       }
       if (action === 'stop') return sendJson(res, 200, { session: await sessions.stop(id) });
-      const resumed = action === 'restart' ? await sessions.restartFresh(id) : await sessions.resume(id);
+      let resumed: SessionView;
+      if (action === 'restart') resumed = await sessions.restartFresh(id);
+      else {
+        const request = parseResumeRequest(actionBody);
+        if (request === undefined) throw new HttpError(400, 'bad_request', `expected {} or {spendCapUsd}: Spend cap: a number of dollars from ${SPEND_CAP_LIMITS.minUsd} to ${SPEND_CAP_LIMITS.maxUsd}`);
+        resumed = await sessions.resume(id, request);
+      }
       return sendJson(res, 200, { session: resumed, launchToken: this.#launchTokens.issue(resumed.id) });
     } catch (error) {
       if (error instanceof SessionError) throw new HttpError(SESSION_ERRORS[error.code], error.code, error.message);

@@ -1287,11 +1287,17 @@ by pi", whose text (that it may have gone over by up to one turn) is labelled "H
 item says "Couldn't stop it at its spend cap (…): <reason>", nothing says it stopped, and the cap is checked again
 at the next report.
 
-**The resume basis**: the cap counts spend since its basis (`spendCap.basisMicroUsd`), 0 at launch. A Resume (or
-Restart fresh) *after a stop at the cap* is the person allowing another cap's worth: the basis becomes the spend
-so far. Any other stop and resume keeps the basis, so stopping and resuming never refills the budget. Tested in
-`test/coordinator/sessions.test.ts` ("the spend cap"): $1 cap, stopped at $1.02; resumed, $0.50 is used; stopped
-by the person and resumed, still $0.50 used; $0.50 more reaches it again.
+**After a stop at the cap it stays capped** (maintainer decision 2027-01-01). The cap counts spend since its
+basis (`spendCap.basisMicroUsd`), 0 at launch, and **a Resume never moves the basis**. So a session at its cap
+resumes only once the cap is above the spend counted against it: the state card says "Stopped at its spend cap
+($2.75 of $2.50)" and offers **Raise the spend cap to**, and Resume stays disabled, with that reason, until the
+value is above the use. `POST /api/sessions/:id/resume` takes `{spendCapUsd}` for the raise and refuses a Resume at
+the cap without one, or with one not above the use (`not_resumable`: "… raise the cap above $2.75 to resume").
+**Restart fresh** is a new run with a fresh basis: the basis becomes the spend so far, so the cap counts from $0
+again, and its button says so ("Restart fresh (the cap counts from $0)"). A stop and resume of the person's own
+never refills. Tested in `test/coordinator/sessions.test.ts` ("the spend cap"): $1 cap, stopped at $1.02; Resume is
+refused, also with $1.02; raised to $1.50 it resumes with $1.02 used; a stop and resume of the person's own keeps
+$1.32 used; $0.20 more reaches $1.50; Restart fresh counts from $0 with $1.52 in total.
 
 ### 6.13 Account usage
 
@@ -1830,7 +1836,7 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Undo toast after Dismiss / Review | 8 (the resolve route needs an undo window) |
 | `cols×rows` readout in the terminal header | Done in 8a |
 | Model choice in the launcher | 7a (per adapter: each agent's own flag, in `src/agents/<kind>.ts`) |
-| Spend cap in the launcher | 7a (the source per adapter, [6.12](#612-spend-as-reported-by-the-agent)); done in 8b2: the launcher field (OpenCode and pi; disabled with the reason for Claude Code and Codex), a stop at the cap (resumable) and the review item saying why, the resume basis. maintainer decision 2026-12-31: enforced only from spend the agent reports |
+| Spend cap in the launcher | 7a (the source per adapter, [6.12](#612-spend-as-reported-by-the-agent)); done in 8b2: the launcher field (OpenCode and pi; disabled with the reason for Claude Code and Codex), a stop at the cap (resumable) and the review item saying why, the resume basis; in the 8c follow-up it stays capped on Resume until the cap is raised, and Restart fresh counts from $0 (maintainer decision 2027-01-01). maintainer decision 2026-12-31: enforced only from spend the agent reports |
 | Cost "as reported by agents" | 7a (recorded on the session); done in 8b2: shown on the session's header, labelled "as reported by <agent>" (Claude Code's figure, if one arrives, as its estimate at API list prices; Codex never in dollars); never estimated by Hangar |
 | The "git clean" check in the launcher | Done in 8b2: read-only `git status --porcelain` in the cwd, 2 s limit, nothing the repository configures runs ([4.2](#42-launch)) |
 | Snooze on inbox items | 8 |

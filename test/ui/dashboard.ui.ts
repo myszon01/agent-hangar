@@ -806,7 +806,7 @@ describe('dashboard (browser)', () => {
       await page.locator('[data-testid="terminal"]').click();
       await page.keyboard.type('spend 2.75');
       await page.keyboard.press('Enter');
-      await head.getByText('Stopped at its spend cap of $2.50. Resume allows another $2.50.').waitFor();
+      await head.getByText('Stopped at its spend cap of $2.50. Raise the cap to resume, or Restart fresh to count from $0.').waitFor();
       await page.getByRole('list').getByText('Stopped at its spend cap: $2.75 of $2.50, as reported by Claude Code').waitFor();
       const id = coordinator.sessions.views().find((v) => v.name === 'capped')!.id;
       await head.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'detached' });
@@ -816,6 +816,18 @@ describe('dashboard (browser)', () => {
       await page.getByRole('region', { name: '■ Stopped at its spend cap ($2.75 of $2.50)' }).waitFor();
       await page.locator('.terminal-status').filter({ hasText: 'Exited: Stopped at its spend cap ($2.75 of $2.50)' }).waitFor();
       await page.locator('.item-detail').filter({ hasText: /^Hangar: Spend is reported when a turn ends/ }).waitFor();
+      // It stays capped: Resume is off, with the reason, until the cap is raised above the $2.75 used.
+      const capCard = page.getByRole('region', { name: '■ Stopped at its spend cap ($2.75 of $2.50)' });
+      const resumeButton = capCard.getByRole('button', { name: 'Resume' });
+      assert.equal(coordinator.sessions.view(id).resumable, true);
+      assert.equal(await resumeButton.isDisabled(), true);
+      await capCard.getByText('It stays capped: Resume is off until the cap is above the $2.75 it has used. Restart fresh starts a new conversation that counts from $0.').waitFor();
+      await capCard.getByLabel('Raise the spend cap to (US dollars)').fill('2.75');
+      assert.equal(await resumeButton.isDisabled(), true, 'not above the use');
+      await capCard.getByLabel('Raise the spend cap to (US dollars)').fill('3');
+      await capCard.getByText('Resume carries on with a cap of $3.00; $2.75 of it is used.').waitFor();
+      assert.equal(await resumeButton.isDisabled(), false);
+      await capCard.getByRole('button', { name: 'Restart fresh (the cap counts from $0)' }).waitFor();
 
       // The row's ⋯ menu.
       const side = page.locator('.sidebar');

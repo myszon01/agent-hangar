@@ -17,7 +17,7 @@ describe('spend figures', () => {
 
   it('after a resume the cap says what it counts and the total', () => {
     // Turns of $0.0125 on a $0.02 cap: stopped at $0.025, resumed, $0.05 in total.
-    assert.equal(capText({ microUsd: 20_000, usedMicroUsd: 25_000, reached: false, totalMicroUsd: 50_000 }), 'Spend cap $0.02: $0.025 used since the resume ($0.05 in total)');
+    assert.equal(capText({ microUsd: 20_000, usedMicroUsd: 25_000, reached: false, totalMicroUsd: 50_000 }), 'Spend cap $0.02: $0.025 used since Restart fresh ($0.05 in total)');
     assert.equal(capText({ microUsd: 2_500_000, usedMicroUsd: 1_250_000, reached: false, totalMicroUsd: null }), 'Spend cap $2.50: $1.25 used');
   });
 });

@@ -19,7 +19,7 @@ import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } fro
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LaunchRefusedError, type AgentAdapter, type AgentAdapters, type LaunchSpec } from '../agents/adapter.ts';
-import { CAP_STOP_FAILED_TEXT, CAP_STOP_TEXT, capReached, capStopFailedTitle, capStopTitle, formatUsd } from '../protocol/spend.ts';
+import { CAP_STOP_FAILED_TEXT, CAP_STOP_TEXT, capReached, capResumeRefusal, capStopFailedTitle, capStopTitle, capUsed, formatUsd } from '../protocol/spend.ts';
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
 import { copyNotifyEntry, removeVersionRef } from '../platform/versions.ts';
@@ -491,9 +491,6 @@ export class SessionManager {
         this.#persistSessions();
       });
     }
-    // A Resume (or Restart fresh) after a stop at the cap is the person allowing another cap's worth: the budget
-    // counts from the spend so far. After any other stop it keeps counting from where it did (spend.ts).
-    if (record.spendCap?.reached === true) record.spendCap = { microUsd: record.spendCap.microUsd, basisMicroUsd: record.spend?.microUsd ?? 0 };
     let info: HostSessionInfo;
     try {
       info = await host.client.spawn({ argv: spec.argv, cwd: record.cwd, env, cols, rows });
@@ -694,12 +691,31 @@ export class SessionManager {
     return ok;
   }
 
-  /** Spawns the agent again on its conversation reference: same session ID, new host target. */
-  async resume(id: string): Promise<SessionView> {
+  /**
+   * Spawns the agent again on its conversation reference: same session ID, new host target. A session at its spend
+   * cap stays capped (maintainer decision 2027-01-01): it resumes only once the cap is above the spend counted
+   * against it, which `spendCapMicroUsd` (a raised cap) can do here. Resuming never moves the cap's basis.
+   */
+  async resume(id: string, options: { spendCapMicroUsd?: number } = {}): Promise<SessionView> {
     const record = this.#record(id);
     if (this.#resuming.has(id) || record.status === 'running' || record.status === 'starting') throw new SessionError('not_resumable', 'the session is still running');
     if (record.conversationRef === undefined) throw new SessionError('not_resumable', 'the agent never reported a conversation to resume');
-    return this.#runAgain(record, record.conversationRef);
+    const cap = record.spendCap;
+    const spent = record.spend?.microUsd ?? 0;
+    if (options.spendCapMicroUsd !== undefined) {
+      if (cap === undefined) throw new SessionError('launch_refused', 'this session has no spend cap to raise');
+      if (options.spendCapMicroUsd <= capUsed(cap, spent)) throw new SessionError('not_resumable', capResumeRefusal(cap, spent));
+    }
+    const next = cap === undefined ? undefined : { microUsd: options.spendCapMicroUsd ?? cap.microUsd, basisMicroUsd: cap.basisMicroUsd };
+    if (next !== undefined && capReached(next, spent)) throw new SessionError('not_resumable', capResumeRefusal(cap!, spent));
+    const before = record.spendCap;
+    if (next !== undefined) record.spendCap = next;
+    try {
+      return await this.#runAgain(record, record.conversationRef);
+    } catch (error) {
+      if (before !== undefined) record.spendCap = before;
+      throw error;
+    }
   }
 
   /**
@@ -709,7 +725,15 @@ export class SessionManager {
   async restartFresh(id: string): Promise<SessionView> {
     const record = this.#record(id);
     if (this.#resuming.has(id) || record.status === 'running' || record.status === 'starting') throw new SessionError('still_running', 'the session is still running; stop it first');
-    return this.#runAgain(record, undefined);
+    // A new run with a fresh basis: the cap counts from the spend so far, i.e. this run starts from $0.
+    const before = record.spendCap;
+    if (before !== undefined) record.spendCap = { microUsd: before.microUsd, basisMicroUsd: record.spend?.microUsd ?? 0 };
+    try {
+      return await this.#runAgain(record, undefined);
+    } catch (error) {
+      if (before !== undefined) record.spendCap = before;
+      throw error;
+    }
   }
 
   async #runAgain(record: SessionRecord, ref: ConversationRef | undefined): Promise<SessionView> {

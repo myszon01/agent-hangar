@@ -237,9 +237,12 @@ different trial folder per agent if you like; the same one is fine.
 **Spend and the spend cap** (OpenCode and pi): the session's header shows what the agent reported, e.g.
 "Spend: $0.01 as reported by pi", updated at the end of each turn. In **New session**, **Spend cap in US dollars**
 takes e.g. `0.02`. After the turn that reaches it, the session stops by itself (you should see **Stopped at its
-spend cap of $0.02. Resume allows another $0.02.** in the header, and in **Ready for review** an item "Stopped at
-its spend cap: … as reported by pi" saying it may have gone over by up to one turn). **Resume** carries on with
-another $0.02; a **Stop** and **Resume** of your own doesn't refill it. The cap is a convenience, not a security
+spend cap of $0.02. Raise the cap to resume, or Restart fresh to count from $0.** in the header, and in **Ready for
+review** an item "Stopped at its spend cap: … as reported by pi" saying it may have gone over by up to one turn).
+It stays capped: **Resume** is disabled, with the reason, until you enter a higher cap under **Raise the spend cap
+to** (above what it has used, e.g. `0.05`); then it carries on against that cap. **Restart fresh (the cap counts
+from $0)** starts a new conversation with the cap counting from $0. A **Stop** and **Resume** of your own never
+refills it. The cap is a convenience, not a security
 control: the figure is the agent's own. For Claude Code and Codex the field is disabled and says why; Codex's
 spend is never shown in dollars. With the stand-ins (4c), each `stop` adds $0.0125, so a $0.02 cap stops the
 session at the second turn. Claude Code's own figure shows once its status line has updated, as "$0.42: estimate
