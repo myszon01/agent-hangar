@@ -174,7 +174,10 @@ export class InboxManager {
   }
 
   #commit(sessionId: string, result: TransitionResult, before: SessionAttention): void {
+    const previous = this.#sessions.get(sessionId);
     this.#sessions.set(sessionId, result.state);
+    // Nothing changed (a tool call while already running, Claude Code's hooks report every one): no write, no event.
+    if (previous !== undefined && previous.lifecycle === result.state.lifecycle && result.created.length === 0 && result.updated.length === 0 && result.removed.length === 0) return;
     for (const item of result.created) this.#o.events.publish('inbox.created', { item });
     for (const item of result.updated) this.#o.events.publish('inbox.updated', { item });
     const after = this.attention(sessionId);
