@@ -794,6 +794,10 @@ describe('dashboard (browser)', () => {
       // The Codex switch, with its note; it saves.
       const codexSwitch = page.getByLabel('Read Codex plan limits from its local session log (unofficial)');
       assert.equal(await codexSwitch.isChecked(), false, 'off by default');
+      // Inline with its text: the box is small and the text starts right after it.
+      const box = (await codexSwitch.boundingBox())!;
+      const text = (await page.locator('.usage-switch span').boundingBox())!;
+      assert.ok(box.width < 30 && text.x - (box.x + box.width) <= 12, JSON.stringify({ box, text }));
       await page.getByText(/That file also holds your conversation with Codex/).waitFor();
       await codexSwitch.check();
       await eventually(() => coordinator.usage.prefs.codexPlanLimits);

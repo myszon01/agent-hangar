@@ -143,21 +143,36 @@ describe('warning guard', () => {
     assert.deepEqual(r.warn, []);
     r = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 95, resetsAtMs: later + 5 * 3600_000 }] }, 90, r.warned, later + 60_000);
     assert.equal(r.warn.length, 1);
-    const weekly = windowsToWarn(acct('codex'), { windows: [{ key: 'secondary', usedPercent: 95, resetsAtMs: NOW, windowMinutes: 10_080 }] }, 90, [], NOW);
-    assert.equal(windowsToWarn(acct('codex'), { windows: [{ key: 'secondary', usedPercent: 96, resetsAtMs: NOW + 2 * 86_400_000, windowMinutes: 10_080 }] }, 90, weekly.warned, NOW + 86_400_000).warn.length, 0, 'a day of drift in a week');
-    assert.equal(windowsToWarn(acct('codex'), { windows: [{ key: 'secondary', usedPercent: 96, resetsAtMs: NOW + 14 * 86_400_000, windowMinutes: 10_080 }] }, 90, weekly.warned, NOW + 7 * 86_400_000).warn.length, 1);
+    const weekly = windowsToWarn(acct('codex'), { windows: [{ key: 'secondary', usedPercent: 95, resetsAtMs: NOW + 6 * 86_400_000, windowMinutes: 10_080 }] }, 90, [], NOW);
+    assert.equal(windowsToWarn(acct('codex'), { windows: [{ key: 'secondary', usedPercent: 96, resetsAtMs: NOW + 7 * 86_400_000, windowMinutes: 10_080 }] }, 90, weekly.warned, NOW + 86_400_000).warn.length, 0, 'a day of drift in a week');
+    assert.equal(windowsToWarn(acct('codex'), { windows: [{ key: 'secondary', usedPercent: 96, resetsAtMs: NOW + 13 * 86_400_000, windowMinutes: 10_080 }] }, 90, weekly.warned, NOW + 6 * 86_400_000 + 60_000).warn.length, 1);
   });
 
   it('resets that alternate, a missing reset, or a tiny window still give one warning per window length', () => {
-    // Alternating by exactly half a window (2.5 h), every minute for 4 h.
-    assert.equal(run(Array.from({ length: 240 }, (_, i) => ({ usedPercent: 95, resetsAtMs: NOW + 3600_000 + (i % 2) * 9000_000 })), 60_000).count, 1);
-    // A reset time and none, alternating.
-    assert.equal(run(Array.from({ length: 240 }, (_, i) => ({ usedPercent: 95, resetsAtMs: i % 2 === 0 ? NOW + 3600_000 : null })), 60_000).count, 1);
+    // Alternating by exactly half a window (2.5 h), every minute for 4 h, all before the old reset.
+    assert.equal(run(Array.from({ length: 240 }, (_, i) => ({ usedPercent: 95, resetsAtMs: NOW + 5 * 3600_000 + (i % 2) * 9000_000 })), 60_000).count, 1);
+    // A reset time and none, alternating, before that reset.
+    assert.equal(run(Array.from({ length: 240 }, (_, i) => ({ usedPercent: 95, resetsAtMs: i % 2 === 0 ? NOW + 5 * 3600_000 : null })), 60_000).count, 1);
     // A 1-minute window whose reset moves on every 30 s: at most once an hour.
-    const tiny = run(Array.from({ length: 240 }, (_, i) => ({ key: 'primary' as const, usedPercent: 95, resetsAtMs: NOW + i * 30_000, windowMinutes: 1 })), 30_000);
+    // (Its stored reset stays ahead of the clock: a reset that really passes is the case below.)
+    const tiny = run(Array.from({ length: 240 }, (_, i) => ({ key: 'primary' as const, usedPercent: 95, resetsAtMs: NOW + 60_000 + i * 30_000, windowMinutes: 1 })), 30_000);
     assert.equal(tiny.count, 2, '2 h of reports: twice');
     // Below the threshold and back, over and over: still at most once per window length.
-    assert.equal(run(Array.from({ length: 240 }, (_, i) => ({ usedPercent: i % 2 === 0 ? 95 : 10, resetsAtMs: NOW + 3600_000 })), 60_000).count, 1);
+    assert.equal(run(Array.from({ length: 240 }, (_, i) => ({ usedPercent: i % 2 === 0 ? 95 : 10, resetsAtMs: NOW + 5 * 3600_000 })), 60_000).count, 1);
+  });
+
+  it('a real reset (the clock passed the stored reset) warns again at once, whatever the rate limit', () => {
+    const resets = NOW + 3600_000;
+    const first = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 92, resetsAtMs: resets }] }, 90, [], NOW);
+    assert.equal(first.warn.length, 1);
+    // Still before the reset, a report with a new reset 5 h on: the rate limit holds.
+    assert.equal(windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 92, resetsAtMs: resets + 5 * 3600_000 }] }, 90, first.warned, resets - 60_000).warn.length, 0);
+    // After it: the old window ended, so 92% of the new one is a new item.
+    const after = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 92, resetsAtMs: resets + 5 * 3600_000 }] }, 90, first.warned, resets + 60_000);
+    assert.equal(after.warn.length, 1);
+    assert.equal(windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 93, resetsAtMs: resets + 5 * 3600_000 }] }, 90, after.warned, resets + 120_000).warn.length, 0, 'then once for the new period');
+    // A reporter whose resets are always just past still can't warn more than every 10 minutes.
+    assert.ok(run(Array.from({ length: 120 }, (_, i) => ({ usedPercent: 95, resetsAtMs: NOW + i * 60_000 + 1000 })), 60_000).count <= 12);
   });
 });
 

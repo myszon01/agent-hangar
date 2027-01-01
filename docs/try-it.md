@@ -256,9 +256,10 @@ by Claude Code, since the last /clear": display only, never capped, and it goes 
    is not run by Hangar.
 2. **At the threshold** (90% by default; change it under **Warn at** in the panel): the window says **near limit**,
    and **Ready for review** gets one item, e.g. "Claude Code: 5-hour limit at 92%". Nothing is paused. A finished
-   turn doesn't replace it; **Done** does.
+   turn doesn't replace it; **Done** does. More reports in the same window add nothing; once that window's reset
+   time has passed, a report past the threshold gives a new item for the new window.
 3. **Codex**: the card says "Not reported by Codex" until you tick **Read Codex plan limits from its local session
-   log (unofficial)**. Then, after Codex's next answer, it shows its limits "as of" that time (Codex 0.180.x only;
+   log (unofficial)** (the checkbox sits right before its text). Then, after Codex's next answer, it shows its limits "as of" that time (Codex 0.180.x only;
    with an API key, "No plan window (API key)").
 4. **Bedrock, Vertex AI, Foundry, or a router** (`CLAUDE_CODE_USE_BEDROCK=1` etc., or `ANTHROPIC_BASE_URL`, set
    when you start Hangar): the card says where the usage is instead, e.g. "Bedrock: no plan window, see your AWS

@@ -364,10 +364,11 @@ function windowMs(w: UsageWindow): number {
  * The warning (maintainer decision: a warning only, no pause): once per window and period, when a report shows a
  * window at or past the threshold. `warned` holds `<window>~<reset in minutes>~<warned at, in minutes>` per window,
  * with `~r` once a report below the threshold re-armed it. The same period is recognised even if its reset time
- * drifts: a window warns again only once its reset has moved on by half a window or more (a new period), or after
- * a re-arm; a report with no reset time changes nothing. And whatever the resets say, a window warns at most once
- * per its own length, at least an hour (so resets alternating by half a window, or a 1-minute window, can't crowd
- * the inbox). Returns the windows to warn about and the new `warned` list. Cloud and router accounts have no plan
+ * drifts. Once the clock has passed the stored reset (and 10 min since the last warning), the period really ended
+ * and the window starts over. While the stored reset is still ahead, a window warns again only once its reset has
+ * moved on by half a window or more, or after a re-arm, and at most once per its own length, at least an hour (so
+ * resets alternating by half a window, or a 1-minute window, can't crowd the inbox); a report with no reset time
+ * changes nothing. Returns the windows to warn about and the new `warned` list. Cloud and router accounts have no plan
  * window and so no warning, except a gateway's spend limit.
  */
 export function windowsToWarn(account: AccountRef, report: UsageReport, warnPercent: number, warned: readonly string[], now: number): { warn: UsageWindow[]; warned: string[] } {
@@ -385,7 +386,11 @@ export function windowsToWarn(account: AccountRef, report: UsageReport, warnPerc
         if (previous !== undefined) previous.armed = true;
         continue;
       }
-      if (previous === undefined) {
+      // A real reset: the clock has passed the stored reset, so that period truly ended, and the window starts over
+      // (maintainer decision: one item per window per reset). Only the clock decides this, not the reporter; the
+      // 10-minute floor bounds a reporter whose resets are always just past.
+      const ended = previous !== undefined && previous.reset !== null && now >= previous.reset && now - previous.at >= 600_000;
+      if (previous === undefined || ended) {
         warn.push(w);
         last.set(w.key, { reset: w.resetsAtMs, at: now, armed: false });
         continue;

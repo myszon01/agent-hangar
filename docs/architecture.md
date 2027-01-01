@@ -1373,8 +1373,10 @@ replace it and a prompt doesn't accept it; Done or selecting the session does. T
 `seven_day`; Codex `primary`, `secondary` when enabled; a gateway's `spend_limit`. Off for cloud accounts, and for
 a router except its spend limit. A period is recognised by its reset time even when that drifts from report to
 report: a window warns again only once its reset has moved on by half a window or more, or after a report below
-the threshold; a report with no reset time changes nothing. Whatever the resets say, a window warns at most once
-per its own length, at least an hour (`windowsToWarn`; 50 reports with the reset drifting 10 min each, resets
+the threshold; a report with no reset time changes nothing. Once the clock has passed the stored reset (the old
+window truly ended, and at least 10 min after the last warning), the window starts over and a report past the
+threshold warns again at once: one item per window per reset. Before that, whatever the resets say, a window warns
+at most once per its own length, at least an hour (`windowsToWarn`; 50 reports with the reset drifting 10 min each, resets
 alternating by half a window, or alternating with none, each give one warning).
 
 **Stored** in `state/usage.json` (at most 50 accounts, the warned windows per account, when each was last used,
