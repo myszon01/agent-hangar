@@ -377,7 +377,8 @@ export function applySignal(
   if (signal.type === 'prompt-submitted' || signal.type === 'turn-finished') {
     items.forEach((item, i) => {
       if (isOpen(item) && item.snooze !== undefined && 'nextTurn' in item.snooze) {
-        const { snooze: _ended, ...rest } = item;
+        const rest = { ...item };
+        delete rest.snooze;
         update(i, rest);
       }
     });
@@ -574,7 +575,8 @@ export function snoozeItem(
   const item = state.items[index]!;
   if (!isOpen(item)) return { ok: false, error: 'already_resolved' };
   if (item.kind === 'review' || !V01_INBOX_KINDS.includes(item.kind)) return { ok: false, error: 'not_snoozable' };
-  const { snooze: _previous, ...rest } = item;
+  const rest = { ...item };
+  delete rest.snooze;
   const next: InboxItem =
     'off' in request ? rest : { ...rest, snooze: 'nextTurn' in request ? { nextTurn: true } : { until: iso(now + request.minutes * 60_000) } };
   const items = state.items.slice();
@@ -606,7 +608,8 @@ export function reopenItem(
   const open = state.items.filter(isOpen);
   if (item.kind === 'review' && item.notice !== true && open.some((i) => i.kind === 'review' && i.notice !== true)) return { ok: false, error: 'replaced' };
   if (open.length >= INBOX_LIMITS.maxOpenPerSession) return { ok: false, error: 'too_many' };
-  const { resolution: _undone, ...next } = item;
+  const next = { ...item };
+  delete next.resolution;
   const items = state.items.slice();
   items[index] = next;
   return { ok: true, result: { state: { lifecycle: state.lifecycle, items }, created: [], updated: [next], removed: [] } };
