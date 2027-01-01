@@ -171,6 +171,15 @@ describe('warning guard', () => {
     const after = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 92, resetsAtMs: resets + 5 * 3600_000 }] }, 90, first.warned, resets + 60_000);
     assert.equal(after.warn.length, 1);
     assert.equal(windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 93, resetsAtMs: resets + 5 * 3600_000 }] }, 90, after.warned, resets + 120_000).warn.length, 0, 'then once for the new period');
+    // A reset that passes within the 10-min floor: the new period's warning waits for the floor, it isn't lost.
+    const T = NOW;
+    const warnedAtT = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 92, resetsAtMs: T + 40_000 }] }, 90, [], T);
+    assert.equal(warnedAtT.warn.length, 1);
+    const blocked = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 92, resetsAtMs: T + 5 * 3600_000 }] }, 90, warnedAtT.warned, T + 80_000);
+    assert.equal(blocked.warn.length, 0, 'within the floor');
+    const pending = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 92, resetsAtMs: T + 5 * 3600_000 }] }, 90, blocked.warned, T + 11 * 60_000);
+    assert.equal(pending.warn.length, 1, 'the 2nd item once the floor is over');
+    assert.equal(windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 93, resetsAtMs: T + 5 * 3600_000 }] }, 90, pending.warned, T + 12 * 60_000).warn.length, 0, 'and only once');
     // A reporter whose resets are always just past still can't warn more than every 10 minutes.
     assert.ok(run(Array.from({ length: 120 }, (_, i) => ({ usedPercent: 95, resetsAtMs: NOW + i * 60_000 + 1000 })), 60_000).count <= 12);
   });
