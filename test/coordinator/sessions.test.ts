@@ -49,7 +49,9 @@ after(() => {
     for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) unlock(path.join(dir, e.name));
   };
   unlock(root);
-  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  // Windows keeps a folder busy for a moment after a killed agent (or the host) exits: retry for up to 5 s, so
+  // one failed test doesn't fail the whole file.
+  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 });
 
 let n = 0;
