@@ -2006,6 +2006,9 @@ describe('account usage (section 6.13)', () => {
       // A finished turn supersedes the agent's review items, not Hangar's notice.
       h.coordinator.sessions.hook(s.id, token, { v: 1, agent: 'claude', event: 'stop', payload: {} });
       assert.equal((await warnings()).length, 1);
+      // Nor does a prompt, which accepts the agent's finished turn.
+      h.coordinator.sessions.hook(s.id, token, { v: 1, agent: 'claude', event: 'prompt', payload: {} });
+      assert.equal((await warnings()).length, 1);
 
       assert.equal((await h.api('PATCH', '/api/usage/prefs', { warnPercent: 20 })).status, 400);
       assert.equal((await h.api('PATCH', '/api/usage/prefs', { warnPercent: 80, codexPlanLimits: true })).status, 200);

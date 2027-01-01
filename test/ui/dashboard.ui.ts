@@ -70,6 +70,14 @@ after(async () => {
   rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 });
 
+async function eventually(check: () => boolean, ms = 10_000): Promise<void> {
+  const until = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > until) throw new Error('timed out');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 /** Every web storage entry of the page (session, local, IndexedDB names) that looks like a credential. */
 async function webStorage(page: Page): Promise<string[]> {
   return page.evaluate(async () => {
@@ -772,6 +780,30 @@ describe('dashboard (browser)', () => {
       await page.keyboard.press('Enter');
       await head.getByText('Spend: $1.25 as reported by Claude Code').waitFor();
       await head.getByText('Spend cap $2.50: $1.25 used').waitFor();
+      // Account usage: the card shows the window and says "near limit" in words; the warning is an inbox item.
+      await page.keyboard.type('usage 93');
+      await page.keyboard.press('Enter');
+      const card = page.getByRole('region', { name: 'Claude Code usage' });
+      await card.getByText('5-hour limit').waitFor();
+      await card.getByText('93%').waitFor();
+      await card.getByText('near limit').waitFor();
+      await card.getByText(/^resets .+ \(in (1 h 5\d|2 h 0) min\)$/).waitFor();
+      await card.getByText(/Updated just now\.$/).waitFor();
+      await page.getByRole('list').getByText('Claude Code: 5-hour limit at 93%').waitFor();
+      assert.equal(await card.getByRole('meter', { name: '5-hour limit' }).getAttribute('aria-valuetext'), '93% used, near limit');
+      // The Codex switch, with its note; it saves.
+      const codexSwitch = page.getByLabel('Read Codex plan limits from its local session log (unofficial)');
+      assert.equal(await codexSwitch.isChecked(), false, 'off by default');
+      await page.getByText(/That file also holds your conversation with Codex/).waitFor();
+      await codexSwitch.check();
+      await eventually(() => coordinator.usage.prefs.codexPlanLimits);
+      await codexSwitch.uncheck();
+      await eventually(() => !coordinator.usage.prefs.codexPlanLimits);
+      // The panel collapses to one line.
+      await page.getByRole('button', { name: 'Account usage' }).click();
+      await page.locator('.usage-summary').filter({ hasText: 'Claude Code: 5-hour 93% near limit' }).waitFor();
+      await page.getByRole('button', { name: 'Account usage' }).click();
+      await page.locator('[data-testid="terminal"]').click();
       await page.keyboard.type('spend 2.75');
       await page.keyboard.press('Enter');
       await head.getByText('Stopped at its spend cap of $2.50. Resume allows another $2.50.').waitFor();
@@ -1248,8 +1280,15 @@ describe('dashboard (browser)', () => {
     await page.getByLabel('Name (optional)').fill('phone');
     await page.getByRole('button', { name: 'Start session' }).click();
     await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    // Stacked, the terminal is below the sidebar (many sessions by now): scroll to it as a person would, since
+    // xterm draws nothing while it is off screen.
+    await page.locator('[data-testid="terminal"]').scrollIntoViewIfNeeded();
     await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'no horizontal page scroll');
+    // Stacked, the usage panel starts as one line.
+    assert.equal(await page.getByRole('button', { name: 'Account usage' }).getAttribute('aria-expanded'), 'false');
+    const summary = await page.locator('.usage-summary').boundingBox();
+    assert.ok(summary !== null && summary.height < 30, `one line: ${JSON.stringify(summary)}`);
     const box = await page.locator('[data-testid="terminal"]').boundingBox();
     assert.ok(box !== null && box.width > 300, `the terminal is usable: ${JSON.stringify(box)}`);
     await page.locator('[data-testid="terminal"]').click();

@@ -93,7 +93,8 @@ function walk(dir: string, prefix: string, keep: (relative: string) => boolean, 
 /**
  * What a copy of this package holds, found from this module's own location (`dist/platform/versions.js` in the
  * package; `src/platform/versions.ts` in a checkout, where the copy can't be made because `dist` is the build).
- * - `host/`, `platform/` and `protocol/` from `dist` (the host entry and everything it imports);
+ * - `host/`, `platform/` and `protocol/` from `dist` (the host entry and everything it imports), and `notify` and
+ *   Claude Code's status line script, which sessions run from the copy;
  * - the PTY module's `package.json`, `lib/` and the prebuilt binary for this platform and architecture only, or
  *   its `build/Release` if it was compiled here.
  */

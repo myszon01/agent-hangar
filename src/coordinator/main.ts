@@ -76,6 +76,7 @@ export interface RunningCoordinator {
   port: number;
   settings: Settings;
   sessions: SessionManager;
+  usage: UsageManager;
   hosts: HostLink;
   /** Resolves when `agent-hangar stop` asked this coordinator to stop. */
   stopRequested: Promise<{ logout: boolean }>;
@@ -245,6 +246,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
     port,
     settings,
     sessions,
+    usage,
     hosts,
     stopRequested,
     async close() {

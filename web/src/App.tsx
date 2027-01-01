@@ -13,6 +13,7 @@ import { MODEL_RULE, isAgentKind, isModelName, statusUnknown, type AgentKind, ty
 import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
 import { Sidebar } from './Sidebar.tsx';
+import { UsagePanel } from './UsagePanel.tsx';
 import { restoreWarning } from './restore-warning.ts';
 import { GROUP_LIMITS, GROUP_LIMIT_TEXT, groupNameError, groupNameLength, type GroupModel } from '../../src/protocol/groups.ts';
 
@@ -318,6 +319,7 @@ export function App() {
             {state.sessions.length === 0 && <p className="note">No sessions yet.</p>}
           </Sidebar>
         )}
+        {state?.usage !== undefined && <UsagePanel usage={state.usage} onChanged={() => void refresh()} />}
       </aside>
 
       <main className="main">

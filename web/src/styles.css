@@ -789,3 +789,100 @@ button.danger,
 .session-row.colour-blue .session { border-left-color: #2563eb; }
 .session-row.colour-violet .session { border-left-color: #7c3aed; }
 .session-row.colour-pink .session { border-left-color: #db2777; }
+
+/* Account usage (section 6.13): never colour alone; "near limit" is in words, and the bar is only a second cue. */
+.usage-panel {
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.usage-toggle {
+  border: 0;
+  background: none;
+  padding: 2px 0;
+  font-weight: 600;
+}
+
+.usage-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usage-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin: 8px 0;
+  background: var(--panel);
+}
+
+.usage-card h3 {
+  margin: 0;
+  font-size: 13px;
+}
+
+.usage-card p {
+  margin: 4px 0 0;
+}
+
+.usage-where {
+  overflow-wrap: anywhere;
+}
+
+.usage-windows {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+}
+
+.usage-window {
+  margin-bottom: 6px;
+}
+
+.usage-window-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.usage-near {
+  font-weight: 600;
+}
+
+.usage-bar {
+  height: 6px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  margin: 2px 0;
+  overflow: hidden;
+}
+
+.usage-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--muted);
+}
+
+.usage-window.near .usage-bar > span {
+  background: var(--text);
+}
+
+.usage-prefs {
+  margin-top: 8px;
+}
+
+.usage-prefs label {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+
+.usage-threshold {
+  flex-wrap: wrap;
+}
+
+.usage-threshold input {
+  width: 4.5em;
+}

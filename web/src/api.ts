@@ -8,6 +8,7 @@ import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import type { GroupModel, SidebarGroup } from '../../src/protocol/groups.ts';
 import { SPA_ID_PATTERN, spaProofInput } from '../../src/protocol/http.ts';
+import type { UsageState } from './UsagePanel.tsx';
 
 const CREDENTIAL = /^[A-Za-z0-9_-]{43}$/;
 
@@ -19,6 +20,8 @@ export interface DashboardState {
   inbox: InboxItem[];
   review: InboxItem[];
   host: { connected: boolean };
+  /** Account usage (section 6.13); absent from a coordinator older than 8c. */
+  usage?: UsageState;
   warnings: { code: string; file: string; reason: string; backup?: string; renamed?: { from: string; to: string }[] }[];
 }
 
