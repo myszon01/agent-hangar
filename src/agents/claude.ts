@@ -10,7 +10,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { isUuid, posixQuote } from '../protocol/argv.ts';
 import type { AttentionSignal, ToolCall } from '../protocol/inbox.ts';
-import { cleanText, isRecord } from '../protocol/json.ts';
+import { cleanText, isRecord, showText } from '../protocol/json.ts';
 import { readUserStatusLine, type UserStatusLine } from './claude-statusline.ts';
 import { detectAgent, refuseUnsafeBatch } from './shim.ts';
 import { LaunchRefusedError, type AccountInfo, type AgentAdapter, type HookResult, type LaunchInput, type LaunchSpec } from './adapter.ts';
@@ -48,7 +48,8 @@ function toolUseId(payload: unknown): string | undefined {
 /**
  * The tool call of a `PreToolUse` payload: only `tool_use_id`, `tool_name`, `cwd` and, from `tool_input`, the
  * shell `command` or the file (`file_path`, `notebook_path`). Nothing else of the input (a file's new contents, an
- * edit's text) is read. A field cut or changed by cleaning makes the call `inexact`. An unreadable payload (too big
+ * edit's text) is read. Hidden characters are shown as `<U+XXXX>`; a field cut or with any of them makes the call
+ * `inexact`. An unreadable payload (too big
  * for notify, say) still gives a call, with nothing in it: the coordinator then knows a call it can't name is open.
  */
 export function claudeToolCall(payload: unknown): ToolCall {
@@ -56,9 +57,10 @@ export function claudeToolCall(payload: unknown): ToolCall {
   const id = toolUseId(payload);
   if (id !== undefined) call.agentRequestId = id;
   if (!isRecord(payload)) return call;
+  // Shown as it is, with hidden characters as <U+XXXX>: a preview never hides part of a command.
   const field = (value: unknown, max: number, multiline = false): string | undefined => {
     if (typeof value !== 'string' || value === '') return undefined;
-    const cleaned = cleanText(value, max, { multiline });
+    const cleaned = showText(value, max, { multiline });
     if (cleaned !== value) call.inexact = true;
     return cleaned === '' ? undefined : cleaned;
   };

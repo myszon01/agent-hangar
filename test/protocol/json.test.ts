@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { cleanLabel, cleanText, isIsoTime, parseJsonStrict } from '../../src/protocol/json.ts';
+import { cleanLabel, cleanText, isIsoTime, parseJsonStrict, showText } from '../../src/protocol/json.ts';
 
 describe('parseJsonStrict', () => {
   it('parses JSON and refuses prototype keys at any depth', () => {
@@ -8,6 +8,23 @@ describe('parseJsonStrict', () => {
     assert.deepEqual(parseJsonStrict('{"a":{"__proto__":{}}}'), { ok: false, reason: 'forbidden_key' });
     assert.deepEqual(parseJsonStrict('[{"constructor":1}]'), { ok: false, reason: 'forbidden_key' });
     assert.deepEqual(parseJsonStrict('{'), { ok: false, reason: 'not_json' });
+  });
+});
+
+describe('showText (command previews)', () => {
+  it('shows hidden characters as <U+XXXX> instead of dropping them', () => {
+    assert.equal(showText('rm -rf \u202e/ \u200b', 100), 'rm -rf <U+202E>/ <U+200B>');
+    assert.equal(showText('a\u001b[2Jb\r', 100), 'a<U+001B>[2Jb<U+000D>');
+    assert.equal(showText('line1\nline2\tx', 100, { multiline: true }), 'line1\nline2\tx');
+    assert.equal(showText('a\nb', 100), 'a<U+000A>b');
+    assert.equal(showText('\ud800x', 100), '<U+D800>x', 'a lone surrogate');
+    assert.equal(showText('😀', 100), '😀');
+  });
+
+  it('caps without splitting a pair or a marker', () => {
+    assert.equal(showText('ab\u202e', 5), 'ab');
+    assert.equal(showText('a😀', 2), 'a');
+    assert.equal(showText('abcdef', 3), 'abc');
   });
 });
 

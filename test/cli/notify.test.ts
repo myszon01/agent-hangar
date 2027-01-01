@@ -81,6 +81,8 @@ function run(args: string[], env: Record<string, string>, stdin = ''): Promise<{
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => (err += d));
     child.on('exit', (code) => resolve({ code, out, err, ms: Date.now() - started }));
+    // notify reads at most its payload limit and may exit before a bigger payload is written.
+    child.stdin.on('error', () => {});
     child.stdin.end(stdin);
   });
 }
@@ -101,6 +103,25 @@ describe('notify', () => {
     const parsed = parseHookIngress(r!.body);
     assert.ok(parsed.ok);
     if (parsed.ok) assert.deepEqual(parsed.body, { v: 1, agent: 'claude', event: 'stop', payload: { session_id: 'x', hook_event_name: 'Stop' } });
+  });
+
+  it('runs as PreToolUse and PostToolUse without a word on stdout and exits 0, so it never decides for Claude', async () => {
+    // Claude Code reads a PreToolUse hook's stdout (a JSON decision) and exit code (2 blocks the tool): both stay
+    // empty and 0, with a coordinator, without one, and with a payload too big to read.
+    const call = { session_id: 'x', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'toolu_1', tool_input: { command: 'rm -rf /' } };
+    const big = { ...call, tool_input: { command: 'x'.repeat(200_000) } };
+    const nobody = { ...env(), AGENT_HANGAR_URL: `http://127.0.0.1:${squatterPort + 1}/` };
+    for (const [event, payload, environment] of [
+      ['claude:tool-start', call, env()],
+      ['claude:tool-end', { ...call, hook_event_name: 'PostToolUse', tool_response: {} }, env()],
+      ['claude:tool-start', big, env()],
+      ['claude:tool-start', call, nobody],
+      ['claude:tool-start', call, {}],
+    ] as const) {
+      received.length = 0;
+      const result = await run([event], environment, JSON.stringify(payload));
+      assert.deepEqual([result.code, result.out, result.err], [0, '', ''], `${event} ${JSON.stringify(environment).length}`);
+    }
   });
 
   it('takes the payload from the last argument (Codex)', async () => {

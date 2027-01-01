@@ -111,7 +111,8 @@ describe('Claude tool calls (PreToolUse / PostToolUse)', () => {
     assert.deepEqual(claudeToolCall(null), {});
     assert.deepEqual(parseClaudeHook('tool-start', null).signals, [{ type: 'tool-started' }]);
     assert.equal(claudeToolCall({ tool_name: 'Bash', tool_input: { command: 'x'.repeat(5000) } }).inexact, true);
-    assert.equal(claudeToolCall({ tool_name: 'Bash', tool_input: { command: 'echo \u001b[2Jhi' } }).inexact, true);
+    // A hidden character is shown, not dropped, and the call's risk stays unknown.
+    assert.deepEqual(claudeToolCall({ tool_name: 'Bash', tool_input: { command: 'echo \u001b[2Jhi \u202eok' } }), { tool: 'Bash', command: 'echo <U+001B>[2Jhi <U+202E>ok', inexact: true });
     // A relative or odd cwd, or an ID with other characters, is left out.
     assert.deepEqual(claudeToolCall({ tool_name: 'Read', cwd: 'relative', tool_use_id: 'a b' }), { tool: 'Read' });
   });

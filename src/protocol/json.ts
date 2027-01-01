@@ -63,6 +63,38 @@ export function cleanText(value: string, maxChars: number, options: { multiline?
 }
 
 /**
+ * Untrusted text shown as it is, for a command preview: what `cleanText` would remove (controls, lone surrogates,
+ * bidi controls and marks, zero-width characters) is shown as `<U+XXXX>` instead, so nothing hides in it and two
+ * different commands never look the same. Capped at `maxChars` without splitting a pair or a marker.
+ */
+export function showText(value: string, maxChars: number, options: { multiline?: boolean } = {}): string {
+  let out = '';
+  const add = (piece: string): boolean => {
+    if (out.length + piece.length > maxChars) return false;
+    out += piece;
+    return true;
+  };
+  const marker = (code: number) => `<U+${code.toString(16).toUpperCase().padStart(4, '0')}>`;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        if (!add(value[i]! + value[i + 1]!)) break;
+        i++;
+        continue;
+      }
+      if (!add(marker(code))) break;
+      continue;
+    }
+    const keepWhitespace = options.multiline === true && (code === 0x0a || code === 0x09);
+    const hidden = (code >= 0xdc00 && code <= 0xdfff) || (!keepWhitespace && (code < 0x20 || (code >= 0x7f && code <= 0x9f))) || isInvisibleFormat(code);
+    if (!add(hidden ? marker(code) : value[i]!)) break;
+  }
+  return out;
+}
+
+/**
  * `cleanText`, trimmed, cut visibly: text longer than `maxChars` ends in "…" (within the limit), so a cut message
  * is never shown as the whole of it.
  */
