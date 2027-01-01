@@ -1896,6 +1896,9 @@ only `protocol` and `platform`; `host` doesn't import `coordinator` or `agents`;
   A first `changes` job decides, from `git diff` of the PR's merge commit against its base, with
   `scripts/ci-changes.mjs`; the docs-only skip only saves time. An empty diff, or one it can't read, runs
   everything. The `ui` job uploads the `npm pack` tarball as the `agent-hangar-tarball` artifact, kept 7 days.
+- **Release**: a `v*` tag runs `.github/workflows/release.yml` (README, "Releasing"): `npm run check`, the pack
+  smoke test, then `npm stage publish` of the tarball on Ubuntu, approved by the maintainer with 2FA. Tags don't
+  run `ci.yml`.
 
 ## 14. Delivery plan
 

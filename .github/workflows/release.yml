@@ -1,0 +1,137 @@
+name: Release
+
+# Push a tag like v0.1.0 on main to release agent-hangar to npm (README → Releasing). The package is *staged* on
+# npm by default and goes live once the maintainer approves it with 2FA (`npm run approve`). Run it by hand
+# (Actions → Release → Run workflow) for a dry run.
+#
+# While package.json says "private": true, a tag run fails at its first step: making the package publishable is
+# the packaging step (docs/architecture.md §14, step 10), not this workflow's job.
+#
+# Built and published on ubuntu-latest only. The one native dependency, @homebridge/node-pty-prebuilt-multiarch,
+# ships its prebuilt binaries for every OS inside its own npm package, and users install it from npm with our
+# npm-shrinkwrap.json pinning the version, so our tarball is plain JavaScript and the same whichever OS packs it.
+# ci.yml tests it on Ubuntu, macOS and Windows.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Test, build and pack, but don't publish
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  # Tests and packs without any npm credential or id-token: install scripts and tests never run next to them.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+      - name: Tag and package.json version must match, and the package must be publishable
+        env:
+          IS_TAG: ${{ github.ref_type == 'tag' }}
+          # True unless this is a manual dry run.
+          PUBLISHING: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry-run) }}
+        run: |
+          pkg=$(node -p "require('./package.json').version")
+          private=$(node -p "require('./package.json').private === true")
+          echo "ref=$GITHUB_REF_NAME package.json version=$pkg private=$private"
+          if [ "$private" = true ]; then
+            msg='package.json has "private": true, so npm would refuse to publish it. Make the package publishable first (the packaging step).'
+            if [ "$PUBLISHING" = true ]; then
+              echo "::error title=Not publishable::$msg"
+              exit 1
+            fi
+            echo "::warning title=Not publishable::$msg This dry run goes on; a release would stop here."
+          fi
+          if [ "$IS_TAG" = true ] && [ "$GITHUB_REF_NAME" != "v$pkg" ]; then
+            echo "::error title=Version mismatch::Tag $GITHUB_REF_NAME doesn't match package.json version $pkg (expected v$pkg)."
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run check
+      - name: Pack
+        run: mkdir -p artifacts && npm pack --pack-destination artifacts
+      # pack-smoke.mjs packs its own tarball from this same checkout, installs it in a fresh project and runs it.
+      - name: Install a packed tarball and run the installed bin
+        run: npm run pack:smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-hangar-tarball
+          path: artifacts/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC), once configured
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-hangar-tarball
+          path: artifacts
+      - name: npm with staged publishing
+        run: npm install -g npm@12
+      - name: Stage on npm (or publish, if NPM_PUBLISH_MODE=publish)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          # "stage" (default): upload without 2FA; the maintainer approves with `npm run approve`.
+          # "publish": go live immediately; needs a token (or trusted publisher) allowed to publish.
+          MODE: ${{ vars.NPM_PUBLISH_MODE || 'stage' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+        run: |
+          tgz=$(ls ./artifacts/*.tgz)
+          meta=$(tar -xOzf "$tgz" package/package.json)
+          name=$(node -p "JSON.parse(process.argv[1]).name" "$meta")
+          version=$(node -p "JSON.parse(process.argv[1]).version" "$meta")
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "$name@$version is already published; skipping" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$MODE" = stage ]; then
+            # Re-runs: a version that is already staged can't be staged again.
+            # On an error (no token in a dry run, say) npm prints a JSON error object, not a list: nothing staged.
+            staged=$(npm stage list "$name" --json 2>/dev/null) || staged='[]'
+            if node -e "let l = []; try { l = JSON.parse(process.argv[1]); } catch {} process.exit(Array.isArray(l) && l.some(i => i.version === process.argv[2] && i.status !== 'rejected') ? 0 : 1)" "$staged" "$version"; then
+              echo "$name@$version is already staged; skipping" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            cmd="npm stage publish"
+          else
+            cmd="npm publish"
+          fi
+          # No --access: an unscoped package is public; a scoped name needs "publishConfig": {"access": "public"}
+          # in package.json, which --access would override.
+          flags=""
+          note=""
+          if [ "$DRY_RUN" = true ]; then flags="--dry-run"; note="(dry run) "; fi
+          $cmd "$tgz" $flags
+          if [ "$MODE" = stage ]; then
+            echo "${note}Staged \`$name@$version\`: approve with \`npm run approve\` (2FA)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "${note}Published \`$name@$version\`." >> "$GITHUB_STEP_SUMMARY"
+          fi
