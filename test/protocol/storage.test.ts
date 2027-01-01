@@ -69,6 +69,13 @@ describe('sessions.json', () => {
     assert.equal(sanitizeSessionRecord({ ...session, status: 'zombie' })?.status, 'lost');
   });
 
+  it('keeps a session\'s packs by name, and drops a list with anything else in it', () => {
+    assert.deepEqual(sanitizeSessionRecord({ ...session, packs: ['crew-core', 'crew-java'] })?.packs, ['crew-core', 'crew-java']);
+    for (const packs of [['../x'], ['crew-core', 7], 'crew-core', [], Array.from({ length: 17 }, (_, i) => `p${i}`)]) {
+      assert.equal(sanitizeSessionRecord({ ...session, packs })?.packs, undefined, JSON.stringify(packs));
+    }
+  });
+
   it('drops unsafe optional fields', () => {
     const record = sanitizeSessionRecord({
       ...session,

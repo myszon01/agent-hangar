@@ -429,6 +429,67 @@ code {
   gap: 4px;
 }
 
+/* With packs listed the form can be taller than a small screen: it scrolls inside the dialog. */
+.launcher-dialog .launcher {
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+}
+
+.packs {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.packs legend {
+  padding: 0 4px;
+}
+
+.launcher .pack label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.launcher .pack input[type='checkbox'] {
+  width: auto;
+  margin: 0;
+  padding: 0;
+  flex: none;
+}
+
+.pack .note {
+  margin: 2px 0 0 22px;
+}
+
+.pack-details {
+  margin-left: 22px;
+  font-size: 13px;
+}
+
+.pack-details dl {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.pack-details dt {
+  font-weight: 600;
+  margin-top: 4px;
+}
+
+.pack-details dd {
+  margin: 0 0 0 12px;
+}
+
+.badge.warn {
+  color: var(--amber-text);
+}
+
 .row {
   display: flex;
   gap: 8px;
