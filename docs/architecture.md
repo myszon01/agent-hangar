@@ -1551,6 +1551,12 @@ blink. test:ui runs axe-core (a dev dependency only, never shipped: it is MPL-2.
 the package ships) on the dashboard, the launcher, the palette, the shortcuts and focus mode, with no serious
 or critical finding allowed, and walks the dashboard by keyboard alone.
 
+**`Intl.Segmenter` is required.** Names are cut and monograms taken at grapheme boundaries (a family emoji, a
+flag or a letter with its accents is never split), with `Intl.Segmenter` in the page (`web/src/group-labels.ts`)
+and in `cleanDisplayName` (`src/protocol/groups.ts`, also used by the coordinator). It is in Chrome and Edge
+from 87, Safari from 14.1 and Firefox from 125, and in Node 24; there is no fallback, so an older browser can't
+show the dashboard.
+
 ## 7. Reconnect and resync
 
 The rule: **never replay human keystrokes**. Output can be replayed; input cannot.
