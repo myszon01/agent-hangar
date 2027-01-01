@@ -1953,6 +1953,11 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
         assert.equal((await h.api('PATCH', '/api/usage/prefs', { codexPlanLimits: true })).status, 200);
         const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'codex', cwd: work }));
         await eventually(() => h.coordinator.sessions.record(s.id)?.agentVersion === version);
+        // The turn's input only once the agent is up and reading (its banner is out): on Windows, input sent into
+        // the pseudo-terminal before the program has attached can be lost, and then no turn ends.
+        const v = await viewer(h, s.id);
+        await eventually(() => v.output().includes('ready'));
+        v.ws.close();
         const onDisk = JSON.parse(readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; agentVersion?: string }[] };
         assert.equal(onDisk.sessions.find((r) => r.id === s.id)?.agentVersion, version, 'kept in sessions.json');
         h.coordinator.hosts.current!.client.write(h.coordinator.sessions.record(s.id)!.hostTarget!.hostId, 'stop\r');
