@@ -1505,7 +1505,7 @@ Browsers keep Ctrl+N, Ctrl+T and Ctrl+W for themselves in a normal tab (Chrome n
 New session is **Alt+N**; Ctrl+N works as well where the browser does pass it on (an installed app window,
 some other browsers), and the palette's New session always works. The Alt shortcuts are matched by key
 position (`KeyboardEvent.code`), since on a Mac Alt+N types a character. Ctrl+Alt combinations are never taken
-(AltGr is Ctrl+Alt on Windows), nor any key that is part of an IME composition (`isComposing`, or key code 229),
+(AltGr is Ctrl+Alt on Windows), nor any key that is part of an IME composition (`isComposing`, key code 229, or the key `Process`; one check),
 in the global shortcuts, the palette and the inbox. The inbox keys (`]`, `[`, `d`, `Esc`, [6.1](#61-model)) and the sidebar's
 Alt+↑/↓ act only with focus there.
 
@@ -1532,8 +1532,11 @@ not saved.
 **Accessibility.** Every control has a name and a role; focus is always visible (`:focus-visible`); dialogs (the
 launcher, the palette, the shortcuts, the full log) are modal, Esc closes them and focus goes back where it
 was. Status is never shown by colour alone (a shape and a word, [6.1](#61-model)). A polite live region says
-"N need you" and the inbox's arrivals, at most every 4 seconds, with the latest summary rather than one message
-per event. With `prefers-reduced-motion`, transitions and animations are off and the terminal cursor doesn't
+only Hangar's own words (`web/src/announce.ts`): the name of a session that has just started needing you, or
+has a turn ready for review, as the person named it (cleaned, at most 40 characters), and the current "N need
+you" total as the pill counts it. It never reads an item's title, command or Why, which come from the agent. It
+speaks at most every 4 seconds, with the latest summary rather than one message per event, and says nothing
+on page load. With `prefers-reduced-motion`, transitions and animations are off and the terminal cursor doesn't
 blink. test:ui runs axe-core (a dev dependency only, never shipped: it is MPL-2.0, outside L12's list for what
 the package ships) on the dashboard, the launcher, the palette, the shortcuts and focus mode, with no serious
 or critical finding allowed, and walks the dashboard by keyboard alone.

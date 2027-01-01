@@ -9,6 +9,8 @@
  * New session is Alt+N, with Ctrl+N as well where the browser passes it on (an installed app window).
  */
 
+import { composing } from './key-guard.ts';
+
 export type ShortcutId = 'palette' | 'next-pane' | 'new-session' | 'focus-mode' | 'help' | 'leave-terminal' | 'to-session-row' | 'move-session' | 'inbox-next' | 'inbox-previous' | 'inbox-open' | 'inbox-dismiss' | 'inbox-leave' | 'close-dialog';
 
 export interface Shortcut {
@@ -59,7 +61,7 @@ interface KeyLike {
  */
 export function globalAction(e: KeyLike): GlobalAction | undefined {
   // Part of an IME composition: typing, never a shortcut.
-  if (e.isComposing === true || e.keyCode === 229) return undefined;
+  if (composing(e)) return undefined;
   const mod = e.ctrlKey !== e.metaKey; // exactly one of them
   if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyK') return 'palette';
   if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyN') return 'new-session';

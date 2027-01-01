@@ -42,6 +42,11 @@ describe('keyboard shortcuts', () => {
     assert.equal(globalAction({ ...key('KeyK', { ctrl: true }), keyCode: 229 }), undefined);
     assert.equal(composing({ isComposing: false, keyCode: 13 }), false);
     assert.equal(composing({ keyCode: 229 }), true);
+    // Alt+N, Alt+Z and ? while composing, as some IMEs send them (key "Process"): no shortcut.
+    assert.equal(globalAction({ ...key('KeyN', { alt: true }, 'Process') }), undefined);
+    assert.equal(globalAction({ ...key('KeyZ', { alt: true }), isComposing: true }), undefined);
+    assert.equal(globalAction({ ...key('KeyN', { ctrl: true }), isComposing: true }), undefined);
+    assert.equal(globalAction({ ...key('Slash', { shift: true }, 'Process') }), undefined);
   });
 });
 

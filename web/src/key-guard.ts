@@ -82,7 +82,11 @@ export function installKeyGuard(win: Window): () => void {
   };
 }
 
-/** A key event that is part of an IME composition (committing text): never a command. */
-export function composing(e: { isComposing?: boolean; keyCode?: number }): boolean {
-  return e.isComposing === true || e.keyCode === 229;
+/**
+ * A key event that is part of an IME composition (typing, or committing the composed text): never a command.
+ * Browsers mark it in different ways: `isComposing`, key code 229, or the key "Process". The one check for the
+ * global shortcuts, the palette and the inbox keys.
+ */
+export function composing(e: { isComposing?: boolean; keyCode?: number; key?: string }): boolean {
+  return e.isComposing === true || e.keyCode === 229 || e.key === 'Process';
 }

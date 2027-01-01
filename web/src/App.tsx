@@ -17,6 +17,7 @@ import { Sidebar } from './Sidebar.tsx';
 import { UsagePanel } from './UsagePanel.tsx';
 import { restoreWarning } from './restore-warning.ts';
 import { Palette, ShortcutsDialog, type PaletteEntry } from './Palette.tsx';
+import { announce, type AnnounceState } from './announce.ts';
 import { SHORTCUTS, globalAction, shortcutKeys, shortcutsAllowedAt, type GlobalAction } from './shortcuts.ts';
 
 /** The rule the shortcuts follow, as the help dialog and try-it state it. */
@@ -25,21 +26,15 @@ const KEY_RULE =
 
 /**
  * Announces what changed for a screen reader, politely and at most every ANNOUNCE_MS: the latest summary of the
- * sessions that need you and the inbox's arrivals, never one message per event.
+ * sessions that need you and who just started to, never one message per event (announce.ts says what).
  */
 const ANNOUNCE_MS = 4000;
 function Announcer(props: { message: string | undefined }) {
   const [said, setSaid] = useState('');
   const last = useRef(0);
   const pending = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const first = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (props.message === undefined) return;
-    // What the page shows when it loads is not news: only changes are announced.
-    if (first.current === undefined) {
-      first.current = props.message;
-      return;
-    }
     const message = props.message;
     clearTimeout(pending.current);
     const wait = Math.max(0, last.current + ANNOUNCE_MS - Date.now());
@@ -284,8 +279,13 @@ export function App() {
   const restoreFocus = () => {
     const el = returnFocus.current;
     returnFocus.current = null;
-    // After React has removed the dialog.
-    setTimeout(() => (el !== null && el.isConnected ? el : document.querySelector<HTMLElement>('main'))?.focus(), 0);
+    // After React has removed the dialog, and only if focus was lost (on the page itself, gone with the dialog, or
+    // still in one): the browser often puts it back on its own, and by then the person may have moved on.
+    setTimeout(() => {
+      const at = document.activeElement;
+      if (at !== null && at !== document.body && at.isConnected && at.closest('dialog') === null) return;
+      (el !== null && el.isConnected ? el : document.querySelector<HTMLElement>('main'))?.focus();
+    }, 0);
   };
   // The clock snoozes are read with: it ticks when the next timed snooze ends, so the item shows again.
   const [now, setNow] = useState(() => Date.now());
@@ -376,22 +376,16 @@ export function App() {
   const running = current !== undefined && (current.status === 'running' || current.status === 'starting');
   const waiting = needsYou(state?.sessions ?? [], state?.inbox ?? [], now);
 
-  // What the announcer says: the "need you" summary, and the latest arrival in the inbox.
-  const seenItems = useRef<Set<string> | undefined>(undefined);
-  const [arrival, setArrival] = useState<string | undefined>();
+  // What the announcer says: only Hangar's own words (announce.ts), never an item's title or command.
+  const announced = useRef<AnnounceState | undefined>(undefined);
+  const [announcement, setAnnouncement] = useState<string | undefined>();
   useEffect(() => {
     if (state === undefined) return;
-    const ids = state.inbox.map((i) => i.id);
-    if (seenItems.current === undefined) {
-      seenItems.current = new Set(ids);
-      return;
-    }
-    const fresh = state.inbox.filter((i) => !seenItems.current!.has(i.id));
-    for (const id of ids) seenItems.current.add(id);
-    if (fresh.length > 0) setArrival(fresh.length === 1 ? `New in the inbox: ${fresh[0]!.title}, ${sessions.get(fresh[0]!.sessionId)?.name ?? 'a session'}.` : `${fresh.length} new in the inbox.`);
-  }, [state, sessions]);
-  const [focusNote, setFocusNote] = useState<string | undefined>();
-  const announcement = state === undefined ? undefined : [focusNote, waiting.count > 0 ? `${needsYouText(waiting)}.` : 'Nothing needs you.', arrival].filter((t) => t !== undefined).join(' ');
+    const next = announce(announced.current, state.sessions, state.inbox, now);
+    announced.current = next.state;
+    if (next.message !== undefined) setAnnouncement(next.message);
+  }, [state, now]);
+  const setFocusNote = setAnnouncement;
 
   /** F6 outside the terminal: the next pane (sessions, terminal, inbox), skipping hidden ones. */
   const movePane = useCallback((step: 1 | -1) => {

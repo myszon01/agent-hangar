@@ -1437,7 +1437,11 @@ describe('dashboard (browser)', () => {
     await page.keyboard.type('permission');
     await page.keyboard.press('Enter');
     await page.getByRole('button', { name: '◆ 1 needs you' }).waitFor();
-    await page.waitForFunction(() => /1 needs you\..*New in the inbox/.test(document.querySelector('[data-testid="announcer"]')?.textContent ?? ''), undefined, { timeout: 10_000 });
+    // In Hangar's words only: the session's name and the total, never the agent's title ("…needs your permission…").
+    // (The name is read as the person wrote it, cut to 40 characters.)
+    const said = `${[...markup].slice(0, 40).join('')} needs you. 1 needs you.`;
+    await page.waitForFunction((want) => document.querySelector('[data-testid="announcer"]')?.textContent === want, said, { timeout: 10_000 });
+    assert.ok(!(await page.getByTestId('announcer').textContent())!.includes('permission'), 'no agent text is read out');
     // F6 leaves the terminal, to the session's buttons; then the shortcuts work.
     await page.keyboard.press('F6');
     assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Stop');
@@ -1493,6 +1497,13 @@ describe('dashboard (browser)', () => {
     await page.keyboard.press('Escape');
     await help.waitFor({ state: 'detached' });
     await page.waitForFunction(() => document.activeElement?.getAttribute('data-action') === 'stop');
+    // Moving on at once is not undone: focus stays where the person put it after the dialog closed.
+    await page.keyboard.press('Shift+Slash');
+    await help.waitFor();
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'New session' }).focus();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'New session', 'focus was not pulled back');
 
     // Tab through the whole page from its start: every stop has a name and a visible focus ring.
     await page.getByRole('button', { name: 'New session' }).focus();
