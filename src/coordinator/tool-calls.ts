@@ -88,6 +88,8 @@ async function withPreview(signal: PermissionSignal, call: ToolCall, sessionCwd:
     ...(call.command !== undefined && { command: call.command }),
     ...(call.path !== undefined && { path: call.path }),
     cwd: call.cwd ?? sessionCwd,
+    // Too big for notify to read: the tool is known, its command or file isn't.
+    ...(call.inexact === true && call.command === undefined && call.path === undefined && { truncated: true as const }),
   };
   return {
     ...signal,

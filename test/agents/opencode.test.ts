@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { LaunchRefusedError } from '../../src/agents/adapter.ts';
 import { OPENCODE_CONFIG_FILE, OPENCODE_PLUGIN_FILE, opencodeAdapter, opencodePluginSource, parseOpencodeHook } from '../../src/agents/opencode.ts';
 import { envAfterLoad, importSource, recorder, waitForCalls } from './hook-script.ts';
+import { classifyRisk, type RiskRequest } from '../../src/protocol/risk.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'hangar-opencode-'));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -70,7 +71,13 @@ describe('OpenCode adapter (opencode-ai 1.19.6, section 6.5)', () => {
     const results = calls.map((c) => parseOpencodeHook(c[0]!.slice('opencode:'.length), JSON.parse(c[1]!)));
     assert.deepEqual(results[0], { signals: [{ type: 'session-started' }], conversation: { kind: 'opencode', value: SES } });
     assert.deepEqual(results[1]!.signals, [{ type: 'prompt-submitted' }]);
-    assert.deepEqual(results[2]!.signals, [{ type: 'permission', title: 'OpenCode asks to use bash', detail: { text: 'bash: rm -rf build' }, agentRequestId: 'per_01JH0000000000000000000000' }]);
+    // A bash permission's one pattern is its command: shown, and rated, so "Why:" matches it.
+    assert.deepEqual(results[2]!.signals, [{ type: 'permission', title: 'OpenCode asks to use bash', detail: { text: 'bash: rm -rf build', tool: 'bash', command: 'rm -rf build' }, request: { tool: 'bash', command: 'rm -rf build' }, agentRequestId: 'per_01JH0000000000000000000000' }]);
+    assert.equal(classifyRisk((results[2]!.signals[0] as { request: RiskRequest }).request), 'destructive');
+    // Cut by the plugin (300), hidden characters, several patterns, or another permission: shown, not rated.
+    for (const payload of [{ permission: 'bash', patterns: ['x'.repeat(300)] }, { permission: 'bash', patterns: ['ls\u200b'] }, { permission: 'bash', patterns: ['ls', 'rm x'] }, { permission: 'edit', patterns: ['a.ts'] }]) {
+      assert.equal((parseOpencodeHook('permission', payload).signals[0] as { request?: RiskRequest }).request, undefined, JSON.stringify(payload).slice(0, 60));
+    }
     assert.deepEqual(results[3]!.signals, [{ type: 'tool-finished', agentRequestId: 'per_01JH0000000000000000000000' }]);
     // The latest cost of each assistant message, the subagent's included: 0.03 + 0.01.
     assert.equal(results[4]!.spendUsd, 0.04);

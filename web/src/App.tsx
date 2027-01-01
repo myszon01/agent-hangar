@@ -485,6 +485,7 @@ export function App() {
 
       <Inbox
         inbox={state?.inbox ?? []}
+        loaded={state !== undefined}
         review={state?.review ?? []}
         sessions={sessions}
         now={now}

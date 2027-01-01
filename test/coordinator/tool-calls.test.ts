@@ -110,6 +110,26 @@ describe('ToolCalls', () => {
     assert.deepEqual(await settled(calls.track('s', repo, [unnamed], undefined)), [unnamed], 'no tool named: no preview');
   });
 
+  it('a call too big to read still owns its wait: no command shown, unknown, closed by its own end', async () => {
+    const calls = new ToolCalls();
+    let state: SessionInboxState = { lifecycle: 'running', items: [] };
+    let n = 0;
+    const apply = async (signals: AttentionSignal[], call?: Parameters<ToolCalls['track']>[3]) => {
+      for (const signal of await settled(calls.track('s', repo, signals, call))) {
+        state = applySignal('s_01JH0000000000000000000000', state, signal, { now: Date.parse('2027-01-01T12:00:00Z') + ++n * 1000, newId: (kind) => makeId(kind, Date.parse('2027-01-01T12:00:00Z') + n * 1000, new Uint8Array(10).fill(n)) }).state;
+      }
+    };
+    await apply([start('toolu_big')], { agentRequestId: 'toolu_big', tool: 'Bash', inexact: true });
+    await apply([permission]);
+    const item = state.items.find((i) => i.kind === 'permission')!;
+    assert.equal(item.agentRequestId, 'toolu_big');
+    assert.equal(item.detail?.command, undefined);
+    assert.equal(item.detail?.truncated, true);
+    assert.equal(item.risk, 'unknown');
+    await apply([end('toolu_big')]);
+    assert.equal(isOpen(state.items.find((i) => i.id === item.id)!), false, "its PostToolUse closes it");
+  });
+
   it("an end whose ID matches no open call is unmatched too, and a preview's item closes only on its own call's end", async () => {
     const calls = new ToolCalls();
     calls.track('s', repo, [start('a')], { agentRequestId: 'a', tool: 'Bash', command: 'ls' });

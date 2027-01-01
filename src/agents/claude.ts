@@ -59,9 +59,10 @@ export function claudeToolCall(payload: unknown): ToolCall {
   const id = toolUseId(payload);
   if (id !== undefined) call.agentRequestId = id;
   if (!isRecord(payload)) return call;
-  // notify kept only the ID of a payload too big to read: the call is known, what it does isn't.
+  // notify kept only the ID and tool name of a payload too big to read: the call is known, what it does isn't.
   if (payload.hangar_cut === true) {
     call.inexact = true;
+    if (typeof payload.tool_name === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(payload.tool_name)) call.tool = payload.tool_name;
     return call;
   }
   // Shown as it is, with hidden characters as <U+XXXX>: a preview never hides part of a command.

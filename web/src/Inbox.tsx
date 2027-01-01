@@ -5,7 +5,7 @@
  * `Esc` back to the terminal).
  */
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { INBOX_LIMITS, displayPath, isSnoozed, type InboxItem } from '../../src/protocol/inbox.ts';
+import { INBOX_LIMITS, displayPath, isSnoozed, previewText, type InboxItem } from '../../src/protocol/inbox.ts';
 import { riskReason } from '../../src/protocol/risk.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api } from './api.ts';
@@ -26,6 +26,8 @@ const SNOOZE_CHOICES: { label: string; body: { minutes: number } | { nextTurn: t
 
 export interface InboxProps {
   inbox: InboxItem[];
+  /** The inbox has loaded: only items that arrive after this count as new. */
+  loaded: boolean;
   review: InboxItem[];
   sessions: Map<string, SessionView>;
   /** The clock the snoozes are read with; App ticks it when one ends. */
@@ -89,18 +91,19 @@ export function Inbox(props: InboxProps) {
     }
   };
 
-  // "N new": items that arrived since the last render and aren't in view in the inbox's scroll area.
+  // "N new": items that arrived after the inbox loaded and aren't in view in its scroll area. Items there at
+  // load, and snoozed ones that wake, are not new.
   const seen = useRef<Set<string> | undefined>(undefined);
   const [unseen, setUnseen] = useState<{ ids: string[]; above: boolean } | undefined>();
   useLayoutEffect(() => {
     const list = props.listRef.current;
-    const ids = active.map((i) => i.id);
-    if (seen.current === undefined || list === null) {
-      seen.current = new Set(ids);
+    if (!props.loaded || list === null) return;
+    if (seen.current === undefined) {
+      seen.current = new Set(inbox.map((i) => i.id));
       return;
     }
-    const fresh = ids.filter((id) => !seen.current!.has(id));
-    for (const id of ids) seen.current.add(id);
+    const fresh = active.map((i) => i.id).filter((id) => !seen.current!.has(id));
+    for (const i of inbox) seen.current.add(i.id);
     if (fresh.length === 0) return;
     const box = list.getBoundingClientRect();
     const out = fresh.filter((id) => {
@@ -166,9 +169,13 @@ export function Inbox(props: InboxProps) {
           type="button"
           className="new-items"
           onClick={() => {
-            props.listRef.current?.querySelector<HTMLElement>(`[data-item="${unseen.ids[0]}"] .item-open`)?.focus();
-            props.listRef.current?.querySelector(`[data-item="${unseen.ids[0]}"]`)?.scrollIntoView({ block: 'nearest' });
-            setUnseen(undefined);
+            // The oldest new item: scrolled into view, then focused. The rest stay new until scrolled to.
+            const oldest = [...unseen.ids].sort((a, b) => (active.find((i) => i.id === a)?.createdAt ?? '').localeCompare(active.find((i) => i.id === b)?.createdAt ?? ''))[0]!;
+            const el = props.listRef.current?.querySelector<HTMLElement>(`[data-item="${oldest}"]`);
+            el?.scrollIntoView({ block: 'nearest' });
+            el?.querySelector<HTMLElement>('.item-open')?.focus({ preventScroll: true });
+            const rest = unseen.ids.filter((id) => id !== oldest);
+            setUnseen(rest.length === 0 ? undefined : { ...unseen, ids: rest });
           }}
         >
           {unseen.ids.length} new {unseen.above ? '↑' : '↓'}
@@ -302,15 +309,18 @@ function Item(props: { item: InboxItem; sessions: Map<string, SessionView>; onOp
 function ToolPreview(props: { item: InboxItem }) {
   const { detail, risk } = props.item;
   const structured = detail?.tool !== undefined;
+  const shown = detail?.command !== undefined ? previewText(detail.command) : undefined;
   return (
     <>
-      {detail?.command !== undefined && (
+      {shown !== undefined && (
         <code className="item-command">
-          {detail.command}
-          {detail.truncated === true && '…'}
+          {shown.text}
+          {(shown.more > 0 || detail?.truncated === true) && '…'}
         </code>
       )}
-      {detail?.truncated === true && detail.command !== undefined && <span className="item-detail warn">Cut short: see the whole command in the terminal before you answer.</span>}
+      {shown !== undefined && shown.more > 0 && <span className="item-detail warn">… cut short ({shown.more} more characters): see the whole command in the terminal before you answer.</span>}
+      {detail?.truncated === true && shown !== undefined && shown.more === 0 && <span className="item-detail warn">Cut short: see the whole command in the terminal before you answer.</span>}
+      {detail?.truncated === true && detail.command === undefined && detail.path === undefined && structured && <span className="item-detail warn">Too long to show here: see it in the terminal before you answer.</span>}
       {structured && (
         <span className="item-context">
           {detail.tool}

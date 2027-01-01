@@ -118,7 +118,8 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
      hidden character as `<U+XXXX>`. A shell command is never ranked as only writing locally: unless it is a
      plain read (`ls`, `cat`, `git status`, …) or matches a destructive or network rule, **Why:** says "Runs a shell
      command; Hangar can't tell what it touches." If Claude Code made several tool calls at once, the item has only
-     its message and says the risk is unknown: Hangar doesn't guess which call it is.
+     its message and says the risk is unknown: Hangar doesn't guess which call it is. A command longer than 2,000
+     characters or 20 lines is shown cut, with "… cut short (N more characters)".
 4. **Approve it in the terminal**: answer Claude Code's own prompt in the terminal pane, choosing yes. Claude
    Code carries on and creates the file. When its turn ends, the item leaves the Inbox and **Ready for review**
    shows "Claude Code finished its turn". Click **Review**, or click the running session in the sidebar.

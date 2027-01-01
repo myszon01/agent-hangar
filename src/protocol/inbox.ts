@@ -111,6 +111,22 @@ export function displayPath(file: string, folder: string | undefined): string {
   return rest === '' || rest.split(/[\\/]/).includes('..') ? file : rest;
 }
 
+/** A preview shows at most this much of a command; the rest is in the terminal. */
+export const PREVIEW_LIMITS = { maxChars: 2000, maxLines: 20 } as const;
+
+/** A command as a preview shows it: at most PREVIEW_LIMITS, and how many characters were left out. */
+export function previewText(command: string): { text: string; more: number } {
+  let text = command.length > PREVIEW_LIMITS.maxChars ? command.slice(0, PREVIEW_LIMITS.maxChars) : command;
+  let breaks = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\n' && ++breaks === PREVIEW_LIMITS.maxLines) {
+      text = text.slice(0, i);
+      break;
+    }
+  }
+  return { text, more: command.length - text.length };
+}
+
 export type InboxSnooze = { until: string } | { nextTurn: true };
 
 export const INBOX_LIMITS = {

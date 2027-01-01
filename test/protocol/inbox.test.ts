@@ -7,6 +7,7 @@ import {
   applySignal,
   deriveSessionAttention,
   displayPath,
+  previewText,
   isSnoozed,
   needsYou,
   needsYouText,
@@ -485,5 +486,17 @@ describe('displayPath (a preview\'s file)', () => {
     assert.equal(displayPath('C:\\Work\\repo\\a.ts', 'c:\\work\\repo'), 'a.ts');
     assert.equal(displayPath('a.ts', '/work/repo'), 'a.ts');
     assert.equal(displayPath('/work/repo/a.ts', undefined), '/work/repo/a.ts');
+  });
+});
+
+describe('previewText (a long command)', () => {
+  it('shows at most 2,000 characters or 20 lines, and counts the rest', () => {
+    assert.deepEqual(previewText('ls -la'), { text: 'ls -la', more: 0 });
+    const long = 'x'.repeat(20_000);
+    assert.deepEqual(previewText(long), { text: 'x'.repeat(2000), more: 18_000 });
+    const lines = Array.from({ length: 30 }, (_, i) => `echo ${i}`).join('\n');
+    const shown = previewText(lines);
+    assert.equal(shown.text.split('\n').length, 20);
+    assert.equal(shown.more, lines.length - shown.text.length);
   });
 });

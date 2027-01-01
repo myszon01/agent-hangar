@@ -967,9 +967,16 @@ nothing of them is stored except in the item they preview.
   the session's calls are ambiguous, with no preview, until nothing is open or the turn ends. Parallel tool calls,
   a subagent's, and a lost count (over 8) give no preview either. An item without an ID is never resolved by a
   call's end, only marked stale.
-- notify keeps the top-level `tool_use_id` of a payload too big to read (read before the cut, by a scan that
-  ignores nested values and strings), so a large tool result still ends its call; nothing else of it is sent.
+- notify parses and sends at most 64 KiB. Of a bigger payload (a long command, a large tool result) it reads up
+  to 1 MiB only to find the top-level `tool_use_id` and `tool_name`, which Claude Code puts after the tool's
+  input, by a scan that ignores nested values and strings; nothing else of it is sent. Such a call still owns its
+  wait: its item names the tool, says the command is too long to show, is `unknown`, and its own end closes it.
+- A preview shows at most 2,000 characters or 20 lines of a command, then "… cut short (N more characters)".
 - Shown exactly, with hidden characters as `<U+XXXX>`; any of them, or a cut, makes the risk `unknown`.
+- OpenCode reports a bash permission's command as its one pattern: it is shown as the command and rated by the
+  same classifier, so "Why:" matches it (when it arrived whole, with no hidden characters). Codex's waits come
+  only from terminal notifications, which any program's output could forge, so they stay `unknown`; pi has no
+  permission prompts.
 - The preview also needs the prompt to name the open call's tool (Claude Code's "… permission to use Bash"): a
   call whose start was lost can't lend its preview to another call's prompt.
 - The risk comes from the classifier ([6.10](#610-risk-classifier)). A shell command is never `writes-local`, and

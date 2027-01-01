@@ -201,8 +201,11 @@ describe('notify', () => {
   it('keeps the tool_use_id of a payload too big to read, and nothing else of it', () => {
     const big = JSON.stringify({ session_id: 'x', tool_use_id: 'toolu_9', tool_response: { stdout: 'z'.repeat(200_000) } });
     assert.deepEqual(parsePayload(big), { tool_use_id: 'toolu_9', hangar_cut: true });
-    // The ID after the cut, a nested one, or one with other characters: none.
-    assert.equal(parsePayload(JSON.stringify({ tool_response: { stdout: 'z'.repeat(200_000) }, tool_use_id: 'late' })), null);
+    // Claude Code's order: the ID and tool name after a 100 KB command are still found (scanned, not sent).
+    const pre = JSON.stringify({ session_id: 'x', tool_name: 'Bash', tool_input: { command: 'z'.repeat(100_000) }, tool_use_id: 'toolu_big' });
+    assert.deepEqual(parsePayload(pre), { tool_use_id: 'toolu_big', tool_name: 'Bash', hangar_cut: true });
+    // Past the scan limit, a nested one, or one with other characters: none.
+    assert.equal(parsePayload(JSON.stringify({ tool_response: { stdout: 'z'.repeat(NOTIFY_LIMITS.maxScanBytes) }, tool_use_id: 'late' })), null);
     assert.equal(parsePayload(`{"tool_input":{"tool_use_id":"forged"},"x":"${'z'.repeat(200_000)}"}`), null);
     assert.equal(parsePayload('{"tool_use_id":"a b","x":'), null);
     assert.deepEqual(parsePayload('{"tool_use_id":"t1","x":'), { tool_use_id: 't1', hangar_cut: true }, 'invalid JSON keeps it too');

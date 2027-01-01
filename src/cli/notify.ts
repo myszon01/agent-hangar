@@ -23,7 +23,11 @@ import { topLevelStringField } from '../protocol/json.ts';
 import { isSessionId } from '../protocol/ids.ts';
 import { isAgentKind, type AgentKind } from '../protocol/session.ts';
 
-export const NOTIFY_LIMITS = { totalMs: 750, stdinMs: 400, maxPayloadBytes: HOOK_LIMITS.maxBodyBytes - 1024 } as const;
+/**
+ * maxPayloadBytes is what notify parses and sends; a bigger payload (a large command or tool result) is read up to
+ * maxScanBytes only to find its top-level tool_use_id and tool_name, which come after the tool's input.
+ */
+export const NOTIFY_LIMITS = { totalMs: 750, stdinMs: 400, maxPayloadBytes: HOOK_LIMITS.maxBodyBytes - 1024, maxScanBytes: 1024 * 1024 } as const;
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
@@ -147,9 +151,12 @@ export function parsePayload(text: string): unknown {
       // fall through: keep the ID if there is one
     }
   }
-  // Only what notify reads (readStdin stops at the limit), whatever the caller passes.
-  const id = topLevelStringField(text.slice(0, NOTIFY_LIMITS.maxPayloadBytes), 'tool_use_id', 128);
-  return id !== undefined && /^[A-Za-z0-9_.:-]{1,128}$/.test(id) ? { tool_use_id: id, hangar_cut: true } : null;
+  // Only what notify reads (readStdin stops at the scan limit), whatever the caller passes.
+  const scanned = text.slice(0, NOTIFY_LIMITS.maxScanBytes);
+  const id = topLevelStringField(scanned, 'tool_use_id', 128);
+  if (id === undefined || !/^[A-Za-z0-9_.:-]{1,128}$/.test(id)) return null;
+  const tool = topLevelStringField(scanned, 'tool_name', 128);
+  return { tool_use_id: id, ...(tool !== undefined && /^[A-Za-z0-9_.:-]{1,128}$/.test(tool) && { tool_name: tool }), hangar_cut: true };
 }
 
 /** Reads stdin up to the payload limit, for at most `ms`; a terminal or a closed stdin gives ''. */
@@ -169,9 +176,9 @@ export function readStdin(stdin: NodeJS.ReadStream, ms: number): Promise<string>
     };
     const timer = setTimeout(finish, ms);
     stdin.on('data', (chunk: Buffer) => {
-      if (size + chunk.length > NOTIFY_LIMITS.maxPayloadBytes + 1) {
-        chunks.push(chunk.subarray(0, NOTIFY_LIMITS.maxPayloadBytes + 1 - size));
-        size = NOTIFY_LIMITS.maxPayloadBytes + 1;
+      if (size + chunk.length > NOTIFY_LIMITS.maxScanBytes + 1) {
+        chunks.push(chunk.subarray(0, NOTIFY_LIMITS.maxScanBytes + 1 - size));
+        size = NOTIFY_LIMITS.maxScanBytes + 1;
         finish();
         return;
       }

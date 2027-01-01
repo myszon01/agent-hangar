@@ -255,6 +255,29 @@ describe('dashboard (browser)', () => {
     }
     await inbox.getByRole('button', { name: /^\d+ new ↓$/ }).click();
     assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('item-open')), true, 'focus on the first new item');
+    // A tab that loads with those waits out of view counts none as new; one that arrives after is "1 new ↓",
+    // and the click shows and focuses that one.
+    const later = await context.newPage();
+    await later.setViewportSize({ width: size.width, height: 420 });
+    await later.goto((await openDashboard(paths, (await findCoordinator(paths))!, { print: true })).codeUrl!);
+    const laterInbox = later.getByRole('complementary', { name: 'Inbox' });
+    await laterInbox.locator('.item').nth(5).waitFor({ state: 'attached' });
+    await later.waitForTimeout(300);
+    assert.equal(await laterInbox.locator('.new-items').count(), 0, 'waits there at load are not new');
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.type('permission');
+    await page.keyboard.press('Enter');
+    await laterInbox.locator('.item').nth(6).waitFor({ state: 'attached' });
+    await laterInbox.getByRole('button', { name: '1 new ↓' }).click();
+    const newest = laterInbox.locator('.item').nth(6);
+    assert.equal(await newest.evaluate((el) => el.contains(document.activeElement)), true, 'the new one is focused');
+    const inView = await newest.evaluate((el) => {
+      const box = el.closest('.inbox')!.getBoundingClientRect();
+      const r = el.getBoundingClientRect();
+      return r.top >= box.top - 1 && r.bottom <= box.bottom + 1;
+    });
+    assert.equal(inView, true, 'and scrolled into view');
+    await later.close();
     await page.setViewportSize(size);
     await page.locator('[data-testid="terminal"]').click();
     await page.keyboard.type('stop');
