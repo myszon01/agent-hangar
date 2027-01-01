@@ -1704,16 +1704,16 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Undo toast after Dismiss / Review | 8 (the resolve route needs an undo window) |
 | `cols×rows` readout in the terminal header | Done in 8a |
 | Model choice in the launcher | 7a (per adapter: each agent's own flag, in `src/agents/<kind>.ts`) |
-| Spend cap in the launcher | 7a (the source per adapter, [6.12](#612-spend-as-reported-by-the-agent)) and 8 (the launcher field, stopping or pausing the session at the cap, the inbox item saying why). maintainer decision 2026-12-31: enforced only from spend the agent reports |
-| Cost "as reported by agents" | 7a (recorded on the session) and 8 (shown on the session, labelled "as reported by <agent>"); never estimated |
-| The "git clean" check in the launcher | 8 (read-only `git status --porcelain` in the cwd, with a time limit) |
+| Spend cap in the launcher | 7a (the source per adapter, [6.12](#612-spend-as-reported-by-the-agent)); done in 8b2: the launcher field (OpenCode and pi; disabled with the reason for Claude Code and Codex), a stop at the cap (resumable) and the review item saying why, the resume basis. maintainer decision 2026-12-31: enforced only from spend the agent reports |
+| Cost "as reported by agents" | 7a (recorded on the session); done in 8b2: shown on the session's header, labelled "as reported by <agent>" (Claude Code's figure, if one arrives, as its estimate at API list prices; Codex never in dollars); never estimated by Hangar |
+| The "git clean" check in the launcher | Done in 8b2: read-only `git status --porcelain` in the cwd, 2 s limit, nothing the repository configures runs ([4.2](#42-launch)) |
 | Snooze on inbox items | 8 |
 | "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint in 8 |
 | Last output and **Open full log** for a crashed session | Last output: done in 6 (the last 64 KiB, kept by the coordinator at exit, so it survives a reload and a coordinator restart; not when the host itself died). Full log: done in 8a (the last 256 KiB as plain text, [4.3](#43-close-stop-resume)) |
 | The crash tip | Done in 8a, only from the exit code or signal (the mock's "tests in watch mode" tip would need the agent's output read as fact, which Hangar doesn't do) |
 | Focus toggle (hide the sidebar and inbox) | 8 |
 | Terminal footer: "Typing on" (who has the size) and `cols×rows` | Done in 8a |
-| The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | Move to group: done in 8b (the row's ⋯ menu). Rename, colour and remove: 8b2 |
+| The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | The row's ⋯ menu: move to group done in 8b; rename, colour, hide and Close & remove done in 8b2. The header keeps its Stop and Close & remove buttons |
 | The launcher's Group field | Done in 8b (automatic, a custom group, or a new one named there) |
 | Custom groups: create, rename, colour, collapse, reorder, delete, and moving sessions by menu, keyboard and drag | Done in 8b ([2.2](#22-coordinator)). Selecting several sessions at once: not in v0.1 |
 | The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | Done in 8a as state cards: crashed, exited and lost sessions, and first run. The first-run card's "an agent is detected, and Hangar offers to install its hooks" is not in 8a: detection comes with `doctor` (10), and Hangar never installs hooks into the user's settings ([6.3](#63-claude-code)); sessions it starts get them. "Plan coordinator stopped" comes with the plan board (v0.3); "Hangar isn't running" is the existing banner |
@@ -1723,7 +1723,7 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Install from a git URL (`npm install -g git+https://…#<sha>`) fails in npm's git-dependency prepare step (ENOTDIR), leaving a dangling global link (client acceptance B). Unsupported until then; try-it says so. Look at `prepack` and `files` first | 10 (packaging) |
 | A "Lost connection to Hangar" banner | Done in 5; reconnecting with resync (backoff, `Last-Event-ID`, terminals reattach at their offset, input dropped while disconnected) done in 6 |
 | **Restart fresh** for a crashed session (a new conversation in the same folder, [4.3](#43-close-stop-resume)) | Done in 8a, for any ended session |
-| **Hide from sidebar** (a running session too: it keeps running, only the sidebar row goes; section 4.3) | 8 |
+| **Hide from sidebar** (a running session too: it keeps running, only the sidebar row goes; section 4.3) | Done in 8b2 (the row's ⋯ menu; "Show N hidden sessions" lists them) |
 | The crash screen's reassurance line ("The worktree and conversation are safe…", with the last step saved) | Done in 8a, worded only from what Hangar knows (its folder and the stored conversation); no "last saved step", which only the agent knows |
 
 ### Follow-ups from the design review (2026-12-30)
