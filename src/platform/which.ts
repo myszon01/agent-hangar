@@ -6,6 +6,13 @@
 import { accessSync, constants, statSync } from 'node:fs';
 import path from 'node:path';
 
+/** A PATH value with only its absolute entries: an empty or relative one would mean the current directory. */
+export function absolutePathEntries(value: string, platform: NodeJS.Platform = process.platform): string {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const separator = platform === 'win32' ? ';' : ':';
+  return value.split(separator).filter((dir) => dir !== '' && pathApi.isAbsolute(dir)).join(separator);
+}
+
 export function resolveExecutable(name: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string | undefined {
   if (name === '' || name.includes('/') || name.includes('\\') || name.includes('\0')) return undefined;
   const pathApi = platform === 'win32' ? path.win32 : path.posix;

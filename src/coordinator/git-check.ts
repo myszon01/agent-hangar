@@ -10,9 +10,11 @@
  * - The coordinator's own GIT_* variables are dropped, so a GIT_DIR or GIT_CONFIG_* it inherited doesn't apply.
  * - No fetch and no transport, so no program the repository names for one (`remote.<name>.uploadpack`,
  *   `core.sshCommand`, a credential helper) runs: a partial clone's status would otherwise lazily fetch a missing
- *   blob (for `text=auto` or `core.autocrlf`). GIT_NO_LAZY_FETCH=1 (git 2.44+) and GIT_ALLOW_PROTOCOL=none (every
- *   version) each stop it; `-c protocol.allow=never`, `-c core.sshCommand=false` and an empty `core.askPass` add to
- *   them.
+ *   blob (for `text=auto` or `core.autocrlf`). Both are set: GIT_NO_LAZY_FETCH=1 (git 2.44+; older
+ *   git ignores it) and an empty GIT_ALLOW_PROTOCOL (every version; empty allows no transport, where "none" would
+ *   still allow a remote helper named git-remote-none, e.g. through `remote.<name>.vcs`). PATH keeps its absolute
+ *   entries only, so no helper is found in the folder. `-c protocol.allow=never`, `-c core.sshCommand=false` and an
+ *   empty `core.askPass` add to them.
  * - git is found on PATH once, absolute entries only (so never in the folder being checked, which Windows would
  *   search first), `.exe` only on Windows; at the deadline the whole process group is killed (the tree on
  *   Windows), so nothing git started lives on.
@@ -20,7 +22,7 @@
 
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import { resolveExecutable } from '../platform/which.ts';
+import { absolutePathEntries, resolveExecutable } from '../platform/which.ts';
 import { GIT_CHECK_LIMITS, countPorcelain, filterDriverNames, type GitCheck } from '../protocol/git.ts';
 
 interface Run {
@@ -35,14 +37,19 @@ interface Run {
   missing: boolean;
 }
 
-export function gitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function gitEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(env)) if (!/^GIT_/i.test(key)) out[key] = value;
+  for (const [key, value] of Object.entries(env)) {
+    if (/^GIT_/i.test(key)) continue;
+    // PATH with absolute entries only, so a helper git looks up there (git-remote-<x>) is never one in the folder.
+    out[key] = /^path$/i.test(key) && value !== undefined ? absolutePathEntries(value, platform) : value;
+  }
   return {
     ...out,
     GIT_OPTIONAL_LOCKS: '0',
     GIT_NO_LAZY_FETCH: '1',
-    GIT_ALLOW_PROTOCOL: 'none',
+    // Empty: no transport at all. "none" would allow one, a remote helper named git-remote-none.
+    GIT_ALLOW_PROTOCOL: '',
     GIT_TERMINAL_PROMPT: '0',
     GIT_PAGER: 'cat',
     LC_ALL: 'C',

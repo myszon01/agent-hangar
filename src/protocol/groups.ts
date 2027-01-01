@@ -8,7 +8,7 @@
 
 import { isRecord } from './json.ts';
 import { isGroupId } from './ids.ts';
-import { SESSION_LIMITS, isSessionColour, type SessionColour } from './session.ts';
+import { SESSION_LIMITS, isSessionColour, type AgentKind, type SessionColour } from './session.ts';
 
 export const GROUP_LIMITS = { maxGroups: 100, maxNameChars: 60 } as const;
 
@@ -374,6 +374,26 @@ export function checkDisplayName(raw: unknown, maxChars: number, emptyError: str
   if (refusedMask(chars).includes(true)) return { ok: false, error: REFUSED };
   if (groupNameKey(name) === '') return { ok: false, error: REFUSED };
   return { ok: true, name };
+}
+
+/**
+ * A name made from text nobody typed as a name (a folder's): what the display-name rules refuse is dropped
+ * rather than refused, cut to `maxChars`; `fallback` when nothing visible is left.
+ */
+export function cleanDisplayName(raw: string, maxChars: number, fallback: string): string {
+  const spaced = raw.slice(0, MAX_RAW_UNITS).replace(/[\p{Cc}\u2028\u2029]/gu, ' ');
+  const chars = [...normalGroupName(spaced)];
+  const refused = refusedMask(chars);
+  const kept = [...normalGroupName(chars.filter((_, i) => !refused[i]).join(''))].slice(0, maxChars).join('').trim();
+  const check = checkDisplayName(kept, maxChars, '');
+  return check.ok ? check.name : fallback;
+}
+
+/** Default display name from the cwd's last segment and the agent kind, e.g. `agent-hangar · claude`. */
+export function defaultSessionName(cwd: string, kind: AgentKind): string {
+  const parts = cwd.replace(/\\/g, '/').split('/').filter((p) => p !== '');
+  const folder = cleanDisplayName(parts[parts.length - 1] ?? cwd, SESSION_LIMITS.maxNameChars - kind.length - 3, 'session');
+  return `${folder} · ${kind}`;
 }
 
 /** A session's name (the launcher's Name, a rename): the display-name rules, 80 characters, duplicates allowed. */

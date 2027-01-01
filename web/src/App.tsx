@@ -39,6 +39,12 @@ function statusText(session: SessionView): string {
   return statusUnknown(session) ? '? Status unknown' : ATTENTION_LABEL[session.attention];
 }
 
+/** The terminal strip's words for an end Hangar caused, in place of the signal it sent (SIGHUP). */
+function endedReason(session: SessionView): string | undefined {
+  if (!session.stoppedByHangar) return undefined;
+  return session.spendCap?.reached === true ? capEndedText(session.spendCap) : 'Stopped from Hangar';
+}
+
 function exitText(session: SessionView): string {
   if (session.stoppedByHangar) return ' (stopped from Hangar)';
   if (session.exitSignal !== null) return ` (ended by ${session.exitSignal})`;
@@ -411,7 +417,7 @@ export function App() {
                 })}
               />
             )}
-            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} endedReason={current.stoppedByHangar && current.spendCap?.reached === true ? capEndedText(current.spendCap) : undefined} claimLaunch={() => {
+            <Terminal key={`${current.id}:${runs.current.get(current.id)?.run ?? 0}`} sessionId={current.id} endedReason={endedReason(current)} claimLaunch={() => {
               const token = launchedHere.current.get(current.id);
               launchedHere.current.delete(current.id);
               return token;

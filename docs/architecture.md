@@ -331,10 +331,13 @@ canonical folder, read-only and without running anything the repository configur
   a `git` in the folder being checked, which Windows would search first (the launch's `rev-parse` uses the same);
 - one 2 s deadline for both git commands, then the whole process group is killed (SIGKILL; the process tree with
   `taskkill /T /F` on Windows), so nothing git started outlives it;
-- no fetch and no transport: `GIT_NO_LAZY_FETCH=1` (git 2.44+) and `GIT_ALLOW_PROTOCOL=none` (every version), plus
-  `-c protocol.allow=never`, `-c core.sshCommand=false` and an empty `core.askPass`. In a partial clone, status
-  would otherwise fetch a missing blob (for `* text=auto` or `core.autocrlf`) through the repository's
-  `remote.<name>.uploadpack` or `core.sshCommand`, a program it names. Each of the two variables alone stops it;
+- no fetch and no transport. In a partial clone, status would otherwise fetch a missing blob (for `* text=auto` or
+  `core.autocrlf`) through a program the repository names: `remote.<name>.uploadpack`, `core.sshCommand`, or a
+  remote helper (`remote.<name>.vcs`, found on PATH). Both guards are set, since neither covers every case alone:
+  `GIT_NO_LAZY_FETCH=1` stops the fetch but only on git 2.44+ (older git ignores it), and `GIT_ALLOW_PROTOCOL` set
+  to the empty string allows no transport on any version (`none` would still allow a helper named
+  `git-remote-none`). PATH keeps only its absolute entries, so no helper is found in the folder, and
+  `-c protocol.allow=never`, `-c core.sshCommand=false` and an empty `core.askPass` are added too;
 - `GIT_OPTIONAL_LOCKS=0`, so status doesn't refresh or rewrite the index;
 - `-c core.fsmonitor=false` (otherwise a program the repository names);
 - every filter driver in the config git would read (`git config --get-regexp ^filter\.`, which runs nothing) gets
@@ -361,11 +364,15 @@ Wording follows the UX review:
 - **Hide** (`PATCH {hidden: true}`): dashboard-only; the session keeps running and its inbox items still show.
   The sidebar then offers "Show N hidden sessions", which lists them dimmed, each with **Show in sidebar**. A hidden
   session still counts in its group's summary ("◆ 1 need you · 1 working (1 hidden)"), so one that needs you is
-  never out of sight.
+  never out of sight; the short forms keep the count ("◆1 ◌1 (1 hidden)", then "◆1·h1").
 
 Session names (launch and rename) follow the sidebar's name rules (`checkDisplayName` in `groups.ts`, shared with
 group names): normalised, at most 80 characters, nothing invisible or direction-changing outside emoji.
-Duplicates are allowed, unlike group names.
+Duplicates are allowed, unlike group names. The default name (the folder's name and the agent, `app · claude`)
+gets the same rules: what they refuse is dropped, and it is `session · claude` if nothing visible is left.
+
+A stop from Hangar says so in the terminal's strip ("Exited: Stopped from Hangar", or the spend cap's words),
+not the signal it sent.
 
 Each session row's **⋯** menu has Rename…, Colour…, the group moves, Hide from sidebar (or Show in sidebar) and
 Close & remove…, which asks on its own page, "Keep it" first (a running session is stopped, then removed).

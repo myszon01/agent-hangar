@@ -1090,7 +1090,8 @@ describe('dashboard (browser)', () => {
       await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
       await page.locator('.sidebar').getByRole('button').filter({ hasText: path.basename(work) }).first().click();
       await shows('got after');
-      await page.getByRole('status').filter({ hasText: /Exited/ }).waitFor();
+      // Hangar's own Stop: the strip says so, not the signal it sent.
+      await page.getByRole('status').filter({ hasText: 'Exited: Stopped from Hangar' }).waitFor();
     } finally {
       await context.close();
       await second.close();

@@ -3,7 +3,7 @@
  * repository configures runs. Each trap is first shown to fire under a plain `git status`.
  */
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -147,10 +147,49 @@ describe('git check against git', { skip: !hasGit && 'git is not installed' }, (
     const result = await checkGit(clone);
     assert.equal(existsSync(path.join(clone, 'UPLOADPACK_RAN')), false, 'the check fetched nothing');
     assert.notEqual(result.state, 'not_repo');
-    // Each guard alone is enough (GIT_NO_LAZY_FETCH needs git 2.44; GIT_ALLOW_PROTOCOL works on every version).
-    assert.equal(gitEnv({}).GIT_ALLOW_PROTOCOL, 'none');
+    // Both are set (GIT_NO_LAZY_FETCH needs git 2.44; an empty GIT_ALLOW_PROTOCOL allows no transport on any version).
+    assert.equal(gitEnv({}).GIT_ALLOW_PROTOCOL, '');
     assert.equal(gitEnv({}).GIT_NO_LAZY_FETCH, '1');
-    assert.equal(gitEnv({ GIT_ALLOW_PROTOCOL: 'file' }).GIT_ALLOW_PROTOCOL, 'none', 'an inherited value is replaced');
+    assert.equal(gitEnv({ GIT_ALLOW_PROTOCOL: 'file' }).GIT_ALLOW_PROTOCOL, '', 'an inherited value is replaced');
+  });
+
+  it('runs no remote helper from the folder, even on a git that ignores GIT_NO_LAZY_FETCH', { skip: process.platform === 'win32' && 'a shell script stands in for git' }, async () => {
+    const srv = repo();
+    writeFileSync(path.join(srv, '.gitattributes'), '* text=auto\n');
+    writeFileSync(path.join(srv, 't.txt'), 'hi\n');
+    git(srv, 'add', '-A');
+    git(srv, 'commit', '-qm', 'attributes');
+    git(srv, 'config', 'uploadpack.allowFilter', 'true');
+    git(srv, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+    const setup = { ...env, GIT_ALLOW_PROTOCOL: 'file', GIT_NO_LAZY_FETCH: '0' };
+    const marker = path.join(root, `helper-ran${n++}`);
+    const prepare = () => {
+      const clone = path.join(root, `vcs${n++}`);
+      execFileSync('git', ['clone', '-q', '--no-local', '--no-checkout', '--filter=blob:none', `file://${srv}`, clone], { env: setup, stdio: 'ignore' });
+      git(clone, 'reset', '-q');
+      writeFileSync(path.join(clone, 't.txt'), 'hi\n');
+      // A remote helper named "none" in the folder, which an empty PATH entry would find.
+      writeFileSync(path.join(clone, 'git-remote-none'), `#!/bin/sh\necho ran > "${marker}"\nexit 1\n`);
+      chmodSync(path.join(clone, 'git-remote-none'), 0o755);
+      git(clone, 'config', 'remote.origin.vcs', 'none');
+      return clone;
+    };
+    const pathWithCwd = `:${process.env['PATH'] ?? ''}`;
+    // The trap works with GIT_ALLOW_PROTOCOL=none and the empty PATH entry (what the check used to pass).
+    const first = prepare();
+    // (status then fails: the helper exits 1)
+    spawnSync('git', ['status', '--porcelain'], { cwd: first, env: { ...env, PATH: pathWithCwd, GIT_ALLOW_PROTOCOL: 'none', GIT_NO_LAZY_FETCH: '0' }, stdio: 'ignore' });
+    assert.ok(existsSync(marker), 'with "none" the helper runs (the trap works)');
+    rmSync(marker);
+    // The check, through a git that drops GIT_NO_LAZY_FETCH (like git before 2.44), with the empty PATH entry.
+    const clone = prepare();
+    const oldGit = path.join(root, `old-git${n++}`);
+    writeFileSync(oldGit, `#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec ${JSON.stringify(resolveGit(process.env)!)} "$@"\n`);
+    chmodSync(oldGit, 0o755);
+    await checkGit(clone, { env: { ...process.env, PATH: pathWithCwd }, git: oldGit });
+    assert.equal(existsSync(marker), false, 'no helper ran');
+    assert.equal(gitEnv({ PATH: ':/usr/bin:bin:/bin' }, 'linux').PATH, '/usr/bin:/bin', 'empty and relative PATH entries are dropped');
+    assert.equal(gitEnv({ Path: 'C:\\Git\\cmd;;.\\x' }, 'win32').Path, 'C:\\Git\\cmd');
   });
 
   it('at the time limit ends what git started too, not only git', { skip: process.platform === 'win32' && 'a shell script stands in for git' }, async () => {

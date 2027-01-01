@@ -52,7 +52,9 @@ export function groupSummaryForms(sessions: readonly SessionView[]): string[] {
   const present = TALLY_ORDER.filter((t) => counts.has(t));
   const icons = present.map((t) => `${TALLY_ICON[t]}${counts.get(t)}`);
   const hidden = sessions.filter((s) => s.hidden).length;
-  return [`${groupSummary(sessions)}${hidden > 0 ? ` (${hidden} hidden)` : ''}`, icons.join(' '), icons[0]!];
+  if (hidden === 0) return [groupSummary(sessions), icons.join(' '), icons[0]!];
+  // The hidden count stays in sight as it narrows: "(1 hidden)", then "·h1" (the words say it in full).
+  return [`${groupSummary(sessions)} (${hidden} hidden)`, `${icons.join(' ')} (${hidden} hidden)`, `${icons.join(' ')}·h${hidden}`, `${icons[0]!}·h${hidden}`];
 }
 
 const SHORT_STATUS: Record<string, string> = { '✓ Ready for review': '✓ Review', '? Status unknown': '? Unknown' };

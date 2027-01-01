@@ -175,9 +175,3 @@ export function projectSessionView(record: SessionRecord, attention: SessionAtte
   };
 }
 
-/** Default display name from the cwd's last segment and the agent kind, e.g. `agent-hangar · claude`. */
-export function defaultSessionName(cwd: string, kind: AgentKind): string {
-  const parts = cwd.replace(/\\/g, '/').split('/').filter((p) => p !== '');
-  const last = parts[parts.length - 1] ?? cwd;
-  return `${last.slice(0, SESSION_LIMITS.maxNameChars - kind.length - 3)} · ${kind}`;
-}
