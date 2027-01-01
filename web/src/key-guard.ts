@@ -10,6 +10,10 @@
  * (Tab, the arrows, Home, End, Page Up/Down) may follow it, since moving is what they are for, except into the
  * terminal, where they are keys for the agent.
  *
+ * Enter and Space never repeat outside the terminal, even where they went down: no Hangar control needs a held
+ * Enter, and each repeat would press the button again (a held Enter in the launcher started a session per repeat
+ * while the first launch was on its way). Space still repeats in a text field, where it types.
+ *
  * One listener, on window in the capture phase, so it runs before React, xterm.js and the browser's own default
  * action (Enter on a button clicks it on keydown).
  */
@@ -23,10 +27,15 @@ interface Held {
 export class KeyGuard {
   readonly #held = new Map<string, Held>();
   readonly #mayFollow: (key: string, target: EventTarget | null) => boolean;
+  readonly #mayRepeat: (key: string, target: EventTarget | null) => boolean;
 
-  /** `mayFollow`: whether a repeat of this key may act on a target other than where it went down. */
-  constructor(mayFollow: (key: string, target: EventTarget | null) => boolean = () => false) {
+  /**
+   * `mayFollow`: whether a repeat of this key may act on a target other than where it went down. `mayRepeat`:
+   * whether it may repeat at all where it went down (a repeat it refuses is dropped, but the key's keyup is not).
+   */
+  constructor(mayFollow: (key: string, target: EventTarget | null) => boolean = () => false, mayRepeat: (key: string, target: EventTarget | null) => boolean = () => true) {
     this.#mayFollow = mayFollow;
+    this.#mayRepeat = mayRepeat;
   }
 
   /** Call for every keydown and keyup; true: drop it (prevent its default and stop it). */
@@ -46,7 +55,7 @@ export class KeyGuard {
       return true;
     }
     if (held.dropped) return true;
-    if (held.target === e.target) return false;
+    if (held.target === e.target) return !this.#mayRepeat(e.key, e.target);
     if (this.#mayFollow(e.key, e.target)) {
       held.target = e.target;
       return false;
@@ -64,8 +73,17 @@ export class KeyGuard {
 const MOVES_FOCUS = new Set(['Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']);
 
 /** Installs the guard on `win`; returns the function that removes it. */
+const inTerminal = (target: EventTarget | null) => target instanceof Element && target.closest('.xterm, [data-testid="terminal"]') !== null;
+const typesText = (target: EventTarget | null) => target instanceof Element && target.closest('textarea, input:not([type="button"], [type="submit"], [type="checkbox"], [type="radio"], [type="reset"]), [contenteditable="true"], [contenteditable=""]') !== null;
+
+/** Whether a held key may repeat where it went down: Enter and Space only in the terminal (Space also in a text field). */
+export function mayRepeat(key: string, target: EventTarget | null): boolean {
+  if (key !== 'Enter' && key !== ' ') return true;
+  return inTerminal(target) || (key === ' ' && typesText(target));
+}
+
 export function installKeyGuard(win: Window): () => void {
-  const guard = new KeyGuard((key, target) => MOVES_FOCUS.has(key) && !(target instanceof Element && target.closest('.xterm, [data-testid="terminal"]') !== null));
+  const guard = new KeyGuard((key, target) => MOVES_FOCUS.has(key) && !inTerminal(target), mayRepeat);
   const on = (e: KeyboardEvent) => {
     if (!guard.drop(e.type === 'keyup' ? 'keyup' : 'keydown', e)) return;
     e.preventDefault();

@@ -18,6 +18,7 @@ import { UsagePanel } from './UsagePanel.tsx';
 import { restoreWarning } from './restore-warning.ts';
 import { Palette, ShortcutsDialog, type PaletteEntry } from './Palette.tsx';
 import { announce, type AnnounceState } from './announce.ts';
+import { usePending } from './pending.ts';
 import { SHORTCUTS, globalAction, shortcutKeys, shortcutsAllowedAt, type GlobalAction } from './shortcuts.ts';
 
 /** The rule the shortcuts follow, as the help dialog and try-it state it. */
@@ -263,6 +264,16 @@ export function App() {
   }, []);
   // The session whose terminal is open: it stays on screen (last output) after the session ends.
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const { pending, start } = usePending();
+  // Esc on the removal question puts focus back on Close & remove, as a dialog returns it to its opener.
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const refocusClose = useRef(false);
+  useEffect(() => {
+    if (!confirmRemove && refocusClose.current) {
+      refocusClose.current = false;
+      closeButton.current?.focus();
+    }
+  }, [confirmRemove]);
   const [error, setError] = useState<string | undefined>();
   const [launching, setLaunching] = useState(false);
   const [connection, setConnection] = useState<'ok' | 'lost' | 'impostor'>('ok');
@@ -588,13 +599,13 @@ export function App() {
         {launching && state !== undefined && <Launcher groups={state.groups} onCancel={() => {
           setLaunching(false);
           restoreFocus();
-        }} onLaunch={(body) => run(async () => {
+        }} onLaunch={(body) => start('launch', () => run(async () => {
           // A new group goes with the launch: the coordinator makes it only once the session has started.
           const res = await api<{ session: SessionView; launchToken?: string }>('POST', '/api/sessions', body);
           launchedHere.current.set(res.session.id, Promise.resolve(res.launchToken));
           setLaunching(false);
           setSelected(res.session.id);
-        })} />}
+        }))} />}
         {current === undefined ? (
           <div className="center">
             {state?.sessions.length ? (
@@ -625,9 +636,13 @@ export function App() {
                 )}
               </div>
               <span className="badge">{statusText(current)}</span>
-              {current.status === 'running' && <button type="button" data-action="stop" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/stop`, {}))}>Stop</button>}
+              {current.status === 'running' && (
+                <button type="button" data-action="stop" aria-disabled={pending(`stop:${current.id}`) || undefined} onClick={() => void start(`stop:${current.id}`, () => run(() => api('POST', `/api/sessions/${current.id}/stop`, {})))}>
+                  Stop
+                </button>
+              )}
               {!running && !confirmRemove && (
-                <button type="button" onClick={() => setConfirmRemove(true)}>
+                <button type="button" ref={closeButton} onClick={() => setConfirmRemove(true)}>
                   Close &amp; remove
                 </button>
               )}
@@ -637,16 +652,19 @@ export function App() {
                   role="group"
                   aria-label="Confirm removal"
                   onKeyDown={(e) => {
-                    if (e.key === 'Escape') setConfirmRemove(false);
+                    if (e.key !== 'Escape') return;
+                    e.stopPropagation();
+                    refocusClose.current = true;
+                    setConfirmRemove(false);
                   }}
                 >
                   Remove this session and its inbox items?
                   {/* Keep has focus: Enter or a held key never removes (section 6.14). */}
-                  <button type="button" className="danger" onClick={() => void run(async () => {
+                  <button type="button" className="danger" aria-disabled={pending(`remove:${current.id}`) || undefined} onClick={() => void start(`remove:${current.id}`, () => run(async () => {
                     await api('DELETE', `/api/sessions/${current.id}`);
                     setConfirmRemove(false);
                     setSelected(undefined);
-                  })}>Remove</button>
+                  }))}>Remove</button>
                   <button type="button" autoFocus onClick={() => setConfirmRemove(false)}>Keep</button>
                 </span>
               )}
@@ -707,7 +725,10 @@ type LaunchBody = { kind: AgentKind; cwd: string; name?: string; model?: string;
 const AUTO_GROUP = '';
 const NEW_GROUP = 'new';
 
-function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (body: LaunchBody) => void }) {
+function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (body: LaunchBody) => Promise<void> }) {
+  // One launch at a time: while its request is on its way, Start does nothing (a held Enter, a double click).
+  const { pending: launchPending, start: launchOnce } = usePending();
+  const starting = launchPending('launch');
   const [cwd, setCwd] = useState('');
   const [group, setGroup] = useState(AUTO_GROUP);
   const [newGroup, setNewGroup] = useState('');
@@ -770,16 +791,16 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
       onSubmit={(e) => {
         e.preventDefault();
         const m = model.trim();
-        if (modelInvalid || capInvalid || newGroupError !== undefined) return;
+        if (starting || modelInvalid || capInvalid || newGroupError !== undefined) return;
         localStorage.setItem('agent-hangar:last-kind', kind);
-        props.onLaunch({
+        void launchOnce('launch', () => props.onLaunch({
           kind,
           cwd: cwd.trim(),
           ...(name.trim() !== '' && { name: name.trim() }),
           ...(m !== '' && agent?.model.supported !== false && { model: m }),
           ...(capAllowed && capValue !== undefined && { spendCapUsd: capValue }),
           ...(group === NEW_GROUP ? { newGroup: newGroup.trim() } : group !== AUTO_GROUP && { groupId: group }),
-        });
+        }));
       }}
     >
       <h2>New session</h2>
@@ -876,7 +897,7 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
         {agent === undefined ? '' : capAllowed ? `${CAP_NOTE} ${agent.label}: ${agent.spend.source}` : agent.spend.source}
       </p>
       <div className="row">
-        <button type="submit">Start session</button>
+        <button type="submit" aria-disabled={starting || undefined}>{starting ? 'Starting…' : 'Start session'}</button>
         <button type="button" onClick={props.onCancel}>
           Cancel
         </button>

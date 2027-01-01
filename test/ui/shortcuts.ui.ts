@@ -93,4 +93,20 @@ describe('the held-key guard', () => {
     guard.drop('keydown', down(palette, 'Tab'));
     assert.equal(guard.drop('keydown', down(remove, 'Tab', true)), true, 'Tab is not allowed here');
   });
+
+  it('never repeats Enter or Space where mayRepeat refuses, even where the key went down; its keyup still counts', () => {
+    const button = { name: 'Start session' };
+    const guard = new KeyGuard(() => false, (k) => k !== 'Enter' && k !== ' ');
+    assert.equal(guard.drop('keydown', down(button)), false, 'the press itself acts once');
+    for (let i = 0; i < 8; i++) assert.equal(guard.drop('keydown', down(button, 'Enter', true)), true, 'each repeat is dropped');
+    assert.equal(guard.drop('keyup', down(button)), false);
+    // Space: one press, held past the repeat delay, still presses the button once on its keyup.
+    const space = (repeat = false) => ({ code: 'Space', key: ' ', repeat, target: button as unknown as EventTarget });
+    assert.equal(guard.drop('keydown', space()), false);
+    assert.equal(guard.drop('keydown', space(true)), true);
+    assert.equal(guard.drop('keyup', space()), false, 'the keyup presses the button once');
+    // Other keys repeat as before (Backspace held in a field).
+    guard.drop('keydown', down(button, 'Backspace'));
+    assert.equal(guard.drop('keydown', down(button, 'Backspace', true)), false);
+  });
 });

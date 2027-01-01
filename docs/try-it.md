@@ -206,7 +206,8 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    - a held key acts only where you pressed it: in the palette, pick **Open** for a running session and hold
      **Enter** for a second. You land in its terminal and the agent gets no Enter (a held key in the terminal still
      repeats as usual). Holding Enter on **Close & remove** opens the question with **Keep** selected, and removes
-     nothing;
+     nothing; **Esc** there puts you back on **Close & remove**. Holding Enter on **Start session** (or pressing it
+     twice) starts one session: the button says **Starting…** until it has;
    - with a screen reader (VoiceOver, NVDA): when a session starts waiting it says "<its name> needs you. 1 needs
      you.", at most every few seconds, and never what the agent wrote (the command or the prompt's text). With reduced motion turned on in your system, nothing animates and the
      terminal cursor doesn't blink.

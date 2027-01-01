@@ -1566,6 +1566,8 @@ describe('dashboard (browser)', () => {
     await page.keyboard.press('Escape');
     await page.getByRole('group', { name: 'Confirm removal' }).waitFor({ state: 'detached' });
     assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'kept');
+    // Esc puts focus back on Close & remove, as a dialog returns it to its opener (not on the page).
+    await page.waitForFunction(() => document.activeElement?.textContent?.trim() === 'Close & remove');
     await context.close();
   });
 
@@ -1661,6 +1663,65 @@ describe('dashboard (browser)', () => {
     await confirm.getByRole('button', { name: 'Keep' }).click();
     await confirm.waitFor({ state: 'detached' });
     assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'kept');
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+
+  it('a slow launch starts one session: a held Enter on Start or in a field, and Enter pressed again, all wait for it', async () => {
+    const link = await openDashboard(paths, (await findCoordinator(paths))!, { print: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const { errors } = await watch(page);
+    await page.goto(link.codeUrl!);
+    let posts = 0;
+    // Every launch's request takes 800 ms, more than a key's repeat delay.
+    await page.route('**/api/sessions', async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      posts++;
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      return route.continue();
+    });
+    const holdEnter = async () => {
+      await page.keyboard.down('Enter');
+      await new Promise((resolve) => setTimeout(resolve, 550));
+      for (let i = 0; i < 8; i++) {
+        await page.keyboard.down('Enter');
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      await page.keyboard.up('Enter');
+    };
+    const named = (name: string) => coordinator.sessions.views().filter((v) => v.name === name).length;
+    const launch = async (name: string, press: () => Promise<void>) => {
+      await page.getByRole('button', { name: 'New session' }).click();
+      await page.getByLabel(/^Folder/).fill(work);
+      await page.getByLabel('Name (optional)').fill(name);
+      const before = posts;
+      await press();
+      await page.getByRole('form', { name: 'New session' }).waitFor({ state: 'detached' });
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      assert.equal(named(name), 1, `${name}: one session`);
+      assert.equal(posts - before, 1, `${name}: one request`);
+    };
+    await launch('slow-held-start', async () => {
+      await page.getByRole('button', { name: /^Start session/ }).focus();
+      await holdEnter();
+    });
+    await launch('slow-held-field', async () => {
+      await page.getByLabel('Name (optional)').focus();
+      await holdEnter();
+    });
+    // Enter pressed twice (not held: no repeat for the key guard to drop), and a double click: the launcher waits
+    // for the first request, and says so.
+    await launch('slow-twice', async () => {
+      await page.getByRole('button', { name: /^Start session/ }).focus();
+      await page.keyboard.press('Enter');
+      await page.getByRole('button', { name: 'Starting…' }).waitFor();
+      assert.equal(await page.getByRole('button', { name: 'Starting…' }).getAttribute('aria-disabled'), 'true');
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Starting…', 'focus stays on the button');
+      await page.keyboard.press('Enter');
+      await page.keyboard.press('Enter');
+    });
+    await launch('slow-double-click', () => page.getByRole('button', { name: /^Start session/ }).dblclick());
     assert.deepEqual(errors, []);
     await context.close();
   });

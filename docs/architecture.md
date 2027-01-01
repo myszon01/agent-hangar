@@ -1516,8 +1516,18 @@ the new focus: a held Enter would answer the agent's prompt in the terminal, or 
 repeat counts only on the element where the key went down; anywhere else that key is dropped until its keyup,
 the keyup too (Space presses a button on keyup). A repeat of a key the page never saw go down is dropped. Keys
 that only move focus (Tab, the arrows, Home, End, Page Up/Down) may follow it, except into the terminal. A key
-held in the terminal repeats for the agent as usual. Every confirmation opens with its safe choice focused
-(Keep, Keep it, Cancel), so Enter there never removes; removing takes a press on Remove itself.
+held in the terminal repeats for the agent as usual. Outside the terminal, Enter and Space never repeat at all, even
+where they went down: no Hangar control needs a held Enter, and each repeat would press the same button again
+(Space still repeats in a text field, where it types). Every confirmation opens with its safe choice focused
+(Keep, Keep it, Cancel), so Enter there never removes; removing takes a press on Remove itself, and Esc there puts
+focus back on Close & remove.
+
+**One request per button at a time** (`web/src/pending.ts`). A button that sends a request (Start session,
+Resume, Restart fresh, Stop, Remove, and the inbox's Dismiss, Reviewed and Snooze) does nothing while its request
+is on its way: a second press, a double click or Enter pressed again waits for the first to settle. Without it a
+launch slower than the key-repeat delay started a session, a real agent, per repeat. Start says "Starting…".
+These buttons are `aria-disabled` rather than `disabled` while they wait, so focus stays on them (a disabled
+button drops focus to the page); Resume and Restart fresh were already `disabled` while busy, and stay so.
 
 **The palette** (Ctrl+K) finds a session by name, group, folder or agent and opens it. **Tab** lists the
 selected session's actions, and **`>`** lists the commands, each with its shortcut. An action that ends or

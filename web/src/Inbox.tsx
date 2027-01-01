@@ -7,6 +7,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { INBOX_LIMITS, displayPath, isSnoozed, previewText, type InboxItem } from '../../src/protocol/inbox.ts';
 import { riskReason } from '../../src/protocol/risk.ts';
+import { usePending } from './pending.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api } from './api.ts';
 import { composing } from './key-guard.ts';
@@ -57,6 +58,8 @@ export function Inbox(props: InboxProps) {
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(toastTimer.current), []);
 
+  // One request per item at a time: a second Dismiss or Snooze (a held key, a double click) waits for the first.
+  const { pending, start } = usePending();
   const call = async (path: string, body: unknown): Promise<boolean> => {
     try {
       await api('POST', path, body);
@@ -68,14 +71,15 @@ export function Inbox(props: InboxProps) {
       await props.onChanged();
     }
   };
-  const resolve = async (item: InboxItem, outcome: 'dismissed' | 'acknowledged') => {
+  const once = (item: InboxItem, fn: () => Promise<unknown>) => start(item.id, fn);
+  const resolve = (item: InboxItem, outcome: 'dismissed' | 'acknowledged') => once(item, async () => {
     if (outcome === 'acknowledged') props.onShow(item.sessionId);
     if (!(await call(`/api/inbox/${item.id}/resolve`, { outcome }))) return;
     clearTimeout(toastTimer.current);
     setToast({ item, verb: outcome === 'dismissed' ? 'Dismissed' : 'Reviewed' });
     // The server allows the undo for INBOX_LIMITS.undoMs; the toast goes a little before, so Undo still works.
     toastTimer.current = setTimeout(() => setToast(undefined), INBOX_LIMITS.undoMs - 500);
-  };
+  });
   const undo = async (t: Extract<Toast, { item: InboxItem }>) => {
     clearTimeout(toastTimer.current);
     setToast(undefined);
@@ -190,10 +194,10 @@ export function Inbox(props: InboxProps) {
         <ul className="items" aria-labelledby="inbox-heading" aria-describedby="inbox-keys">
           {active.map((item) => (
             <Item key={item.id} item={item} sessions={sessions} onOpen={props.onOpen}>
-              <button type="button" onClick={() => void resolve(item, 'dismissed')}>
+              <button type="button" aria-disabled={pending(item.id) || undefined} onClick={() => void resolve(item, 'dismissed')}>
                 Dismiss
               </button>
-              <SnoozeMenu item={item} onSnooze={(body) => void call(`/api/inbox/${item.id}/snooze`, body)} />
+              <SnoozeMenu item={item} busy={pending(item.id)} onSnooze={(body) => void once(item, () => call(`/api/inbox/${item.id}/snooze`, body))} />
             </Item>
           ))}
         </ul>
@@ -208,7 +212,7 @@ export function Inbox(props: InboxProps) {
               {snoozed.map((item) => (
                 <Item key={item.id} item={item} sessions={sessions} onOpen={props.onOpen}>
                   <span className="note">{snoozeText(item)}</span>
-                  <button type="button" onClick={() => void call(`/api/inbox/${item.id}/snooze`, { off: true })}>
+                  <button type="button" aria-disabled={pending(item.id) || undefined} onClick={() => void once(item, () => call(`/api/inbox/${item.id}/snooze`, { off: true }))}>
                     Unsnooze
                   </button>
                 </Item>
@@ -224,7 +228,7 @@ export function Inbox(props: InboxProps) {
         <ul className="items" aria-labelledby="review-heading">
           {review.map((item) => (
             <Item key={item.id} item={item} sessions={sessions} onOpen={props.onOpen}>
-              <button type="button" onClick={() => void resolve(item, 'acknowledged')}>
+              <button type="button" aria-disabled={pending(item.id) || undefined} onClick={() => void resolve(item, 'acknowledged')}>
                 Review
               </button>
             </Item>
@@ -252,7 +256,7 @@ function snoozeText(item: InboxItem): string {
   return `Snoozed until ${new Date(item.snooze.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
 }
 
-function SnoozeMenu(props: { item: InboxItem; onSnooze: (body: { minutes: number } | { nextTurn: true }) => void }) {
+function SnoozeMenu(props: { item: InboxItem; busy: boolean; onSnooze: (body: { minutes: number } | { nextTurn: true }) => void }) {
   const [open, setOpen] = useState(false);
   const id = `snooze-${props.item.id}`;
   return (
@@ -266,6 +270,7 @@ function SnoozeMenu(props: { item: InboxItem; onSnooze: (body: { minutes: number
             <button
               key={c.label}
               type="button"
+              aria-disabled={props.busy || undefined}
               onClick={() => {
                 setOpen(false);
                 props.onSnooze(c.body);

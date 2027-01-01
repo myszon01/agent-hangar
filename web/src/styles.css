@@ -1123,3 +1123,9 @@ kbd {
     scroll-behavior: auto !important;
   }
 }
+
+/* A request on its way (section 6.14): the button keeps focus but does nothing until it settles. */
+button[aria-disabled='true'] {
+  opacity: 0.6;
+  cursor: progress;
+}
