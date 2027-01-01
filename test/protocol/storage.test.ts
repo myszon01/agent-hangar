@@ -69,10 +69,24 @@ describe('sessions.json', () => {
     assert.equal(sanitizeSessionRecord({ ...session, status: 'zombie' })?.status, 'lost');
   });
 
-  it('keeps a session\'s packs by name, and drops a list with anything else in it', () => {
-    assert.deepEqual(sanitizeSessionRecord({ ...session, packs: ['crew-core', 'crew-java'] })?.packs, ['crew-core', 'crew-java']);
-    for (const packs of [['../x'], ['crew-core', 7], 'crew-core', [], Array.from({ length: 17 }, (_, i) => `p${i}`)]) {
-      assert.equal(sanitizeSessionRecord({ ...session, packs })?.packs, undefined, JSON.stringify(packs));
+  it('keeps a session\'s packs as data (name, version, source, content hash), and drops a list with anything off', () => {
+    const hash = 'a'.repeat(64);
+    const core = { name: 'crew-core', version: '0.1.0', source: { kind: 'npm', package: '@myszon01/crew-core', version: '0.1.0', integrity: '' }, contentHash: hash };
+    const java = { name: 'crew-java', version: '0.1.0', source: { kind: 'development', folder: '/home/me/hangar-crew/packs/crew-java' }, contentHash: hash };
+    assert.deepEqual(sanitizeSessionRecord({ ...session, packs: [core, java] })?.packs, [core, java]);
+    for (const packs of [
+      ['crew-core'],
+      [{ ...core, name: '../x' }],
+      [{ ...core, contentHash: 'xyz' }],
+      [{ ...core, version: '^0.1.0' }],
+      [{ ...core, source: { kind: 'git', url: 'x' } }],
+      [{ ...core, source: { ...core.source, package: 'crew-core' } }],
+      [core, core],
+      'crew-core',
+      [],
+      Array.from({ length: 17 }, (_, i) => ({ ...core, name: `p${i}` })),
+    ]) {
+      assert.equal(sanitizeSessionRecord({ ...session, packs })?.packs, undefined, JSON.stringify(packs).slice(0, 80));
     }
   });
 

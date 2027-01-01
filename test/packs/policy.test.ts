@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { PACK_INTEGRITY, PACK_VERSION } from '../../src/protocol/packs.ts';
 import { PACK_PINS } from '../../src/packs/pins.ts';
-import { inspectPack, packContentHash } from '../../src/packs/policy.ts';
+import { inspectPack, packContentHash, renderedEntryError } from '../../src/packs/policy.ts';
 import { PackRefusedError, type PackFile } from '../../src/packs/tarball.ts';
 import { fixturePack, type FixtureFiles } from './fixture-packs.ts';
 
@@ -63,6 +63,20 @@ describe('pack policy', () => {
     const a = [{ rel: 'a', content: Buffer.from('xy'), executable: false }, { rel: 'b', content: Buffer.from('z'), executable: false }];
     const b = [{ rel: 'a', content: Buffer.from('x'), executable: false }, { rel: 'b', content: Buffer.from('yz'), executable: false }];
     assert.notEqual(packContentHash(a), packContentHash(b));
+  });
+});
+
+describe('rendered entries, per agent', () => {
+  it('refuses what the agent would read as configuration, hooks or code of its own', () => {
+    for (const rel of ['opencode.json', 'opencode.jsonc', 'plugin/x.js', 'plugins/x.ts', 'package.json', 'node_modules/a/index.js']) assert.notEqual(renderedEntryError('opencode', rel, undefined), undefined, rel);
+    for (const rel of ['extensions/x.ts', 'package.json']) assert.notEqual(renderedEntryError('pi', rel, undefined), undefined, rel);
+    for (const rel of ['hooks/hooks.json', '.mcp.json', '.lsp.json', 'bin/tool', 'settings.json']) assert.notEqual(renderedEntryError('claude', rel, undefined), undefined, rel);
+    assert.match(renderedEntryError('claude', '.claude-plugin/plugin.json', { name: 'x', hooks: './h.json' })!, /hooks/);
+    assert.match(renderedEntryError('claude', '.claude-plugin/plugin.json', { name: 'x', mcpServers: {} })!, /MCP servers/);
+    for (const [target, rel] of [['opencode', 'skills/a/SKILL.md'], ['opencode', 'agents/a.md'], ['opencode', 'commands/a.md'], ['pi', 'prompts/a.md'], ['claude', 'skills/a/scripts/run.mjs'], ['claude', '.claude-plugin/marketplace.json']] as const) {
+      assert.equal(renderedEntryError(target, rel, undefined), undefined, rel);
+    }
+    assert.equal(renderedEntryError('claude', '.claude-plugin/plugin.json', { name: 'x', version: '0.1.0' }), undefined);
   });
 });
 

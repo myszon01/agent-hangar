@@ -19,7 +19,7 @@ import {
 } from './session.ts';
 import { utf8ByteLength } from './terminal.ts';
 import { sanitizeAccountRef } from './usage.ts';
-import { PACK_LIMITS, PACK_NAME } from './packs.ts';
+import { PACK_LIMITS, sanitizePackChoice } from './packs.ts';
 
 export const STORAGE_LIMITS = {
   /** Files above this are refused on read. */
@@ -108,8 +108,9 @@ export function sanitizeSessionRecord(raw: unknown): SessionRecord | undefined {
   const account = sanitizeAccountRef(raw.account, record.kind);
   if (account !== undefined) record.account = account;
   if (typeof raw.agentVersion === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(raw.agentVersion)) record.agentVersion = raw.agentVersion;
-  if (Array.isArray(raw.packs) && raw.packs.length > 0 && raw.packs.length <= PACK_LIMITS.maxRequires && raw.packs.every((p): p is string => typeof p === 'string' && PACK_NAME.test(p) && p.length <= PACK_LIMITS.maxNameChars)) {
-    record.packs = [...new Set(raw.packs)];
+  if (Array.isArray(raw.packs) && raw.packs.length > 0 && raw.packs.length <= PACK_LIMITS.maxRequires) {
+    const packs = raw.packs.map((p) => sanitizePackChoice(p, SESSION_LIMITS.maxPathChars));
+    if (packs.every((p) => p !== undefined) && new Set(packs.map((p) => p.name)).size === packs.length) record.packs = packs;
   }
   const micro = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
   if (isRecord(raw.spend) && micro(raw.spend.microUsd) && micro(raw.spend.earlierRunsMicroUsd) && raw.spend.earlierRunsMicroUsd <= raw.spend.microUsd) {

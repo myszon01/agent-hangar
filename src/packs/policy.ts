@@ -10,7 +10,7 @@
  *   development folder the person named in their own config (their own checkout, labelled not verified).
  */
 import { createHash } from 'node:crypto';
-import { PACK_LIMITS, PACK_NAME, PACK_VERSION, type PackExecutable } from '../protocol/packs.ts';
+import { PACK_LIMITS, PACK_NAME, PACK_VERSION, type PackExecutable, type PackTarget } from '../protocol/packs.ts';
 import { PackRefusedError, type PackFile } from './tarball.ts';
 
 export interface InspectedPack {
@@ -44,6 +44,31 @@ function parseJson(file: PackFile, what: string): unknown {
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /**
+ * THE one MCP check: a pack may declare no MCP server, in its manifest or its `mcp.json`. After v0.1, packs with
+ * MCP servers are to run them only through Hangar's MCP gateway (section 2.7, `agent-hangar gateway` and `/api/mcp`, reached by
+ * agents over loopback with a per-session MCP token), never written into an agent's config. That route replaces
+ * this refusal; nothing else in the loader knows about MCP. (Agent config files that could name servers, such as
+ * `.mcp.json`, are refused with the other configuration files below.)
+ */
+function refuseMcpServers(manifest: Record<string, unknown>, byPath: ReadonlyMap<string, PackFile>): void {
+  if (mcpKeyIn(manifest) !== undefined) throw new PackRefusedError('its bundle.json declares MCP servers, which Hangar refuses');
+  const mcp = byPath.get('mcp.json');
+  if (mcp === undefined) return;
+  const value = parseJson(mcp, 'mcp.json');
+  const servers = isObject(value) ? (value.servers ?? value.mcpServers ?? {}) : undefined;
+  const keys = isObject(value) ? Object.keys(value).filter((k) => k !== 'servers' && k !== 'mcpServers' && k !== '$schema') : [];
+  if (!isObject(servers) || Object.keys(servers).length > 0 || keys.length > 0) throw new PackRefusedError('its mcp.json declares MCP servers, which Hangar refuses');
+}
+
+/** The same check for a rendered agent manifest (renderedEntryError): the key declaring MCP servers, if any. */
+function mcpKeyIn(manifest: Record<string, unknown>): string | undefined {
+  return ['mcp', 'mcpServers'].find((k) => manifest[k] !== undefined);
+}
+
+/** The same check for a rendered file: agent MCP configuration (Claude Code's `.mcp.json`). */
+const MCP_CONFIG_FILES: ReadonlySet<string> = new Set(['.mcp.json']);
+
+/**
  * Checks `files` against the policy and says what the pack is. `expected` is the name Hangar has it under (its
  * pin, or its development folder) and, for a pinned pack, the version. `mayRunCode` is true for a verified
  * first-party pack or a development folder. Throws PackRefusedError with the reason otherwise.
@@ -70,9 +95,8 @@ export function inspectPack(files: readonly PackFile[], expected: { name: string
   if (requires.includes(name)) throw new PackRefusedError('it requires itself');
 
   // Hooks, in any form agentic-bundle or an agent would read.
-  for (const key of ['hooks', 'mcp', 'mcpServers']) {
-    if (manifest[key] !== undefined) throw new PackRefusedError(`its bundle.json declares ${key === 'hooks' ? 'hooks' : 'MCP servers'}, which Hangar refuses`);
-  }
+  if (manifest['hooks'] !== undefined) throw new PackRefusedError('its bundle.json declares hooks, which Hangar refuses');
+  refuseMcpServers(manifest, byPath);
   for (const f of files) {
     const lower = f.rel.toLowerCase();
     if (lower.startsWith('hooks/') || lower === 'hooks.json' || lower.endsWith('/hooks.json') || lower.startsWith('.claude-plugin/') || lower.startsWith('.claude/')) {
@@ -81,13 +105,6 @@ export function inspectPack(files: readonly PackFile[], expected: { name: string
     if (lower === '.mcp.json' || lower === 'opencode.json' || lower === 'opencode.jsonc' || lower.endsWith('config.toml')) {
       throw new PackRefusedError(`it carries agent configuration (${f.rel}), which Hangar refuses`);
     }
-  }
-  const mcp = byPath.get('mcp.json');
-  if (mcp !== undefined) {
-    const value = parseJson(mcp, 'mcp.json');
-    const servers = isObject(value) ? (value.servers ?? value.mcpServers ?? {}) : undefined;
-    const keys = isObject(value) ? Object.keys(value).filter((k) => k !== 'servers' && k !== 'mcpServers' && k !== '$schema') : [];
-    if (!isObject(servers) || Object.keys(servers).length > 0 || keys.length > 0) throw new PackRefusedError('its mcp.json declares MCP servers, which Hangar refuses');
   }
 
   const executables: PackExecutable[] = files
@@ -99,4 +116,29 @@ export function inspectPack(files: readonly PackFile[], expected: { name: string
   }
   if (executables.length > 0 && !mayRunCode) throw new PackRefusedError(`it has scripts (${executables[0]!.path}), which Hangar allows only for pinned first-party packs`);
   return { name, version, requires, executables, contentHash: packContentHash(files) };
+}
+
+/**
+ * What a rendered pack may not contain for each agent, checked on every entry before it is written, whatever the
+ * renderer promises: files the agent would read as configuration, hooks or code of its own. OpenCode 1.19.6 reads
+ * `opencode.json(c)` from OPENCODE_CONFIG_DIR and loads JS plugins from its `plugin(s)/` folder
+ * (config/config.ts); pi loads `extensions/`; a Claude Code plugin can carry hooks, MCP and LSP servers.
+ */
+export function renderedEntryError(target: PackTarget, rel: string, json: unknown): string | undefined {
+  const lower = rel.toLowerCase();
+  const top = lower.split('/')[0]!;
+  const common = top === 'node_modules' || lower === 'package.json' || lower.endsWith('/package.json');
+  if (target === 'opencode' && (common || top === 'plugin' || top === 'plugins' || lower === 'opencode.json' || lower === 'opencode.jsonc' || lower === 'tui.json')) return `${rel} would be OpenCode configuration or code`;
+  if (target === 'pi' && (common || top === 'extensions' || lower === 'settings.json')) return `${rel} would be pi configuration or code`;
+  if (target === 'claude') {
+    if (MCP_CONFIG_FILES.has(lower)) return `${rel} would declare MCP servers, which Hangar refuses`;
+    if (common || top === 'hooks' || lower === '.lsp.json' || lower === 'settings.json' || top === 'bin') return `${rel} would be Claude Code hooks, servers or code`;
+    if (lower === '.claude-plugin/plugin.json') {
+      const manifest = isObject(json) ? json : undefined;
+      if (manifest !== undefined && mcpKeyIn(manifest) !== undefined) return 'its Claude Code plugin manifest declares MCP servers, which Hangar refuses';
+      const bad = manifest === undefined ? 'not an object' : ['hooks', 'lspServers', 'outputStyles'].find((k) => manifest[k] !== undefined);
+      if (bad !== undefined) return `its Claude Code plugin manifest declares ${bad}`;
+    }
+  }
+  return undefined;
 }

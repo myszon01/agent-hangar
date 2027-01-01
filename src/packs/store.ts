@@ -1,21 +1,20 @@
 /**
- * The packs Hangar has (docs/architecture.md, section 9): the pinned first-party packs, or, for development, the
- * pack folders in `developmentPacks`. Each is checked by the pack policy, written to a private folder of its own
- * under the state directory, and read with agentic-bundle from there. `GET /api/packs` shows them; a launch applies
- * the chosen ones to its session folder only, never to the project or the agent's own configuration.
+ * The packs Hangar has (docs/architecture.md, section 9), from one source (sources.ts): the pinned first-party
+ * packs, or, for development, the pack folders in `developmentPacks`. Each is checked by the pack policy with the
+ * trust its source vouches for, written to a private folder of its own under the state directory, and read with
+ * agentic-bundle from there. `GET /api/packs` shows them; a launch applies the chosen ones to its session folder
+ * only, never to the project or the agent's own configuration.
  */
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { PACK_INTEGRITY, PACK_LIMITS, PACK_NAME, packOrder, packPathError, packText, type PackItem, type PackLayout, type PackSource, type PackView } from '../protocol/packs.ts';
+import { PACK_LIMITS, packOrder, packPathError, packText, type PackChoice, type PackItem, type PackLayout, type PackSourceRef, type PackView } from '../protocol/packs.ts';
 import { packInstructions, readBundle, renderPack, type Bundle, type Entry } from './bundle-adapter.ts';
-import { readPackFolder } from './folder.ts';
 import { PACK_PINS, type PackPin } from './pins.ts';
-import { inspectPack } from './policy.ts';
-import { PackRefusedError, readPackTarball, type PackFile } from './tarball.ts';
+import { inspectPack, renderedEntryError } from './policy.ts';
+import { DevelopmentFolderSource, NpmPinnedSource, type PackCandidate, type PackSource, type PackTrust, type TarballFetcher } from './sources.ts';
+import { PackRefusedError, type PackFile } from './tarball.ts';
 
-/** Gets a pinned pack's tarball bytes (`npm pack`, with no script run); the store checks the integrity. */
-export type TarballFetcher = (pin: PackPin, into: string) => Promise<Buffer>;
+export { integrityOf, type TarballFetcher } from './sources.ts';
 
 export interface PackStoreOptions {
   /** `<state>`: packs are kept in `<state>/packs/`. */
@@ -33,20 +32,28 @@ interface Loaded {
   bundle?: Bundle;
 }
 
-/** What a launch gets: the folders to name with the agent's flags, and one file with every pack's instructions. */
+/** What a launch gets: the folders to name with the agent's flags, one file with every pack's instructions, and what was applied. */
 export interface AppliedPacks {
-  names: string[];
+  choices: PackChoice[];
   folders: string[];
   instructionsFile?: string;
 }
 
+/** Caps on what rendering may write for one session, checked here whatever the renderer does. */
+const RENDER_LIMITS = { maxEntries: PACK_LIMITS.maxFiles * 4, maxEntryBytes: PACK_LIMITS.maxFileBytes * 2, maxTotalBytes: PACK_LIMITS.maxTotalBytes * 4 } as const;
+
 export class PackStore {
   readonly #o: PackStoreOptions;
+  readonly #source: PackSource;
   #packs = new Map<string, Loaded>();
   #loading: Promise<void> | undefined;
 
   constructor(options: PackStoreOptions) {
     this.#o = options;
+    this.#source =
+      options.developmentPacks !== null
+        ? new DevelopmentFolderSource(options.developmentPacks)
+        : new NpmPinnedSource({ pins: options.pins ?? PACK_PINS, cacheDir: path.join(options.stateDir, 'packs', 'tarballs'), ...(options.fetchTarball !== undefined && { fetchTarball: options.fetchTarball }) });
   }
 
   get #root(): string {
@@ -61,7 +68,7 @@ export class PackStore {
 
   /** Packs come from a development folder, read again each time the dashboard asks. */
   get development(): boolean {
-    return this.#o.developmentPacks !== null;
+    return this.#source.kind === 'development';
   }
 
   reload(): Promise<void> {
@@ -87,9 +94,18 @@ export class PackStore {
     return result;
   }
 
+  /** The packs `chosen` brings in, as the session records them (name, version, source, content hash). */
+  choices(chosen: readonly string[]): { ok: true; choices: PackChoice[] } | { ok: false; error: string } {
+    const resolved = this.resolve(chosen);
+    if (!resolved.ok) return resolved;
+    return { ok: true, choices: resolved.order.map((name) => choiceOf(this.#packs.get(name)!.view)) };
+  }
+
   /**
    * Renders `chosen` (with their requirements) for `layout` into `<sessionDir>/packs/`, replacing what a previous
-   * run of the session left there. Throws PackRefusedError when a pack can't be used.
+   * run of the session left there. Every entry is checked here before it is written (a relative path inside the
+   * folder, no link on the way, within the caps), whatever the renderer promises. Throws PackRefusedError when a
+   * pack can't be used.
    */
   apply(chosen: readonly string[], layout: PackLayout, sessionDir: string): AppliedPacks {
     const resolved = this.resolve(chosen);
@@ -100,6 +116,7 @@ export class PackStore {
     const folders: string[] = [];
     const written = new Set<string>();
     const instructions: string[] = [];
+    let total = 0;
     for (const name of resolved.order) {
       const { bundle } = this.#packs.get(name)!;
       const dir = layout.oneFolder ? path.join(base, layout.target) : path.join(base, name);
@@ -109,7 +126,11 @@ export class PackStore {
         const key = `${dir}\0${entry.path.toLowerCase()}`;
         if (written.has(key)) throw new PackRefusedError(`${name} writes ${entry.path}, which another chosen pack writes too`);
         written.add(key);
-        writeEntry(dir, entry);
+        const refused = renderedEntryError(layout.target, entry.path, entryJson(entry));
+        if (refused !== undefined) throw new PackRefusedError(`${name}: ${refused}`);
+        if (written.size > RENDER_LIMITS.maxEntries) throw new PackRefusedError(`the chosen packs render more than ${RENDER_LIMITS.maxEntries} files`);
+        total += writeEntry(dir, entry, base);
+        if (total > RENDER_LIMITS.maxTotalBytes) throw new PackRefusedError('the chosen packs render more than the size limit');
       }
       const text = packInstructions(bundle!);
       if (text !== undefined) instructions.push(`<!-- ${name} ${bundle!.version} (Hangar Crew pack) -->\n\n${text}\n`);
@@ -119,17 +140,13 @@ export class PackStore {
       instructionsFile = path.join(base, 'instructions.md');
       writeFileSync(instructionsFile, instructions.join('\n'), { mode: 0o600 });
     }
-    return { names: resolved.order, folders, ...(instructionsFile !== undefined && { instructionsFile }) };
+    const choices = resolved.order.map((name) => choiceOf(this.#packs.get(name)!.view));
+    return { choices, folders, ...(instructionsFile !== undefined && { instructionsFile }) };
   }
 
   async #loadAll(): Promise<void> {
     const next = new Map<string, Loaded>();
-    const dev = this.#o.developmentPacks;
-    if (dev !== null) {
-      for (const name of listFolders(dev)) next.set(name, await this.#loadDevelopment(name, path.join(dev, name)));
-    } else {
-      for (const [name, pin] of Object.entries(this.#o.pins ?? PACK_PINS)) next.set(name, await this.#loadPinned(name, pin));
-    }
+    for (const candidate of await this.#source.resolve()) next.set(candidate.name, await this.#loadOne(candidate));
     // A requirement that is missing, in a cycle, or can't be used itself is an error on the pack's card.
     for (const [name, pack] of next) {
       if (pack.view.error !== undefined) continue;
@@ -158,56 +175,29 @@ export class PackStore {
     for (const name of names) if (!inUse.has(name)) rmSync(path.join(dir, name), { recursive: true, force: true });
   }
 
-  async #loadDevelopment(name: string, folder: string): Promise<Loaded> {
-    const source: PackSource = { kind: 'development', folder };
+  /** resolve → fetch → verify → read, then the policy with the source's trust. */
+  async #loadOne(candidate: PackCandidate): Promise<Loaded> {
     try {
-      const files = readPackFolder(folder);
-      return await this.#fromFiles(name, files, source, { name }, false, true);
+      const artifact = await this.#source.fetch(candidate);
+      const trust = this.#source.verify(candidate, artifact);
+      const files = this.#source.read(candidate, artifact);
+      return await this.#fromFiles(candidate, files, trust);
     } catch (error) {
-      return { view: failed(name, source, error) };
+      return { view: failed(candidate, error) };
     }
   }
 
-  async #loadPinned(name: string, pin: PackPin): Promise<Loaded> {
-    const source: PackSource = { kind: 'npm', package: pin.package, version: pin.version, integrity: pin.integrity ?? '' };
-    try {
-      if (pin.integrity === null) throw new PackRefusedError(`${pin.package}@${pin.version} isn't released yet (no integrity pinned in this version of Hangar)`);
-      if (!PACK_INTEGRITY.test(pin.integrity)) throw new PackRefusedError('its pinned integrity is not a sha512');
-      const cache = path.join(this.#root, 'tarballs');
-      mkdirSync(cache, { recursive: true, mode: 0o700 });
-      const cached = path.join(cache, `${name}-${pin.version}.tgz`);
-      let tgz: Buffer | undefined = existsSync(cached) ? readFileSync(cached) : undefined;
-      if (tgz === undefined || integrityOf(tgz) !== pin.integrity) {
-        if (this.#o.fetchTarball === undefined) throw new PackRefusedError('it is not downloaded, and this Hangar fetches no packs');
-        const work = path.join(cache, `fetch-${process.pid}-${Date.now()}`);
-        mkdirSync(work, { recursive: true, mode: 0o700 });
-        try {
-          tgz = await this.#o.fetchTarball(pin, work);
-        } finally {
-          rmSync(work, { recursive: true, force: true });
-        }
-        // Before anything in it is read.
-        if (integrityOf(tgz) !== pin.integrity) throw new PackRefusedError(`the downloaded tarball doesn't match the integrity pinned in Hangar's source`);
-        writeFileSync(`${cached}.tmp`, tgz, { mode: 0o600 });
-        renameSync(`${cached}.tmp`, cached);
-      }
-      // npm's package.json is the package's, not the pack's: it is left out.
-      const files = readPackTarball(tgz).filter((f) => f.rel !== 'package.json');
-      return await this.#fromFiles(name, files, source, { name, version: pin.version }, true, true);
-    } catch (error) {
-      return { view: failed(name, source, error) };
-    }
-  }
-
-  async #fromFiles(name: string, files: PackFile[], source: PackSource, expected: { name: string; version?: string }, verified: boolean, firstParty: boolean): Promise<Loaded> {
-    const inspected = inspectPack(files, expected, firstParty);
+  async #fromFiles(candidate: PackCandidate, files: PackFile[], trust: PackTrust): Promise<Loaded> {
+    const { name, source } = candidate;
+    const inspected = inspectPack(files, { name, ...(candidate.version !== undefined && { version: candidate.version }) }, trust.mayRunCode);
     // Written, checked files only, to a folder named by their hash: agentic-bundle reads from there.
     const dir = path.join(this.#root, 'source', `${name}-${inspected.contentHash.slice(0, 16)}`);
     if (!existsSync(path.join(dir, '.complete'))) {
       rmSync(dir, { recursive: true, force: true });
       const tmp = `${dir}.tmp-${process.pid}`;
       rmSync(tmp, { recursive: true, force: true });
-      for (const f of files) writeEntry(tmp, { type: 'file', path: f.rel, content: f.content, executable: f.executable });
+      mkdirSync(tmp, { recursive: true, mode: 0o700 });
+      for (const f of files) writeEntry(tmp, { type: 'file', path: f.rel, content: f.content, executable: f.executable }, tmp);
       writeFileSync(path.join(tmp, '.complete'), `${inspected.contentHash}\n`, { mode: 0o600 });
       renameSync(tmp, dir);
     }
@@ -228,45 +218,71 @@ export class PackStore {
       executables: inspected.executables,
       contentHash: inspected.contentHash,
       source,
-      verified,
+      verified: trust.verified,
     };
     return { view, bundle };
   }
 }
 
-/** npm's integrity string for these bytes. */
-export function integrityOf(bytes: Buffer): string {
-  return `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
+function choiceOf(view: PackView): PackChoice {
+  return { name: view.name, version: view.version, source: view.source, contentHash: view.contentHash };
 }
 
-function failed(name: string, source: PackSource, error: unknown): PackView {
+function failed(candidate: PackCandidate, error: unknown): PackView {
+  const source: PackSourceRef = candidate.source;
   const message = error instanceof PackRefusedError ? error.message : `it could not be read (${error instanceof Error ? error.message : String(error)})`;
-  return { name, version: source.kind === 'npm' ? source.version : '', description: '', requires: [], skills: [], commands: [], agents: [], executables: [], contentHash: '', source, verified: false, error: packText(message, 500) };
+  return { name: candidate.name, version: candidate.version ?? '', description: '', requires: [], skills: [], commands: [], agents: [], executables: [], contentHash: '', source, verified: false, error: packText(message, 500) };
 }
 
-/** Pack folders in a development folder: those with a bundle.json, by a valid pack name. */
-function listFolders(dir: string): string[] {
-  try {
-    return readdirSync(dir, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && PACK_NAME.test(d.name) && existsSync(path.join(dir, d.name, 'bundle.json')))
-      .map((d) => d.name)
-      .sort();
-  } catch {
-    return [];
-  }
-}
-
-/** Writes one entry under `dir`, after checking its path again: nothing lands outside `dir`. */
-function writeEntry(dir: string, entry: Entry): void {
+/**
+ * Writes one entry under `dir` (itself inside `root`) and returns its size, after checking it again: a relative
+ * path by the pack path rules, that stays inside `dir`, with no link anywhere between `root` and it, within the
+ * size cap, and nothing already at that path. Nothing lands outside `dir`. Exported for its tests.
+ */
+export function writeEntry(dir: string, entry: Entry, root: string): number {
   const bad = packPathError(entry.path);
   if (bad !== undefined) throw new PackRefusedError(`a rendered file has ${bad}`);
   const abs = path.join(dir, ...entry.path.split('/'));
-  mkdirSync(path.dirname(abs), { recursive: true, mode: 0o700 });
+  const rel = path.relative(root, abs);
+  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) throw new PackRefusedError(`a rendered file would land outside the session folder (${entry.path})`);
   let content: string | Buffer;
   if (entry.type === 'json') content = `${JSON.stringify(entry.value, null, 2)}\n`;
   else if (entry.type === 'block') content = `${entry.content.trimEnd()}\n`;
   else content = entry.content;
+  const size = Buffer.byteLength(content);
+  if (size > RENDER_LIMITS.maxEntryBytes) throw new PackRefusedError(`a rendered file is too large (${entry.path})`);
+  // No link between the root and the file: each folder on the way is created here or was, as a plain folder.
+  let at = root;
+  for (const part of path.relative(root, path.dirname(abs)).split(path.sep).filter((p) => p !== '')) {
+    at = path.join(at, part);
+    const st = lstatOrUndefined(at);
+    if (st === undefined) mkdirSync(at, { mode: 0o700 });
+    else if (st.isSymbolicLink() || !st.isDirectory()) throw new PackRefusedError(`a rendered file's folder is not a plain folder (${entry.path})`);
+  }
+  // The folder was emptied and no path is written twice, so anything there is unexpected (lstat, not exists: a
+  // dangling link counts). `wx` creates the file or fails, so nothing is written through a link or a hard link.
+  if (lstatOrUndefined(abs) !== undefined) throw new PackRefusedError(`a rendered file would replace something already there (${entry.path})`);
   const executable = entry.type === 'file' && entry.executable === true;
-  writeFileSync(abs, content, { mode: executable ? 0o700 : 0o600 });
+  writeFileSync(abs, content, { mode: executable ? 0o700 : 0o600, flag: 'wx' });
   if (executable) chmodSync(abs, 0o700);
+  return size;
+}
+
+function lstatOrUndefined(p: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(p);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A rendered JSON entry's value (a `file` entry parsed), for the manifest checks; undefined when it isn't JSON. */
+function entryJson(entry: Entry): unknown {
+  if (entry.type === 'json') return entry.value;
+  if (entry.type !== 'file' || !entry.path.endsWith('.json')) return undefined;
+  try {
+    return JSON.parse(typeof entry.content === 'string' ? entry.content : entry.content.toString('utf8'));
+  } catch {
+    return undefined;
+  }
 }

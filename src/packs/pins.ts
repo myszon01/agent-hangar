@@ -14,12 +14,14 @@ export interface PackPin {
   version: string;
   /** `sha512-…` of the tarball, or null until it is published. */
   integrity: string | null;
+  /** Hangar Crew's own pack: once verified, it may ship skill scripts (section 9). Trust is the pin's, not the loader's. */
+  firstParty: true;
 }
 
 /** Every first-party pack, by name: hangar-crew's packs/ (crew-core, and the language packs that require it). */
 export const PACK_PINS: Readonly<Record<string, PackPin>> = Object.freeze({
-  'crew-core': { package: '@myszon01/crew-core', version: '0.1.0', integrity: null },
-  'crew-java': { package: '@myszon01/crew-java', version: '0.1.0', integrity: null },
-  'crew-terraform': { package: '@myszon01/crew-terraform', version: '0.1.0', integrity: null },
-  'crew-typescript': { package: '@myszon01/crew-typescript', version: '0.1.0', integrity: null },
+  'crew-core': { package: '@myszon01/crew-core', version: '0.1.0', integrity: null, firstParty: true },
+  'crew-java': { package: '@myszon01/crew-java', version: '0.1.0', integrity: null, firstParty: true },
+  'crew-terraform': { package: '@myszon01/crew-terraform', version: '0.1.0', integrity: null, firstParty: true },
+  'crew-typescript': { package: '@myszon01/crew-typescript', version: '0.1.0', integrity: null, firstParty: true },
 });

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { packOrder, packPathError, packText } from '../../src/protocol/packs.ts';
 import type { PackPin } from '../../src/packs/pins.ts';
-import { PackStore, integrityOf, type TarballFetcher } from '../../src/packs/store.ts';
+import type { Entry } from '../../src/packs/bundle-adapter.ts';
+import { PackStore, integrityOf, writeEntry, type TarballFetcher } from '../../src/packs/store.ts';
 import { PackRefusedError } from '../../src/packs/tarball.ts';
 import { fixturePack, packTarball, writeFixture } from './fixture-packs.ts';
 
@@ -17,7 +18,7 @@ const fresh = (): string => path.join(root, `t${++n}`);
 /** Fixture packs as npm tarballs, with pins carrying their own hashes, and a fetcher that counts its calls. */
 function pinned(packs: Record<string, Buffer>, override: Partial<Record<string, Partial<PackPin>>> = {}) {
   const pins: Record<string, PackPin> = {};
-  for (const [name, tgz] of Object.entries(packs)) pins[name] = { package: `@myszon01/${name}`, version: '0.1.0', integrity: integrityOf(tgz), ...override[name] };
+  for (const [name, tgz] of Object.entries(packs)) pins[name] = { package: `@myszon01/${name}`, version: '0.1.0', integrity: integrityOf(tgz), firstParty: true, ...override[name] };
   const calls: string[] = [];
   const fetchTarball: TarballFetcher = async (pin) => {
     calls.push(pin.package);
@@ -150,7 +151,8 @@ describe('pack store: development folders and applying to a session', () => {
     await store.load();
     const session = fresh();
     const applied = store.apply(['crew-java'], { target: 'claude', oneFolder: false }, session);
-    assert.deepEqual(applied.names, ['crew-core', 'crew-java']);
+    assert.deepEqual(applied.choices.map((c) => c.name), ['crew-core', 'crew-java']);
+    assert.deepEqual(applied.choices[0], { name: 'crew-core', version: '0.1.0', source: { kind: 'development', folder: path.join(dev, 'crew-core') }, contentHash: store.views()[0]!.contentHash });
     assert.deepEqual(applied.folders, [path.join(session, 'packs', 'crew-core'), path.join(session, 'packs', 'crew-java')]);
     const core = applied.folders[0]!;
     assert.ok(existsSync(path.join(core, '.claude-plugin', 'plugin.json')));
@@ -214,5 +216,70 @@ describe('pack store: development folders and applying to a session', () => {
     assert.deepEqual(store.views(), []);
     const r = store.resolve(['crew-core']);
     assert.ok(!r.ok && /no pack named crew-core/.test(r.error));
+  });
+});
+
+describe('pack store: every rendered entry is checked before it is written', () => {
+  const file = (p: string, content: string | Buffer = 'x'): Entry => ({ type: 'file', path: p, content });
+  const fresh = (): { root: string; dir: string } => {
+    const root = mkdtempSync(path.join(tmpdir(), 'hangar-entry-'));
+    const dir = path.join(root, 'opencode');
+    mkdirSync(dir);
+    return { root, dir };
+  };
+
+  it('writes a plain relative path inside the folder, 0600, and returns its size', () => {
+    const { root, dir } = fresh();
+    assert.equal(writeEntry(dir, file('skills/a/SKILL.md', 'hello'), root), 5);
+    assert.equal(readFileSync(path.join(dir, 'skills', 'a', 'SKILL.md'), 'utf8'), 'hello');
+    if (process.platform !== 'win32') assert.equal(statSync(path.join(dir, 'skills', 'a', 'SKILL.md')).mode & 0o777, 0o600);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('refuses traversal, absolute paths and other bad paths, writing nothing', () => {
+    const { root, dir } = fresh();
+    for (const p of ['../x.md', 'a/../../x.md', '/etc/x', 'C:/x', 'a\\b', './a', 'a//b', '']) {
+      assert.throws(() => writeEntry(dir, file(p), root), PackRefusedError, p);
+    }
+    assert.deepEqual(readdirSync(root), ['opencode']);
+    assert.deepEqual(readdirSync(dir), []);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('refuses an oversize entry', () => {
+    const { root, dir } = fresh();
+    assert.throws(() => writeEntry(dir, file('big.md', Buffer.alloc(2 * 1024 * 1024 + 1)), root), /too large/);
+    assert.deepEqual(readdirSync(dir), []);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('refuses a link on the way or at the file, dangling or not, and never writes through it', (t) => {
+    const { root, dir } = fresh();
+    const outside = mkdtempSync(path.join(tmpdir(), 'hangar-outside-'));
+    try {
+      try {
+        symlinkSync(outside, path.join(dir, 'skills'), 'junction');
+        symlinkSync(path.join(outside, 'gone.md'), path.join(dir, 'dangling.md'));
+      } catch {
+        t.skip('this system does not let the test make links');
+        return;
+      }
+      assert.throws(() => writeEntry(dir, file('skills/a/SKILL.md'), root), /not a plain folder/);
+      assert.throws(() => writeEntry(dir, file('dangling.md'), root), /already there/);
+      assert.deepEqual(readdirSync(outside), [], 'nothing written outside');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a file already at the path (a hard link would be written through)', () => {
+    const { root, dir } = fresh();
+    const outside = path.join(root, 'outside.md');
+    writeFileSync(outside, 'keep');
+    linkSync(outside, path.join(dir, 'AGENTS.md'));
+    assert.throws(() => writeEntry(dir, file('AGENTS.md', 'overwrite'), root), /already there/);
+    assert.equal(readFileSync(outside, 'utf8'), 'keep');
+    rmSync(root, { recursive: true, force: true });
   });
 });

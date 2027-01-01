@@ -70,7 +70,42 @@ export interface PackLayout {
 }
 
 /** Where a pack came from: a pinned npm version Hangar checked, or a local folder for development (not checked). */
-export type PackSource = { kind: 'npm'; package: string; version: string; integrity: string } | { kind: 'development'; folder: string };
+export type PackSourceRef = { kind: 'npm'; package: string; version: string; integrity: string } | { kind: 'development'; folder: string };
+
+/**
+ * A session's pack, as data: which pack, at which version, from where, with which content. The launcher's
+ * choice is its first writer; a later defaults layer (global, per project, per group) fills in the same shape.
+ * Recorded again at each run with what was applied then.
+ */
+export interface PackChoice {
+  name: string;
+  version: string;
+  source: PackSourceRef;
+  contentHash: string;
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** A stored pack choice, checked field by field (storage.ts); undefined if anything is off. */
+export function sanitizePackChoice(raw: unknown, maxPathChars: number): PackChoice | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r['name'] !== 'string' || !PACK_NAME.test(r['name']) || r['name'].length > PACK_LIMITS.maxNameChars) return undefined;
+  if (typeof r['version'] !== 'string' || !PACK_VERSION.test(r['version']) || r['version'].length > 64) return undefined;
+  if (typeof r['contentHash'] !== 'string' || !SHA256_HEX.test(r['contentHash'])) return undefined;
+  const src = r['source'];
+  if (typeof src !== 'object' || src === null || Array.isArray(src)) return undefined;
+  const s = src as Record<string, unknown>;
+  let source: PackSourceRef;
+  if (s['kind'] === 'npm' && typeof s['package'] === 'string' && /^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/.test(s['package']) && s['package'].length <= 214 && typeof s['version'] === 'string' && PACK_VERSION.test(s['version']) && typeof s['integrity'] === 'string' && (s['integrity'] === '' || PACK_INTEGRITY.test(s['integrity']))) {
+    source = { kind: 'npm', package: s['package'], version: s['version'], integrity: s['integrity'] };
+  } else if (s['kind'] === 'development' && typeof s['folder'] === 'string' && s['folder'].length > 0 && s['folder'].length <= maxPathChars && !s['folder'].includes('\0')) {
+    source = { kind: 'development', folder: s['folder'] };
+  } else {
+    return undefined;
+  }
+  return { name: r['name'], version: r['version'], source, contentHash: r['contentHash'] };
+}
 
 /** One skill, command or agent of a pack, as the dashboard lists it. */
 export interface PackItem {
@@ -97,7 +132,7 @@ export interface PackView {
   executables: PackExecutable[];
   /** sha256 of the pack's files (path, then bytes, in path order), hex: the same content gives the same hash. */
   contentHash: string;
-  source: PackSource;
+  source: PackSourceRef;
   /** The tarball matched the integrity pinned in Hangar's source. Always false for a development folder. */
   verified: boolean;
   /** Set when the pack can't be used; the dashboard shows it on the pack's card, and the launcher won't offer it. */

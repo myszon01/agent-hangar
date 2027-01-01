@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { LaunchRefusedError, type AgentAdapter, type AgentAdapters, type LaunchInput, type LaunchSpec } from '../agents/adapter.ts';
 import { PackRefusedError } from '../packs/tarball.ts';
 import type { PackStore } from '../packs/store.ts';
-import type { PackView } from '../protocol/packs.ts';
+import type { PackChoice, PackView } from '../protocol/packs.ts';
 import { CAP_STOP_FAILED_TEXT, CAP_STOP_TEXT, capReached, capResumeRefusal, capStopFailedTitle, capStopTitle, capUsed, formatUsd } from '../protocol/spend.ts';
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
@@ -461,13 +461,13 @@ export class SessionManager {
     return this.#view(record);
   }
 
-  /** The chosen packs with the packs they require, requirements first; refused when one can't be used. */
-  async #resolvePacks(chosen: string[]): Promise<string[]> {
+  /** The chosen packs with the packs they require, requirements first, as data; refused when one can't be used. */
+  async #resolvePacks(chosen: string[]): Promise<PackChoice[]> {
     const store = this.#o.packs!;
     await store.load();
-    const resolved = store.resolve(chosen);
+    const resolved = store.choices(chosen);
     if (!resolved.ok) throw new SessionError('launch_refused', resolved.error);
-    return resolved.order;
+    return resolved.choices;
   }
 
   /** Renders the session's packs into its folder for this run (section 9); a pack gone since is an error. */
@@ -479,7 +479,10 @@ export class SessionManager {
     if (store === undefined) throw new SessionError('launch_refused', 'this Hangar has no packs');
     await store.load();
     try {
-      const applied = store.apply(record.packs, takes.layout, sessionDir);
+      // By name, as Hangar has each pack now (a new pin after an upgrade, an edited development folder); the
+      // record then says what this run got.
+      const applied = store.apply(record.packs.map((p) => p.name), takes.layout, sessionDir);
+      record.packs = applied.choices;
       return { folders: applied.folders, ...(applied.instructionsFile !== undefined && { instructionsFile: applied.instructionsFile }) };
     } catch (error) {
       if (error instanceof PackRefusedError) throw new SessionError('launch_refused', `the session's packs can't be applied: ${error.message}`);
