@@ -31,6 +31,7 @@
     "check": "npm run lint && npm run typecheck && npm test && npm run build",
     "dev": "node src/cli/main.ts",
     "pack:smoke": "node scripts/pack-smoke.mjs",
+    "approve": "node scripts/approve.mjs",
     "dev:web": "vite --config web/vite.config.ts",
     "test:ui": "node --test --test-timeout=120000 \"test/ui/*.ui.ts\""
   },
