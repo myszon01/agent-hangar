@@ -15,12 +15,17 @@ import {
   deriveSessionAttention,
   openInbox,
   readyForReview,
+  reopenItem,
   resolveItem,
   restartSession,
+  snoozeItem,
   type AttentionSignal,
   type InboxItem,
+  type ReopenError,
   type ResolveError,
   type ResolveRequest,
+  type SnoozeError,
+  type SnoozeRequest,
   type SessionAttention,
   type SessionInboxState,
   type TransitionResult,
@@ -37,8 +42,8 @@ export interface InboxOptions {
 
 export class InboxError extends Error {
   override name = 'InboxError';
-  readonly code: ResolveError;
-  constructor(code: ResolveError, message: string) {
+  readonly code: ResolveError | SnoozeError | ReopenError;
+  constructor(code: ResolveError | SnoozeError | ReopenError, message: string) {
     super(message);
     this.code = code;
   }
@@ -133,11 +138,29 @@ export class InboxManager {
   }
 
   resolve(itemId: string, request: ResolveRequest): InboxItem {
+    return this.#change(itemId, (state) => resolveItem(state, itemId, request, LOCAL_OWNER, this.#now()), "the item can't be resolved");
+  }
+
+  /** Snoozes an open inbox item, or ends its snooze (section 6.1). */
+  snooze(itemId: string, request: SnoozeRequest): InboxItem {
+    return this.#change(itemId, (state) => snoozeItem(state, itemId, request, this.#now()), "the item can't be snoozed");
+  }
+
+  /** Undoes a Dismiss or Review from the dashboard, within its undo window. */
+  reopen(itemId: string): InboxItem {
+    return this.#change(itemId, (state) => reopenItem(state, itemId, LOCAL_OWNER, this.#now()), "the item can't be reopened");
+  }
+
+  #change<E extends ResolveError | SnoozeError | ReopenError>(
+    itemId: string,
+    transition: (state: SessionInboxState) => { ok: true; result: TransitionResult } | { ok: false; error: E },
+    what: string,
+  ): InboxItem {
     for (const [sessionId, state] of this.#sessions) {
       if (!state.items.some((i) => i.id === itemId)) continue;
       const before = this.attention(sessionId);
-      const result = resolveItem(state, itemId, request, LOCAL_OWNER, this.#now());
-      if (!result.ok) throw new InboxError(result.error, `the item can't be resolved: ${result.error.replace(/_/g, ' ')}`);
+      const result = transition(state);
+      if (!result.ok) throw new InboxError(result.error, `${what}: ${result.error.replace(/_/g, ' ')}`);
       this.#commit(sessionId, result.result, before);
       return result.result.updated[0]!;
     }

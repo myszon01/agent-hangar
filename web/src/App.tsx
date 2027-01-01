@@ -10,7 +10,7 @@ import { nextLaunchToken } from './launch-token.ts';
 import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { AgentInfo } from '../../src/protocol/api.ts';
 import { riskReason } from '../../src/protocol/risk.ts';
-import { MODEL_RULE, isAgentKind, isModelName, needsYou, needsYouText, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
+import { MODEL_RULE, isAgentKind, isModelName, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
 import { Sidebar } from './Sidebar.tsx';

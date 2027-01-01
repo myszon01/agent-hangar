@@ -2,15 +2,22 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   INBOX_LIMITS,
+  LOCAL_OWNER,
   acknowledgeReview,
   applySignal,
   deriveSessionAttention,
+  isSnoozed,
+  needsYou,
+  needsYouText,
   openInbox,
   parseResolveRequest,
+  parseSnoozeRequest,
   pruneResolved,
   readyForReview,
+  reopenItem,
   resolveItem,
   sanitizeInboxItem,
+  snoozeItem,
   type AttentionSignal,
   type SessionInboxState,
   type TransitionContext,
@@ -382,5 +389,87 @@ describe('sanitizeInboxItem', () => {
     assert.equal(sanitizeInboxItem({ ...valid, resolution: { outcome: 'allowed', at: 'x', resolvedBy: {} } }), undefined);
     const resolved = sanitizeInboxItem({ ...valid, resolution: { outcome: 'dismissed', at: valid.createdAt, resolvedBy: { principal: 'local-owner', via: 'desktop' } } });
     assert.equal(resolved?.resolution?.outcome, 'dismissed');
+  });
+});
+
+describe('snooze (section 6.1)', () => {
+  it('parses only a whole number of minutes in range, nextTurn or off', () => {
+    assert.deepEqual(parseSnoozeRequest({ minutes: 15 }), { minutes: 15 });
+    assert.deepEqual(parseSnoozeRequest({ nextTurn: true }), { nextTurn: true });
+    assert.deepEqual(parseSnoozeRequest({ off: true }), { off: true });
+    for (const bad of [{}, { minutes: 0 }, { minutes: 1.5 }, { minutes: INBOX_LIMITS.maxSnoozeMinutes + 1 }, { minutes: '15' }, { nextTurn: false }, { minutes: 15, off: true }, null]) {
+      assert.equal(parseSnoozeRequest(bad), undefined, JSON.stringify(bad));
+    }
+  });
+
+  it('hides a wait from the count until its time, keeps the session Needs you, and ends', () => {
+    const h = harness();
+    const item = h.apply({ type: 'permission', title: 'Run it?' }).created[0]!;
+    const sessions = [{ id: SID, hidden: true }];
+    assert.deepEqual(needsYou(sessions, h.state.items, h.now), { count: 1, hidden: 1, snoozed: 0 });
+    assert.equal(needsYouText({ count: 1, hidden: 1 }), '1 needs you (1 hidden)');
+    const snoozed = snoozeItem(h.state, item.id, { minutes: 15 }, h.now);
+    assert.ok(snoozed.ok);
+    if (!snoozed.ok) return;
+    h.set(snoozed.result.state);
+    assert.deepEqual(needsYou(sessions, h.state.items, h.now), { count: 0, hidden: 0, snoozed: 1 });
+    assert.equal(deriveSessionAttention(h.state.items, h.state.lifecycle), 'needs-you', 'the agent still waits');
+    assert.equal(isSnoozed(h.state.items[0]!, h.now + 15 * 60_000 - 1), true);
+    assert.equal(isSnoozed(h.state.items[0]!, h.now + 15 * 60_000), false, 'it ends at its time');
+    // Off ends it at once; a review item or a resolved one can't be snoozed.
+    const off = snoozeItem(h.state, item.id, { off: true }, h.now);
+    assert.ok(off.ok && off.result.state.items[0]!.snooze === undefined);
+  });
+
+  it('"until the next turn" ends when a turn starts or ends, and survives a reload', () => {
+    const h = harness();
+    const error = h.apply({ type: 'error', title: 'Rate limited' }).created[0]!;
+    const snoozed = snoozeItem(h.state, error.id, { nextTurn: true }, h.now);
+    assert.ok(snoozed.ok);
+    if (!snoozed.ok) return;
+    h.set(snoozed.result.state);
+    assert.deepEqual(sanitizeInboxItem(JSON.parse(JSON.stringify(h.state.items[0])))?.snooze, { nextTurn: true });
+    h.advance(10_000);
+    h.apply({ type: 'tool-started' });
+    assert.equal(isSnoozed(h.state.items[0]!, h.now), true, 'a tool call is not a new turn');
+    h.apply({ type: 'prompt-submitted' });
+    assert.equal(h.state.items[0]!.snooze, undefined);
+    assert.equal(openInbox(h.state.items).length, 1, 'still open: it shows again');
+    const review = h.apply({ type: 'turn-finished' }).created[0]!;
+    assert.deepEqual(snoozeItem(h.state, review.id, { minutes: 5 }, h.now), { ok: false, error: 'not_snoozable' });
+  });
+});
+
+describe('reopen (the undo toast)', () => {
+  it('undoes a Dismiss or Review from the dashboard within the window only', () => {
+    const h = harness();
+    const item = h.apply({ type: 'permission', title: 'Run it?' }).created[0]!;
+    const dismissed = resolveItem(h.state, item.id, { outcome: 'dismissed' }, LOCAL_OWNER, h.now);
+    assert.ok(dismissed.ok);
+    if (!dismissed.ok) return;
+    h.set(dismissed.result.state);
+    assert.deepEqual(reopenItem(h.state, item.id, 'someone-else', h.now), { ok: false, error: 'not_undoable' });
+    assert.deepEqual(reopenItem(h.state, item.id, LOCAL_OWNER, h.now + INBOX_LIMITS.undoMs + 1), { ok: false, error: 'undo_expired' });
+    const reopened = reopenItem(h.state, item.id, LOCAL_OWNER, h.now + INBOX_LIMITS.undoMs);
+    assert.ok(reopened.ok);
+    if (!reopened.ok) return;
+    assert.equal(reopened.result.updated[0]!.resolution, undefined);
+    assert.equal(deriveSessionAttention(reopened.result.state.items, reopened.result.state.lifecycle), 'needs-you');
+    assert.deepEqual(reopenItem(reopened.result.state, item.id, LOCAL_OWNER, h.now), { ok: false, error: 'not_resolved' });
+  });
+
+  it('never undoes what the agent or the terminal resolved, nor a review a newer turn replaced', () => {
+    const h = harness();
+    const wait = h.apply({ type: 'permission', title: 'Run it?' }).created[0]!;
+    h.apply({ type: 'prompt-submitted' }); // superseded via the terminal
+    assert.deepEqual(reopenItem(h.state, wait.id, LOCAL_OWNER, h.now), { ok: false, error: 'not_undoable' });
+    const first = h.apply({ type: 'turn-finished' }).created[0]!;
+    const reviewed = resolveItem(h.state, first.id, { outcome: 'acknowledged' }, LOCAL_OWNER, h.now);
+    assert.ok(reviewed.ok);
+    if (!reviewed.ok) return;
+    h.set(reviewed.result.state);
+    h.advance(1000);
+    h.apply({ type: 'turn-finished' });
+    assert.deepEqual(reopenItem(h.state, first.id, LOCAL_OWNER, h.now), { ok: false, error: 'replaced' });
   });
 });

@@ -835,7 +835,7 @@ describe('sessions: adoption, lost hosts and stopping the coordinator', () => {
 describe('sessions: hooks and the inbox', () => {
   const hostIdOf = (paths: Paths, id: string) =>
     (JSON.parse(readFileSync(path.join(paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; hostTarget: { hostId: string } }[] }).sessions.find((s) => s.id === id)!.hostTarget.hostId;
-  type Item = { id: string; sessionId: string; kind: string; title: string; confidence: string; resolution?: { outcome: string; resolvedBy: { via: string } } };
+  type Item = { id: string; sessionId: string; kind: string; title: string; confidence: string; agentRequestId?: string; risk?: string; detail?: { command?: string; tool?: string }; resolution?: { outcome: string; resolvedBy: { via: string } } };
 
   it('the agent reports through notify: conversation, attention, inbox and Ready for review', async () => {
     const h = await harness();
@@ -862,6 +862,30 @@ describe('sessions: hooks and the inbox', () => {
       assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'needs-you');
       assert.equal(((await h.api('GET', '/api/state')).body['inbox'] as Item[]).length, 1, '/api/state carries the inbox');
 
+      // Snooze, then Dismiss and its undo (section 6.1).
+      const wait = inbox[0]!.id;
+      assert.equal((await h.api('POST', `/api/inbox/${wait}/snooze`, { minutes: 0 })).status, 400);
+      const snoozed = await h.api('POST', `/api/inbox/${wait}/snooze`, { minutes: 15 });
+      assert.equal(snoozed.status, 200);
+      assert.match((snoozed.body['item'] as { snooze: { until: string } }).snooze.until, /^\d{4}-/);
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'needs-you', 'snoozed, the agent still waits');
+      assert.equal((await h.api('POST', `/api/inbox/${wait}/snooze`, { off: true })).status, 200);
+      assert.equal((await h.api('POST', `/api/inbox/${wait}/resolve`, { outcome: 'dismissed' })).status, 200);
+      assert.equal((await h.api('POST', `/api/inbox/${wait}/reopen`, { now: 1 })).status, 400);
+      assert.equal((await h.api('POST', `/api/inbox/${wait}/reopen`, {})).status, 200);
+      assert.equal(sessionOf(await h.api('GET', `/api/sessions/${s.id}`)).attention, 'needs-you', 'undone');
+      assert.equal((await h.api('POST', `/api/inbox/${wait}/reopen`, {})).status, 409, 'it is open');
+      assert.equal((await h.api('POST', `/api/inbox/${wait}/undo`, {})).status, 404);
+
+      // A tool call before a permission previews it: the command, the folder, the risk; the call's end resolves it.
+      await type('tool');
+      const preview = await eventually(async () => ((await h.api('GET', '/api/inbox')).body['inbox'] as Item[]).find((i) => i.agentRequestId === 'toolu_fake1'));
+      assert.equal(preview.detail?.command, 'git push origin main');
+      assert.equal(preview.detail?.tool, 'Bash');
+      assert.equal(preview.risk, 'touches-remote');
+      await type('tool-done');
+      await eventually(async () => !((await h.api('GET', '/api/inbox')).body['inbox'] as Item[]).some((i) => i.id === preview.id));
+
       // The agent carried on (the user answered in the terminal): the permission is superseded, the turn is for review.
       await type('stop');
       await eventually(async () => ((await h.api('GET', '/api/inbox')).body['inbox'] as Item[]).length === 0);
@@ -880,7 +904,7 @@ describe('sessions: hooks and the inbox', () => {
       await h.coordinator.sessions.flush();
       await new Promise((r) => setTimeout(r, 100));
       const inboxFile = JSON.parse(readFileSync(path.join(h.paths.state, 'inbox.json'), 'utf8')) as { items: Item[] };
-      assert.equal(inboxFile.items.length, 2);
+      assert.equal(inboxFile.items.length, 3, 'the two permissions and the review');
       const hooksFile = readFileSync(path.join(h.paths.state, 'tokens', 'hooks.json'), 'utf8');
       assert.match(hooksFile, new RegExp(`"${s.id}": "[0-9a-f]{64}"`));
       assert.ok(!readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8').includes('AGENT_HANGAR'), 'no token in sessions.json');

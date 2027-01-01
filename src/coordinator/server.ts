@@ -42,7 +42,7 @@ import { defaultWebRoot, serveStatic } from './static.ts';
 import { ChallengeRate, ControlChallenges, type CredentialStore, type HookTokens, type LaunchCodes, LaunchTokens } from './auth.ts';
 import type { EventLog } from './events.ts';
 import { InboxError, type InboxManager } from './inbox.ts';
-import { parseResolveRequest } from '../protocol/inbox.ts';
+import { INBOX_LIMITS, parseResolveRequest, parseSnoozeRequest } from '../protocol/inbox.ts';
 import { isInboxItemId } from '../protocol/ids.ts';
 import { FULL_LOG_BYTES, SessionError, type SessionManager } from './sessions.ts';
 import { SESSION_ERRORS, isEmptyActionBody, parseLaunchRequest, parseResumeRequest, parseSessionPatch, sessionIdFromPath } from '../protocol/api.ts';
@@ -531,16 +531,35 @@ export class CoordinatorServer {
     res.end();
   }
 
-  /** `POST /api/inbox/:id/resolve` (v0.1: `acknowledged` for review items, `dismissed` for any). */
+  /**
+   * `POST /api/inbox/:id/resolve` (v0.1: `acknowledged` for review items, `dismissed` for any), `…/snooze`
+   * (`{minutes}`, `{nextTurn: true}` or `{off: true}`) and `…/reopen` (`{}`: undo within the undo window).
+   */
   async #inboxRoutes(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
-    const parts = pathname.split('/'); // ['', 'api', 'inbox', id, 'resolve']
-    if (parts.length !== 5 || parts[4] !== 'resolve' || method !== 'POST' || !isInboxItemId(parts[3])) throw new HttpError(404, 'not_found', 'no such inbox route');
+    const parts = pathname.split('/'); // ['', 'api', 'inbox', id, 'resolve' | 'snooze' | 'reopen']
+    const action = parts[4];
+    if (parts.length !== 5 || (action !== 'resolve' && action !== 'snooze' && action !== 'reopen') || method !== 'POST' || !isInboxItemId(parts[3])) {
+      throw new HttpError(404, 'not_found', 'no such inbox route');
+    }
     this.#requireCredential(req);
     this.#requireOwnOrigin(req);
-    const request = parseResolveRequest(await readJsonBody(req));
-    if (request === undefined) throw new HttpError(400, 'bad_request', 'expected {outcome: "acknowledged" | "dismissed"}');
+    const body = await readJsonBody(req);
+    const id = parts[3]!;
+    let change: () => unknown;
+    if (action === 'resolve') {
+      const request = parseResolveRequest(body);
+      if (request === undefined) throw new HttpError(400, 'bad_request', 'expected {outcome: "acknowledged" | "dismissed"}');
+      change = () => this.#inbox().resolve(id, request);
+    } else if (action === 'snooze') {
+      const request = parseSnoozeRequest(body);
+      if (request === undefined) throw new HttpError(400, 'bad_request', `expected {minutes: ${INBOX_LIMITS.minSnoozeMinutes}…${INBOX_LIMITS.maxSnoozeMinutes}}, {nextTurn: true} or {off: true}`);
+      change = () => this.#inbox().snooze(id, request);
+    } else {
+      if (!isRecord(body) || Object.keys(body).length !== 0) throw new HttpError(400, 'bad_request', 'expected {}');
+      change = () => this.#inbox().reopen(id);
+    }
     try {
-      return sendJson(res, 200, { item: this.#inbox().resolve(parts[3]!, request) });
+      return sendJson(res, 200, { item: change() });
     } catch (error) {
       if (!(error instanceof InboxError)) throw error;
       throw new HttpError(error.code === 'not_found' ? 404 : 409, error.code, error.message);

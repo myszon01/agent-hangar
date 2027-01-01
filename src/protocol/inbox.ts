@@ -87,8 +87,16 @@ export interface InboxItem {
    * doesn't replace or accept; selecting the session or Done does.
    */
   notice?: true;
+  /**
+   * Snoozed by the person (section 6.1): left out of the inbox list and the "need you" count, shown under
+   * "N snoozed", until the time, or until the session's next turn starts or ends. The session's attention is
+   * unchanged: the agent still waits.
+   */
+  snooze?: InboxSnooze;
   resolution?: InboxResolution;
 }
+
+export type InboxSnooze = { until: string } | { nextTurn: true };
 
 export const INBOX_LIMITS = {
   maxTitleChars: 200,
@@ -103,6 +111,11 @@ export const INBOX_LIMITS = {
   retainResolvedMs: 7 * 24 * 60 * 60 * 1000,
   /** A hook item this soon after a fallback item for the same session supersedes it. */
   fallbackSupersedeMs: 2000,
+  /** A Dismiss or Review from the dashboard can be undone for this long (server clock). */
+  undoMs: 8000,
+  /** A timed snooze: at least a minute, at most a week. */
+  minSnoozeMinutes: 1,
+  maxSnoozeMinutes: 7 * 24 * 60,
 } as const;
 
 export const LOCAL_OWNER = 'local-owner';
@@ -120,6 +133,43 @@ export function isOpen(item: InboxItem): boolean {
   return item.resolution === undefined;
 }
 
+/** An open item the person snoozed, and whose snooze hasn't ended. */
+export function isSnoozed(item: Pick<InboxItem, 'snooze' | 'resolution'>, now: number): boolean {
+  if (item.resolution !== undefined || item.snooze === undefined) return false;
+  return 'nextTurn' in item.snooze || Date.parse(item.snooze.until) > now;
+}
+
+/** Kinds whose open item makes a session need the person. */
+export function isWaitKind(kind: InboxKind): boolean {
+  return kind === 'permission' || kind === 'question' || kind === 'decide' || kind === 'connector-write';
+}
+
+/**
+ * The top bar's "N need you": sessions with an open item that needs the person and isn't snoozed, hidden
+ * sessions included. A session whose only waits are snoozed still shows Needs you in the sidebar (the agent still
+ * waits), but leaves the count; `snoozed` counts the snoozed items, shown as "N snoozed" in the inbox.
+ */
+export function needsYou(
+  sessions: readonly { id: string; hidden: boolean }[],
+  inbox: readonly Pick<InboxItem, 'sessionId' | 'kind' | 'snooze' | 'resolution'>[],
+  now: number,
+): { count: number; hidden: number; snoozed: number } {
+  const waiting = new Set<string>();
+  let snoozed = 0;
+  for (const item of inbox) {
+    if (item.resolution !== undefined) continue;
+    if (isSnoozed(item, now)) snoozed++;
+    else if (isWaitKind(item.kind)) waiting.add(item.sessionId);
+  }
+  const listed = sessions.filter((s) => waiting.has(s.id));
+  return { count: listed.length, hidden: listed.filter((s) => s.hidden).length, snoozed };
+}
+
+export function needsYouText(n: { count: number; hidden: number }): string {
+  const main = `${n.count} ${n.count === 1 ? 'needs' : 'need'} you`;
+  return n.hidden > 0 ? `${main} (${n.hidden} hidden)` : main;
+}
+
 /**
  * Summary state for the sidebar, in priority order: open permission/question → needs-you, open review → review,
  * then the lifecycle state (an open error item counts as `error`).
@@ -129,7 +179,7 @@ export function deriveSessionAttention(items: readonly InboxItem[], lifecycle: L
   let error = false;
   for (const item of items) {
     if (!isOpen(item)) continue;
-    if (item.kind === 'permission' || item.kind === 'question' || item.kind === 'decide' || item.kind === 'connector-write') return 'needs-you';
+    if (isWaitKind(item.kind)) return 'needs-you';
     if (item.kind === 'review') review = true;
     if (item.kind === 'error' && item.earlierRun !== true) error = true;
   }
@@ -323,6 +373,15 @@ export function applySignal(
     created.push(item);
   };
 
+  // A snooze "until the next turn" ends when a turn starts or ends: what is still open shows again.
+  if (signal.type === 'prompt-submitted' || signal.type === 'turn-finished') {
+    items.forEach((item, i) => {
+      if (isOpen(item) && item.snooze !== undefined && 'nextTurn' in item.snooze) {
+        const { snooze: _ended, ...rest } = item;
+        update(i, rest);
+      }
+    });
+  }
   switch (signal.type) {
     case 'session-started':
       lifecycle = 'idle';
@@ -487,6 +546,72 @@ export function resolveItem(
   return { ok: true, result: { state: { lifecycle: state.lifecycle, items }, created: [], updated: [next], removed: [] } };
 }
 
+/** `POST /api/inbox/:id/snooze`: `{minutes}` (1 to a week), `{nextTurn: true}`, or `{off: true}`. */
+export type SnoozeRequest = { minutes: number } | { nextTurn: true } | { off: true };
+
+export function parseSnoozeRequest(body: unknown): SnoozeRequest | undefined {
+  if (!isRecord(body)) return undefined;
+  const keys = Object.keys(body);
+  if (keys.length !== 1) return undefined;
+  if (keys[0] === 'nextTurn' && body.nextTurn === true) return { nextTurn: true };
+  if (keys[0] === 'off' && body.off === true) return { off: true };
+  const minutes = body.minutes;
+  if (keys[0] === 'minutes' && typeof minutes === 'number' && Number.isInteger(minutes) && minutes >= INBOX_LIMITS.minSnoozeMinutes && minutes <= INBOX_LIMITS.maxSnoozeMinutes) return { minutes };
+  return undefined;
+}
+
+export type SnoozeError = 'not_found' | 'already_resolved' | 'not_snoozable';
+
+/** Snoozes an open inbox item (a wait or an error), or ends its snooze. Review items have their own list. */
+export function snoozeItem(
+  state: SessionInboxState,
+  itemId: string,
+  request: SnoozeRequest,
+  now: number,
+): { ok: true; result: TransitionResult } | { ok: false; error: SnoozeError } {
+  const index = state.items.findIndex((i) => i.id === itemId);
+  if (index < 0) return { ok: false, error: 'not_found' };
+  const item = state.items[index]!;
+  if (!isOpen(item)) return { ok: false, error: 'already_resolved' };
+  if (item.kind === 'review' || !V01_INBOX_KINDS.includes(item.kind)) return { ok: false, error: 'not_snoozable' };
+  const { snooze: _previous, ...rest } = item;
+  const next: InboxItem =
+    'off' in request ? rest : { ...rest, snooze: 'nextTurn' in request ? { nextTurn: true } : { until: iso(now + request.minutes * 60_000) } };
+  const items = state.items.slice();
+  items[index] = next;
+  return { ok: true, result: { state: { lifecycle: state.lifecycle, items }, created: [], updated: [next], removed: [] } };
+}
+
+export type ReopenError = 'not_found' | 'not_resolved' | 'not_undoable' | 'undo_expired' | 'replaced' | 'too_many';
+
+/**
+ * Undo of a Dismiss or Review from the dashboard (the undo toast): within `INBOX_LIMITS.undoMs` of it, by the
+ * server's clock, the item is open again as it was. Anything else that resolved it (the agent moved on, the
+ * terminal, a later run) can't be undone, and neither can a review item a newer finished turn replaced.
+ */
+export function reopenItem(
+  state: SessionInboxState,
+  itemId: string,
+  principal: string,
+  now: number,
+): { ok: true; result: TransitionResult } | { ok: false; error: ReopenError } {
+  const index = state.items.findIndex((i) => i.id === itemId);
+  if (index < 0) return { ok: false, error: 'not_found' };
+  const item = state.items[index]!;
+  const r = item.resolution;
+  if (r === undefined) return { ok: false, error: 'not_resolved' };
+  if (r.resolvedBy.via !== 'desktop' || r.resolvedBy.principal !== principal || (r.outcome !== 'dismissed' && r.outcome !== 'acknowledged')) return { ok: false, error: 'not_undoable' };
+  const age = now - Date.parse(r.at);
+  if (!(age >= 0 && age <= INBOX_LIMITS.undoMs)) return { ok: false, error: 'undo_expired' };
+  const open = state.items.filter(isOpen);
+  if (item.kind === 'review' && item.notice !== true && open.some((i) => i.kind === 'review' && i.notice !== true)) return { ok: false, error: 'replaced' };
+  if (open.length >= INBOX_LIMITS.maxOpenPerSession) return { ok: false, error: 'too_many' };
+  const { resolution: _undone, ...next } = item;
+  const items = state.items.slice();
+  items[index] = next;
+  return { ok: true, result: { state: { lifecycle: state.lifecycle, items }, created: [], updated: [next], removed: [] } };
+}
+
 /** Drops items resolved more than seven days ago. Open items are always kept. */
 export function pruneResolved(items: readonly InboxItem[], now: number): InboxItem[] {
   return items.filter((item) => item.resolution === undefined || now - Date.parse(item.resolution.at) <= INBOX_LIMITS.retainResolvedMs);
@@ -543,6 +668,10 @@ export function sanitizeInboxItem(raw: unknown): InboxItem | undefined {
   if (raw.earlierRun === true) item.earlierRun = true;
   if (raw.fromHangar === true) item.fromHangar = true;
   if (raw.notice === true) item.notice = true;
+  if (isRecord(raw.snooze)) {
+    if (raw.snooze.nextTurn === true) item.snooze = { nextTurn: true };
+    else if (isIsoTime(raw.snooze.until)) item.snooze = { until: raw.snooze.until };
+  }
   if (raw.resolution !== undefined) {
     const r = raw.resolution;
     if (!isRecord(r) || !isOneOf(RESOLUTION_OUTCOMES, r.outcome) || !isIsoTime(r.at) || !isRecord(r.resolvedBy)) return undefined;
