@@ -39,6 +39,7 @@ import type { UsageManager } from './usage.ts';
 import { accountKey } from '../protocol/usage.ts';
 import type { HookIngress } from '../protocol/events.ts';
 import type { AttentionSignal } from '../protocol/inbox.ts';
+import { ToolCalls } from './tool-calls.ts';
 import { CURRENT_HOST_MAJOR, HostUnavailableError, recordRef, type ConnectedHost, type HostLink } from './hosts.ts';
 
 /** An adapter's signal as the inbox gets it: never marked as Hangar's own. */
@@ -219,6 +220,8 @@ export class SessionManager {
   readonly #o: SessionManagerOptions;
   readonly #records = new Map<string, SessionRecord>();
   readonly #live = new Map<string, Live>();
+  /** Tool calls still open per running session, in memory only, for permission previews (tool-calls.ts). */
+  readonly #toolCalls = new ToolCalls();
   /** hostId → session id, for the sessions the current host runs. */
   readonly #byHostId = new Map<string, string>();
   /**
@@ -422,6 +425,7 @@ export class SessionManager {
     } catch (error) {
       rmSync(path.join(this.#o.paths.state, 'sessions', record.id), { recursive: true, force: true });
       this.#o.hookTokens.revoke(record.id);
+      this.#toolCalls.forget(record.id);
       throw error;
     }
     if (request.newGroup !== undefined) {
@@ -590,7 +594,9 @@ export class SessionManager {
     this.#readUsage(record, adapter);
     // Only Hangar's own items are marked as Hangar's: an adapter's signal never carries the mark.
     // A usage warning is Hangar's alone (section 6.13): one from an adapter is dropped.
-    this.#o.inbox.apply(id, result.signals.filter((signal) => signal.type !== 'usage-warning').map(withoutHangarMark));
+    const signals = result.signals.filter((signal) => signal.type !== 'usage-warning').map(withoutHangarMark);
+    // A permission right after the one tool call still open is that call's: its preview (section 6.3).
+    this.#o.inbox.apply(id, this.#toolCalls.track(id, record.cwd, signals, result.toolCall));
     this.#checkCap(record, adapter);
     return true;
   }
@@ -777,6 +783,7 @@ export class SessionManager {
     if (record.hostTarget !== undefined) this.#byHostId.delete(record.hostTarget.hostId);
     this.#o.inbox.removeSession(id);
     this.#o.hookTokens.revoke(id);
+    this.#toolCalls.forget(id);
     await this.#dropFiles(id);
     this.#persistSessions();
     this.#o.events.publish('session.removed', { id });
@@ -881,6 +888,7 @@ export class SessionManager {
     record.status = stopRequested || (exitCode === 0 && signalName === undefined) ? 'exited' : 'crashed';
     record.exit = { code: exitCode, ...(signalName !== undefined && { signal: signalName }), ...(stopRequested && { stoppedByHangar: true as const }) };
     this.#o.hookTokens.revoke(record.id);
+    this.#toolCalls.forget(record.id);
     delete record.hooksSilent;
     const live = this.#live.get(record.id);
     this.#live.delete(record.id);
@@ -1104,6 +1112,7 @@ export class SessionManager {
       this.#o.events.publish('session.removed', { id: record.id });
       this.#o.inbox.removeSession(record.id);
       this.#o.hookTokens.revoke(record.id);
+      this.#toolCalls.forget(record.id);
       await this.#dropFiles(record.id);
     }
     if (fitted.evicted.length > 0) this.#o.log(`forgot ${fitted.evicted.length} old ended session(s) to keep sessions.json within ${describeLimit(fitted.over)}`);

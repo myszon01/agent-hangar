@@ -44,6 +44,27 @@ export interface RiskRequest {
   category?: 'connector-write';
 }
 
+/**
+ * The "Why:" line of an item: the classifier's reason, in words, never text from the agent (section 6.10).
+ * `structured` says whether the classifier saw the tool call (a `PreToolUse` preview) or only a notification.
+ */
+export function riskReason(tier: RiskTier, structured: boolean): string {
+  switch (tier) {
+    case 'read-only':
+      return 'it only reads.';
+    case 'writes-local':
+      return "it writes inside the session's folder.";
+    case 'touches-remote':
+      return 'it reaches the network or another machine.';
+    case 'destructive':
+      return 'it deletes files or rewrites history.';
+    case 'unknown':
+      return structured
+        ? "Hangar can't tell what it does, so it is ranked as the riskiest kind."
+        : "only the agent's notification reached Hangar, with no command, so it can't tell what it does and ranks it as the riskiest kind.";
+  }
+}
+
 export const RISK_LIMITS = { maxCommandChars: 4096, maxPaths: 64 } as const;
 
 const READ_TOOLS = new Set(['read', 'glob', 'grep', 'ls', 'list', 'view', 'search', 'todoread', 'todowrite']);

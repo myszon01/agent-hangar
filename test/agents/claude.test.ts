@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { LaunchRefusedError } from '../../src/agents/adapter.ts';
-import { CLAUDE_HOOKS, claudeAdapter, claudeHookCommand, claudeSettings, parseClaudeHook, resolveNpmShim } from '../../src/agents/claude.ts';
+import { CLAUDE_HOOKS, claudeAdapter, claudeHookCommand, claudeSettings, claudeToolCall, parseClaudeHook, resolveNpmShim } from '../../src/agents/claude.ts';
 import { firstUnsafeBatchArgument, isUuid, posixQuote } from '../../src/protocol/argv.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'ah-claude-'));
@@ -38,10 +38,13 @@ describe('the POSIX hook encoder', () => {
 describe('Claude settings and launch', () => {
   it('adds a hook per event, with the permission and idle matchers', () => {
     const settings = claudeSettings(['/n', '/notify.js'], 'linux') as { hooks: Record<string, { matcher?: string; hooks: { type: string; command: string }[] }[]> };
-    assert.deepEqual(Object.keys(settings.hooks).sort(), ['Notification', 'SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit']);
+    assert.deepEqual(Object.keys(settings.hooks).sort(), ['Notification', 'PostToolUse', 'PreToolUse', 'SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit']);
+    // Every tool call, so no matcher.
+    assert.equal(settings.hooks['PreToolUse']![0]!.matcher, undefined);
+    assert.equal(settings.hooks['PreToolUse']![0]!.hooks[0]!.command, `'/n' '/notify.js' 'claude:tool-start'`);
     assert.deepEqual(settings.hooks['Notification']!.map((h) => h.matcher), ['permission_prompt', 'idle_prompt']);
     assert.equal(settings.hooks['Stop']![0]!.hooks[0]!.command, `'/n' '/notify.js' 'claude:stop'`);
-    assert.equal(CLAUDE_HOOKS.length, 6);
+    assert.equal(CLAUDE_HOOKS.length, 8);
   });
 
   it('builds an argument array with --settings, and --resume=<uuid> only for a valid UUID', () => {
@@ -80,6 +83,37 @@ describe('Claude settings and launch', () => {
     mkdirSync(percent);
     assert.throws(() => adapter.buildLaunch({ ...base, sessionDir: percent, install: cmd }), LaunchRefusedError);
     assert.equal(firstUnsafeBatchArgument(['ok', 'a!b']), 'a!b');
+  });
+});
+
+describe('Claude tool calls (PreToolUse / PostToolUse)', () => {
+  it('reads only the tool, the command or file, the folder and the ID', () => {
+    const payload = {
+      session_id: UUID,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Bash',
+      tool_use_id: 'toolu_01ABC',
+      cwd: '/work/repo',
+      transcript_path: '/home/me/.claude/projects/x.jsonl',
+      tool_input: { command: 'git push\nnpm test', description: 'Push it', timeout: 5 },
+    };
+    const result = parseClaudeHook('tool-start', payload);
+    assert.deepEqual(result.toolCall, { agentRequestId: 'toolu_01ABC', tool: 'Bash', cwd: '/work/repo', command: 'git push\nnpm test' });
+    assert.deepEqual(result.signals, [{ type: 'tool-started', agentRequestId: 'toolu_01ABC' }]);
+    // A file tool: the path, never the new contents.
+    const write = claudeToolCall({ tool_name: 'Write', tool_use_id: 't2', tool_input: { file_path: '/work/repo/a.txt', content: 'secret contents' } });
+    assert.deepEqual(write, { agentRequestId: 't2', tool: 'Write', path: '/work/repo/a.txt' });
+    assert.ok(!JSON.stringify(write).includes('secret'));
+    assert.deepEqual(parseClaudeHook('tool-end', { tool_use_id: 'toolu_01ABC', tool_response: { stdout: 'x' } }).signals, [{ type: 'tool-finished', agentRequestId: 'toolu_01ABC' }]);
+  });
+
+  it('marks a cut or cleaned field inexact, and gives an empty call for an unreadable payload', () => {
+    assert.deepEqual(claudeToolCall(null), {});
+    assert.deepEqual(parseClaudeHook('tool-start', null).signals, [{ type: 'tool-started' }]);
+    assert.equal(claudeToolCall({ tool_name: 'Bash', tool_input: { command: 'x'.repeat(5000) } }).inexact, true);
+    assert.equal(claudeToolCall({ tool_name: 'Bash', tool_input: { command: 'echo \u001b[2Jhi' } }).inexact, true);
+    // A relative or odd cwd, or an ID with other characters, is left out.
+    assert.deepEqual(claudeToolCall({ tool_name: 'Read', cwd: 'relative', tool_use_id: 'a b' }), { tool: 'Read' });
   });
 });
 

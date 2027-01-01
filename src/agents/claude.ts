@@ -9,7 +9,7 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { isUuid, posixQuote } from '../protocol/argv.ts';
-import type { AttentionSignal } from '../protocol/inbox.ts';
+import type { AttentionSignal, ToolCall } from '../protocol/inbox.ts';
 import { cleanText, isRecord } from '../protocol/json.ts';
 import { readUserStatusLine, type UserStatusLine } from './claude-statusline.ts';
 import { detectAgent, refuseUnsafeBatch } from './shim.ts';
@@ -24,6 +24,10 @@ export const CLAUDE_SETTINGS_FILE = 'claude-settings.json';
 export const CLAUDE_HOOKS = [
   { hook: 'SessionStart', event: 'session-start' },
   { hook: 'UserPromptSubmit', event: 'prompt' },
+  // Every tool call, read-only: the call's tool, command or file give a permission item that follows its preview.
+  // The hook never decides (notify never exits 2 or prints), so the agent's own permission prompt is unchanged.
+  { hook: 'PreToolUse', event: 'tool-start' },
+  { hook: 'PostToolUse', event: 'tool-end' },
   { hook: 'Notification', matcher: 'permission_prompt', event: 'permission' },
   { hook: 'Notification', matcher: 'idle_prompt', event: 'idle' },
   { hook: 'Stop', event: 'stop' },
@@ -31,6 +35,46 @@ export const CLAUDE_HOOKS = [
 ] as const;
 
 const MAX_MESSAGE_CHARS = 300;
+const MAX_TOOL_CHARS = 64;
+const MAX_COMMAND_CHARS = 4096;
+const MAX_PATH_CHARS = 4096;
+const REQUEST_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+/** `tool_use_id`, if it is a plain ID. */
+function toolUseId(payload: unknown): string | undefined {
+  return isRecord(payload) && typeof payload.tool_use_id === 'string' && REQUEST_ID.test(payload.tool_use_id) ? payload.tool_use_id : undefined;
+}
+
+/**
+ * The tool call of a `PreToolUse` payload: only `tool_use_id`, `tool_name`, `cwd` and, from `tool_input`, the
+ * shell `command` or the file (`file_path`, `notebook_path`). Nothing else of the input (a file's new contents, an
+ * edit's text) is read. A field cut or changed by cleaning makes the call `inexact`. An unreadable payload (too big
+ * for notify, say) still gives a call, with nothing in it: the coordinator then knows a call it can't name is open.
+ */
+export function claudeToolCall(payload: unknown): ToolCall {
+  const call: ToolCall = {};
+  const id = toolUseId(payload);
+  if (id !== undefined) call.agentRequestId = id;
+  if (!isRecord(payload)) return call;
+  const field = (value: unknown, max: number, multiline = false): string | undefined => {
+    if (typeof value !== 'string' || value === '') return undefined;
+    const cleaned = cleanText(value, max, { multiline });
+    if (cleaned !== value) call.inexact = true;
+    return cleaned === '' ? undefined : cleaned;
+  };
+  const tool = field(payload.tool_name, MAX_TOOL_CHARS);
+  if (tool !== undefined) call.tool = tool;
+  const cwd = field(payload.cwd, MAX_PATH_CHARS);
+  if (cwd !== undefined && path.isAbsolute(cwd)) call.cwd = cwd;
+  const input = payload.tool_input;
+  if (isRecord(input)) {
+    const command = field(input.command, MAX_COMMAND_CHARS, true);
+    if (command !== undefined) call.command = command;
+    const file = field(input.file_path ?? input.notebook_path, MAX_PATH_CHARS);
+    if (file !== undefined) call.path = file;
+  }
+  return call;
+}
 
 /** The hook command string Claude Code runs (through a POSIX shell, Git Bash on Windows). */
 export function claudeHookCommand(notifyCommand: readonly string[], event: string, platform: NodeJS.Platform = process.platform): string {
@@ -89,7 +133,10 @@ function boundedMessage(payload: unknown): string | undefined {
   return text === '' ? undefined : text;
 }
 
-/** Interprets a Claude Code hook. Only `session_id` (a UUID) and the notification `message` are read. */
+/**
+ * Interprets a Claude Code hook. Only `session_id` (a UUID), the notification `message` and, for tool hooks, what
+ * claudeToolCall reads are read.
+ */
 export function parseClaudeHook(event: string, payload: unknown): HookResult {
   const signals: AttentionSignal[] = [];
   const result: HookResult = { signals };
@@ -103,6 +150,17 @@ export function parseClaudeHook(event: string, payload: unknown): HookResult {
     case 'prompt':
       signals.push({ type: 'prompt-submitted' });
       break;
+    case 'tool-start': {
+      const call = claudeToolCall(payload);
+      result.toolCall = call;
+      signals.push({ type: 'tool-started', ...(call.agentRequestId !== undefined && { agentRequestId: call.agentRequestId }) });
+      break;
+    }
+    case 'tool-end': {
+      const id = toolUseId(payload);
+      signals.push({ type: 'tool-finished', ...(id !== undefined && { agentRequestId: id }) });
+      break;
+    }
     case 'permission':
       signals.push({ type: 'permission', title: message ?? 'Claude Code needs your permission', ...(message !== undefined && { detail: { text: message } }) });
       break;

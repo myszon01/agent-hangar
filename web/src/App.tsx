@@ -9,6 +9,7 @@ import { CAP_NOTE, SPEND_CAP_LIMITS, capEndedText, capResumeMinimum, capText, fo
 import { nextLaunchToken } from './launch-token.ts';
 import type { InboxItem } from '../../src/protocol/inbox.ts';
 import type { AgentInfo } from '../../src/protocol/api.ts';
+import { riskReason } from '../../src/protocol/risk.ts';
 import { MODEL_RULE, isAgentKind, isModelName, needsYou, needsYouText, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
@@ -495,6 +496,7 @@ function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView
                 {item.detail.truncated === true && '…'}
               </span>
             )}
+            {item.kind === 'permission' && <ToolPreview item={item} />}
             <span className="item-session">{props.sessions.get(item.sessionId)?.name ?? 'removed session'}</span>
           </button>
           <button type="button" onClick={() => props.onResolve(item)}>
@@ -503,6 +505,45 @@ function ItemList(props: { items: InboxItem[]; sessions: Map<string, SessionView
         </li>
       ))}
     </ul>
+  );
+}
+
+const RISK_LABEL: Record<InboxItem['risk'], string> = {
+  'read-only': 'Read-only',
+  'writes-local': 'Writes locally',
+  'touches-remote': 'Touches a remote',
+  destructive: 'Destructive',
+  unknown: 'Unknown risk',
+};
+
+/**
+ * A permission item's preview (from the tool call before it, section 6.3): the command or file, where, and why
+ * it is ranked as it is, from the classifier only. Read-only: the person answers in the terminal.
+ */
+function ToolPreview(props: { item: InboxItem }) {
+  const { detail, risk } = props.item;
+  const structured = detail?.tool !== undefined;
+  return (
+    <>
+      {detail?.command !== undefined && (
+        <code className="item-command">
+          {detail.command}
+          {detail.truncated === true && '…'}
+        </code>
+      )}
+      {detail?.truncated === true && detail.command !== undefined && <span className="item-detail warn">Cut short: see the whole command in the terminal before you answer.</span>}
+      {structured && (
+        <span className="item-context">
+          {detail.tool}
+          {detail.path !== undefined && <> · {detail.path}</>}
+          {detail.cwd !== undefined && <> · in {detail.cwd}</>}
+        </span>
+      )}
+      <span className={`item-why risk-${risk}`}>
+        <span className="item-detail-label">Why: </span>
+        {RISK_LABEL[risk]}: {riskReason(risk, structured)}
+      </span>
+    </>
   );
 }
 

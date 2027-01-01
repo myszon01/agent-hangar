@@ -25,6 +25,8 @@ export interface InboxDetail {
   command?: string;
   cwd?: string;
   tool?: string;
+  /** The file a file tool (Edit, Write, …) is about to change, as reported. */
+  path?: string;
   text?: string;
   /**
    * Set when any field was cut to a length limit. A UI must say so, and an approval flow must never present a
@@ -33,7 +35,7 @@ export interface InboxDetail {
   truncated?: true;
 }
 
-const DETAIL_TEXT_KEYS = ['command', 'cwd', 'tool', 'text'] as const;
+const DETAIL_TEXT_KEYS = ['command', 'cwd', 'tool', 'path', 'text'] as const;
 
 /** Cuts each detail field to `max` characters, setting `truncated` if anything was cut. */
 /** An item a hook raised because the agent waits for the person. */
@@ -147,6 +149,23 @@ export interface ItemSignalFields {
   request?: RiskRequest;
 }
 
+/**
+ * A tool call the agent is about to make (Claude Code's `PreToolUse`), as its adapter read it, bounded. The
+ * coordinator keeps it in memory only, until the call ends or the turn does, to give a permission item that
+ * follows it a preview (section 6.3); it is never stored.
+ */
+export interface ToolCall {
+  agentRequestId?: string;
+  tool?: string;
+  command?: string;
+  /** The file a file tool is about to change. */
+  path?: string;
+  /** The agent's working directory for the call, absolute. */
+  cwd?: string;
+  /** A field was cut or had characters removed: the call can be shown, but its risk is `unknown`. */
+  inexact?: true;
+}
+
 export type AttentionSignal =
   | { type: 'session-started' }
   | { type: 'prompt-submitted' }
@@ -193,7 +212,8 @@ function cleanDetail(detail: InboxDetail | undefined): InboxDetail | undefined {
     const value = detail[key];
     if (typeof value !== 'string') continue;
     // Clean without a limit, then cut, so we know whether anything was lost.
-    const cleaned = key === 'text' ? cleanText(value, value.length, { multiline: true }).trim() : cleanText(value, value.length);
+    // A command keeps its line breaks, so a preview never joins two commands into one that looks different.
+    const cleaned = key === 'text' || key === 'command' ? cleanText(value, value.length, { multiline: true }).trim() : cleanText(value, value.length);
     if (cleaned.length > INBOX_LIMITS.maxDetailChars) cut = true;
     const text = cleaned.slice(0, INBOX_LIMITS.maxDetailChars);
     if (text !== '') out[key] = text;

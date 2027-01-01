@@ -364,6 +364,32 @@ code {
   font-weight: 400;
 }
 
+.item-command {
+  display: block;
+  margin: 4px 0;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 8em;
+  overflow: auto;
+}
+
+.item-context,
+.item-why {
+  display: block;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.item-why.risk-destructive,
+.item-why.risk-unknown {
+  font-weight: 600;
+}
+
 .item-detail-label {
   color: var(--muted);
 }

@@ -839,7 +839,7 @@ interface InboxItem {
       | 'connector-write' | 'decide';  // last two reserved: v0.2 MCP gateway, v0.3 plan board
   agentRequestId?: string;        // the agent's own ID for the request (e.g. Claude tool_use_id), when it gives one
   title: string;                  // bounded plain text
-  detail?: { command?: string; cwd?: string; tool?: string; text?: string };  // bounded, as reported
+  detail?: { command?: string; cwd?: string; tool?: string; path?: string; text?: string };  // bounded, as reported; a command keeps its line breaks
   risk: RiskTier;                 // from classifyRisk(); 'unknown' is treated as the highest tier (6.10)
   confidence: 'hook' | 'fallback'; // hook = from the agent's own event; fallback = bell/OSC
   createdAt: string;              // RFC 3339
@@ -932,6 +932,8 @@ the user's own settings, so their hooks keep running; ours are additive.
 |---|---|---|
 | `SessionStart` | `claude:session-start` | records `session_id` as the conversation reference; `idle` |
 | `UserPromptSubmit` | `claude:prompt` | `running` |
+| `PreToolUse` (every tool) | `claude:tool-start` | `running`; the call is kept in memory for a permission preview (below) |
+| `PostToolUse` (every tool) | `claude:tool-end` | `running`; the call's permission item, matched by `tool_use_id`, superseded |
 | `Notification` (matcher `permission_prompt`) | `claude:permission` | `permission` item |
 | `Notification` (matcher `idle_prompt`) | `claude:idle` | `question` item (idle after asking) |
 | `Stop` | `claude:stop` | `review` item; open permission/question items superseded |
@@ -940,6 +942,19 @@ the user's own settings, so their hooks keep running; ours are additive.
 Resume: `claude --resume=<session_id>` ([6.11](#611-conversation-references-are-untrusted)). The hook JSON on stdin
 carries `session_id`, `cwd` and `hook_event_name`; the adapter reads only those and the notification `message`
 (bounded). `session_id` must be a UUID, or it is ignored.
+
+**Permission previews** (step 8d). The `Notification` hook carries only a message, so the tool hooks say which
+call a permission is for. From `PreToolUse` the adapter reads `tool_use_id`, `tool_name`, `cwd` and, from
+`tool_input`, only the shell `command` or the file (`file_path`, `notebook_path`); never a file's new contents or
+an edit's text. The coordinator keeps the calls still open per session in memory only (`src/coordinator/tool-calls.ts`,
+at most 8), and drops them when they end, at a new prompt, at the end of the turn and when the session ends;
+nothing of them is stored except in the item they preview. A permission that follows while exactly one call is
+open gets its tool, command or file, folder and `tool_use_id` as `agentRequestId`, and its risk from the
+classifier, with paths resolved on disk first ([6.10](#610-risk-classifier)). With none or several open (parallel
+tool calls, a subagent's), or a call notify couldn't read (over 64 KiB), nothing is guessed: the item has only the
+message and `unknown` risk. A field cut or changed by cleaning shows, but its risk is `unknown`. Both hooks run
+`notify`, which never decides, prints or exits 2, so each tool call waits for one short `notify` run (at most
+750 ms, usually far less) and the agent's own permission prompt is unchanged.
 
 Model: `--model=<alias or ID>` (aliases such as `sonnet`, `opus`, `sonnet[1m]`); it works with `--resume` too.
 Spend: none from hooks, verified at 2.1.358 ([6.12](#612-spend-as-reported-by-the-agent)).
@@ -1849,9 +1864,9 @@ dashboard shows the session status once a session has ended. Viewing never accep
 
 | Mock element | Step |
 |---|---|
-| Top-bar "N need you" pill | 8 |
-| Command preview and context line on permission items. Needs the `PreToolUse` hook (the `Notification` hook has only a message), which also gives `agentRequestId` for matching ([6.1](#61-model)). | 8 (with the hook added to the Claude adapter then; it stays read-only, no decision) |
-| The "Why:" rationale on items | 8, from the risk classifier's reason ([6.10](#610-risk-classifier)); text from the agent itself is not shown as a reason |
+| Top-bar "N need you" pill | Done in 8d: sessions whose attention is Needs you, hidden ones included (the pill says how many are hidden); it opens the session of the oldest such item |
+| Command preview and context line on permission items. Needs the `PreToolUse` hook (the `Notification` hook has only a message), which also gives `agentRequestId` for matching ([6.1](#61-model)). | Done in 8d ([6.3](#63-claude-code)): `PreToolUse` and `PostToolUse`, read-only, no decision |
+| The "Why:" rationale on items | Done in 8d, on permission items: the classifier's tier and its reason in words (`riskReason`, [6.10](#610-risk-classifier)); text from the agent itself is never shown as a reason |
 | Inbox keymap (`]` next, `⏎` open, `d` dismiss, `Esc`) | 8 (accessibility pass) |
 | Undo toast after Dismiss / Review | 8 (the resolve route needs an undo window) |
 | `cols×rows` readout in the terminal header | Done in 8a |

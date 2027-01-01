@@ -3,7 +3,7 @@
  * only place that knows that agent's flags and hook format; the coordinator sees only this interface.
  */
 import type { SpendFigure } from '../protocol/spend.ts';
-import type { AttentionSignal } from '../protocol/inbox.ts';
+import type { AttentionSignal, ToolCall } from '../protocol/inbox.ts';
 import type { AgentKind, ConversationRef } from '../protocol/session.ts';
 import type { AccountProvider, UsageReport } from '../protocol/usage.ts';
 
@@ -52,6 +52,8 @@ export interface HookResult {
   spendUsd?: number;
   /** Account usage the event carried (Claude Code's status line), validated (protocol/usage.ts). */
   usage?: UsageReport;
+  /** A tool call the agent is about to make (Claude Code's `PreToolUse`): kept in memory for a permission preview. */
+  toolCall?: ToolCall;
 }
 
 /** The agent's sign-in as far as Hangar can tell without credentials (section 6.13). */

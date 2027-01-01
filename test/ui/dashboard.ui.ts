@@ -195,6 +195,19 @@ describe('dashboard (browser)', () => {
     assert.equal(await page.locator('.needs-you-pill').count(), 0, 'nothing needs you now');
     await inbox.getByRole('button', { name: 'Review' }).click();
     await inbox.getByText('No finished turns.').waitFor();
+
+    // A tool call, then the permission prompt: the item previews the call, with the classifier's reason (6.3, 6.10).
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.type('tool');
+    await page.keyboard.press('Enter');
+    await inbox.locator('.item-command', { hasText: 'git push origin main' }).waitFor();
+    await inbox.getByText('Why: Touches a remote: it reaches the network or another machine.').waitFor();
+    assert.match(await inbox.locator('.item-context').innerText(), /^Bash · in \//);
+    // The call ends (it was answered in the terminal): its item goes.
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.type('tool-done');
+    await page.keyboard.press('Enter');
+    await inbox.getByText('Nothing needs you.').waitFor();
     assert.match(await terminalText(page), /got permission[\s\S]*got stop/);
     if (process.env['AGENT_HANGAR_SCREENSHOT'] !== undefined) await page.screenshot({ path: process.env['AGENT_HANGAR_SCREENSHOT'] });
 
