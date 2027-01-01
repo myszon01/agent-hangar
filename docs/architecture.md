@@ -313,7 +313,7 @@ does not leak it.
 ### 4.2 Launch
 
 ```txt
-POST /api/sessions {kind, cwd, name?, groupId? | newGroup?, cols?, rows?}
+POST /api/sessions {kind, cwd, name?, groupId? | newGroup?, model?, spendCapUsd?, cols?, rows?}
  → validate (types, lengths, kind allowlist)
  → canonicalise cwd (realpath.native; must exist and be a directory)
  → adapter.detect(): resolve executable on PATH (PATHEXT on Windows), cache version
@@ -322,6 +322,24 @@ POST /api/sessions {kind, cwd, name?, groupId? | newGroup?, cols?, rows?}
  → registry.add + persist + SSE session.created
  → 201 {session: SessionView}
 ```
+
+**The git check** (`POST /api/git-check {cwd}`, `src/coordinator/git-check.ts`): as the person types a folder,
+the launcher says whether it has uncommitted work ("Git: 2 changed files and 1 untracked file not committed yet"),
+isn't a repository, or isn't there. It is a note, never a gate. It runs `git status --porcelain=v1 -z` in the
+canonical folder, read-only and without running anything the repository configures:
+- argument arrays, no shell; one 2 s deadline for both git commands, then they are killed (SIGKILL);
+- `GIT_OPTIONAL_LOCKS=0`, so status doesn't refresh or rewrite the index;
+- `-c core.fsmonitor=false` (otherwise a program the repository names);
+- every filter driver in the config git would read (`git config --get-regexp ^filter\.`, which runs nothing) gets
+  `-c filter.<name>.clean= -c filter.<name>.process= -c filter.<name>.required=false`, since status runs a
+  file's clean filter to compare it when its timestamp changed. A driver name that can't be passed back safely
+  (`=` or a control character in it) means no check ("status unknown");
+- `--ignore-submodules=all`, so no git runs in submodules; `--no-pager`; status runs no hooks, aliases,
+  textconv or external diff;
+- the coordinator's own `GIT_*` variables are dropped, so an inherited `GIT_DIR` or `GIT_CONFIG_*` doesn't apply.
+With filters switched off, a file whose stored form differs from its checkout (LFS, for example) can show as
+changed when only its timestamp moved. Tests (`test/coordinator/git-check.test.ts`) first show each trap firing
+under a plain `git status`, then not under the check.
 
 Errors are returned as `{error: {code, message}}` with an actionable message (`agent_not_found`,
 `cwd_not_found`, `unknown_group`, `too_many_sessions`, `host_unavailable`, `spawn_failed`), and nothing is
@@ -333,7 +351,11 @@ and what the adapter adds. Request bodies are parsed in `src/protocol/api.ts`.
 
 Wording follows the UX review:
 
-- **Hide**: dashboard-only; the session keeps running.
+- **Hide** (`PATCH {hidden: true}`): dashboard-only; the session keeps running and its inbox items still show.
+  The sidebar then offers "Show N hidden sessions", which lists them dimmed, each with **Show in sidebar**.
+
+Each session row's **⋯** menu has Rename…, Colour…, the group moves, Hide from sidebar (or Show in sidebar) and
+Close & remove…, which asks on its own page, "Keep it" first (a running session is stopped, then removed).
 - **Stop agent**: the coordinator asks the host to end the process tree (SIGHUP then SIGTERM then SIGKILL after
   timeouts on Unix; ConPTY close then process-tree kill on Windows). Metadata stays; the session is resumable if
   a conversation reference was reported.
@@ -481,7 +503,8 @@ the hook token instead. Every request must pass the `Host` check (L2). Dashboard
 | `POST /api/auth/exchange` | Exchanges a one-time launch code for a dashboard credential, consuming the code atomically ([5.6](#56-dashboard-authentication)) |
 | `GET /api/state` | Sessions, groups (with revision), session attention, open inbox and Ready-for-review items, settings, capabilities, `eventsSeq` |
 | `POST /api/sessions` | Launch |
-| `PATCH /api/sessions/:id` | Rename, colour, group move |
+| `PATCH /api/sessions/:id` | Rename, colour, group move, Hide (`hidden`) |
+| `POST /api/git-check` | The launcher's git note for a folder (`{git: {state: clean \| changes \| not_repo \| no_folder \| unknown, …}}`), [4.2](#42-launch) |
 | `POST /api/sessions/:id/stop` · `/resume` · `/restart` · `/attention/ack` | Lifecycle and attention actions; `/resume` and `/restart` return `{session, launchToken}` |
 | `GET /api/sessions/:id/log` | An ended session's full log as plain text (`{log: {text, bytes, fromStart, limitBytes} \| null}`), [4.3](#43-close-stop-resume) |
 | `DELETE /api/sessions/:id` | Close & remove |
@@ -1223,7 +1246,26 @@ an agent reports each run from zero), so sums and the step-8 cap comparison don'
 A run's spend never goes down: both sources are cumulative within a run, so a lower report (out of order, or
 forged) is ignored, as are negative, non-finite and implausible (over $1,000,000) values. The cap is a
 convenience against runaway sessions, not a security control: an agent or project can misreport it.
-Step 8 adds the launcher field, the spend on the session, and the inbox item when the cap is reached.
+
+**Shown** on the session's header (`spend` in the session view, `src/protocol/spend.ts`), always with the agent's
+name: "$1.25 as reported by pi". Each adapter says what its figure is (`spend.figure`): `reported` (OpenCode, pi);
+`estimate` for Claude Code, shown only, never capped, as "as reported by Claude Code: its estimate at API list
+prices, not what you are billed" (no hook carries it at the pinned version, so nothing shows today; the wording is
+ready for when one does); `none` for Codex, which is never shown in dollars: a figure in a Codex hook is dropped.
+
+**The cap** (`spendCapUsd` at launch, $0.01 to $10,000, kept to the cent): only for an agent whose adapter says
+`spend.cap` (OpenCode and pi). For Claude Code and Codex the launcher's field is disabled and gives the adapter's
+reason, and the API refuses one (`launch_refused`). The launcher says it "may overshoot by one turn" and is "a
+convenience, not a security control". Checked when spend arrives, at the end of a turn: once the spend counted
+against the cap reaches it, the coordinator stops the session (resumable, like a Stop) and the turn's review item
+is replaced by one saying "Stopped at its spend cap: $2.75 of $2.50, as reported by pi", which says it may have
+gone over by up to one turn.
+
+**The resume basis**: the cap counts spend since its basis (`spendCap.basisMicroUsd`), 0 at launch. A Resume (or
+Restart fresh) *after a stop at the cap* is the person allowing another cap's worth: the basis becomes the spend
+so far. Any other stop and resume keeps the basis, so stopping and resuming never refills the budget. Tested in
+`test/coordinator/sessions.test.ts` ("the spend cap"): $1 cap, stopped at $1.02; resumed, $0.50 is used; stopped
+by the person and resumed, still $0.50 used; $0.50 more reaches it again.
 
 ## 7. Reconnect and resync
 

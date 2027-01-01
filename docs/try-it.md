@@ -2,8 +2,8 @@
 
 This checklist is for trying the **step 7a** build: the dashboard with **Claude Code, Codex, OpenCode and pi**,
 their terminals, and the attention inbox. Section 4 walks through Claude Code; section 4b does the same for the
-other three; section 4c runs all four with stand-ins, without installing any agent. Project-group editing, the
-command palette, the spend cap, settings and `doctor` come in later steps. Anything below that doesn't work yet
+other three; section 4c runs all four with stand-ins, without installing any agent. The command palette,
+settings and `doctor` come in later steps. Anything below that doesn't work yet
 says so.
 
 Each section says what you should see, and what to do if you don't.
@@ -153,6 +153,12 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    - **⋯** › **Delete group…** on a group with sessions asks first; they go back to their folder's group and keep
      running;
    - in **New session**, **Group** puts the new session in a group, or makes a new one.
+   - a session's **⋯** menu: **Rename…** (Enter saves, Esc keeps the old name), **Colour…** (a stripe on its row),
+     **Hide from sidebar** (it keeps running; **Show 1 hidden session** at the bottom lists it dimmed, with
+     **Show in sidebar**), and **Close & remove…**, which asks first with **Keep it** as the first choice.
+   - in **New session**, type a folder: below it, a line says whether git has uncommitted work there ("Git: 1
+     untracked file not committed yet…"), that it isn't a repository, or that the folder isn't there. It only reads:
+     nothing the repository configures (hooks, filters, fsmonitor) runs.
 9. **Restart Hangar under a running session** (reconnect): start a new session, click its terminal and type a
    few characters. In the first terminal press Ctrl+C (or run `agent-hangar stop` in another). You should see:
    - the banner **Lost connection to Hangar**, and over the terminal **Reconnecting in 2s… Agents keep running.
@@ -228,11 +234,15 @@ different trial folder per agent if you like; the same one is fine.
 3. **Stop and resume**: **Stop**, then **Resume**: pi reopens the same session file. A session stopped before pi's
    first answer can't be resumed ("pi saved nothing yet"): pi writes its session file only after it answers.
 
-**Spend**: for OpenCode and pi, Hangar now records the spend they report for each session, in the session's
-entry in `sessions.json` (state folder, section 5) as `"spend"`. It isn't shown in the dashboard yet, and there
-is no cap yet: both come in step 8. The figure is in integer micro-dollars (`12500` is $0.0125). Claude Code and
-Codex don't report spend Hangar can read, so they have none; Codex doesn't report token counts to Hangar either
-(only to its own log files), so nothing is recorded for it.
+**Spend and the spend cap** (OpenCode and pi): the session's header shows what the agent reported, e.g.
+"Spend: $0.01 as reported by pi", updated at the end of each turn. In **New session**, **Spend cap in US dollars**
+takes e.g. `0.02`. After the turn that reaches it, the session stops by itself (you should see **Stopped at its
+spend cap of $0.02. Resume allows another $0.02.** in the header, and in **Ready for review** an item "Stopped at
+its spend cap: … as reported by pi" saying it may have gone over by up to one turn). **Resume** carries on with
+another $0.02; a **Stop** and **Resume** of your own doesn't refill it. The cap is a convenience, not a security
+control: the figure is the agent's own. For Claude Code and Codex the field is disabled and says why; Codex's
+spend is never shown in dollars. With the stand-ins (4c), each `stop` adds $0.0125, so a $0.02 cap stops the
+session at the second turn.
 
 ## 4c. Without the real agents: stand-ins
 
@@ -283,8 +293,9 @@ type.
    An `error` stays in the Inbox after **Resume**, as "Previous run: …", until you dismiss it; the resumed
    session itself shows **○ Idle**.
 
-   For OpenCode and pi, each `stop` adds $0.0125 to the session's `"spend"` in `sessions.json` (`"microUsd":
-   12500`), and the total carries on across **Resume**.
+   For OpenCode and pi, each `stop` adds $0.0125 to the spend in the session's header ("as reported by pi"), and
+   the total carries on across **Resume**. Start one with a spend cap of `0.02`: it stops by itself after the
+   second `stop` (section 4b, **Spend and the spend cap**).
 5. **Afterwards**: `agent-hangar stop`, close the terminal (the PATH change was for it only) and delete the
    stand-ins folder.
 
@@ -352,12 +363,12 @@ collect this for you, comes in step 10.)
 - A session launched with no dashboard tab open (from the API, or a tab closed right away) gets no answer to a
   terminal query other than DA1 until a tab is attached. An agent that waits at startup for its cursor position
   keeps waiting: opening its terminal later doesn't answer the query it already sent.
-- Spend is recorded for OpenCode and pi but not shown, and there is no spend cap yet (step 8). Claude Code and
-  Codex report no spend Hangar can read, and Codex no token counts.
+- The spend cap is checked when a turn ends, so it can go over by up to one turn. Claude Code and Codex report
+  no spend Hangar can read (so no cap for them), and Codex no token counts.
 - Codex, OpenCode and pi were checked against their sources at the versions in section 1 and tested with
   stand-ins, not yet with live logins; please report anything that differs.
 - You answer permission prompts in the terminal, not in the Inbox (deciding from Hangar is planned for v0.2).
-- Not yet: renaming sessions or moving them between groups in the UI, the command palette, settings and themes.
+- Not yet: the command palette, settings and themes.
 - After a session ends you see its last 64 KiB of output, and **Open full log** shows the last 256 KiB as plain
   text. If the session host itself stopped (a crash, or the computer restarted), the session shows as lost and its
   output is gone.

@@ -146,7 +146,7 @@ export function opencodeAdapter(options: { platform?: NodeJS.Platform } = {}): A
     label: 'OpenCode',
     startHook: true,
     noResumeReason: 'Nothing to resume: OpenCode hadn\'t started a session yet.',
-    spend: { reported: true, source: 'The cost OpenCode puts on each answer (from its model prices), added up when a turn ends.' },
+    spend: { figure: 'reported', cap: true, source: 'The cost OpenCode puts on each answer (from its model prices), added up when a turn ends.' },
     model: { placeholder: 'anthropic/claude-sonnet-4-5 (provider/model)', note: 'Passed as --model; empty uses your OpenCode default.', supported: true },
     async detect(env) {
       return detectAgent('opencode', env, platform);

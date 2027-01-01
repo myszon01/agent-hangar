@@ -46,6 +46,8 @@ import { parseResolveRequest } from '../protocol/inbox.ts';
 import { isInboxItemId } from '../protocol/ids.ts';
 import { FULL_LOG_BYTES, SessionError, type SessionManager } from './sessions.ts';
 import { SESSION_ERRORS, parseLaunchRequest, parseSessionPatch, sessionIdFromPath } from '../protocol/api.ts';
+import { parseGitCheckRequest } from '../protocol/git.ts';
+import { SPEND_CAP_LIMITS, parseSpendCapUsd } from '../protocol/spend.ts';
 import { revisionTag } from '../protocol/groups.ts';
 
 export const SERVER_LIMITS = {
@@ -321,13 +323,20 @@ export class CoordinatorServer {
       const sessions = this.#options.sessions;
       return sendJson(res, 200, { agents: sessions === undefined ? [] : await sessions.agents() });
     }
-    if (parts[2] !== 'sessions' && parts[2] !== 'groups') throw notFound();
-    if (parts.length > 6 || (parts[2] === 'groups' && parts.length !== 3)) throw notFound();
+    if (parts[2] !== 'sessions' && parts[2] !== 'groups' && parts[2] !== 'git-check') throw notFound();
+    if (parts.length > 6 || ((parts[2] === 'groups' || parts[2] === 'git-check') && parts.length !== 3)) throw notFound();
     this.#requireCredential(req);
     if (method !== 'GET') this.#requireOwnOrigin(req);
     const sessions = this.#options.sessions;
     if (sessions === undefined) throw new HttpError(503, 'host_unavailable', 'sessions are not available');
     try {
+      if (parts[2] === 'git-check') {
+        // The launcher's "git clean" note: read-only, nothing the repository configures runs (git-check.ts).
+        if (method !== 'POST') throw notFound();
+        const request = parseGitCheckRequest(await readJsonBody(req));
+        if (request === undefined) throw new HttpError(400, 'bad_request', 'expected {cwd}');
+        return sendJson(res, 200, { git: await sessions.gitCheck(request.cwd) });
+      }
       if (parts[2] === 'groups') {
         if (method === 'GET') return sendJson(res, 200, { groups: sessions.groups }, { ETag: revisionTag(sessions.groups) });
         if (method !== 'PUT') throw notFound();
@@ -345,7 +354,11 @@ export class CoordinatorServer {
         if (request === undefined) {
           const model = isRecord(body) ? body['model'] : undefined;
           if (model !== undefined && model !== '' && !isModelName(model)) throw new HttpError(400, 'bad_request', `Model: ${MODEL_RULE}`);
-          throw new HttpError(400, 'bad_request', 'expected {kind, cwd, name?, groupId? or newGroup?, model?, cols?, rows?}');
+          const cap = isRecord(body) ? body['spendCapUsd'] : undefined;
+          if (cap !== undefined && parseSpendCapUsd(cap) === undefined) {
+            throw new HttpError(400, 'bad_request', `Spend cap: a number of dollars from ${SPEND_CAP_LIMITS.minUsd} to ${SPEND_CAP_LIMITS.maxUsd}`);
+          }
+          throw new HttpError(400, 'bad_request', 'expected {kind, cwd, name?, groupId? or newGroup?, model?, spendCapUsd?, cols?, rows?}');
         }
         const launched = await sessions.launch(request);
         return sendJson(res, 201, { session: launched, launchToken: this.#launchTokens.issue(launched.id) });
@@ -370,7 +383,7 @@ export class CoordinatorServer {
         }
         if (method !== 'PATCH') throw notFound();
         const patch = parseSessionPatch(await readJsonBody(req));
-        if (patch === undefined) throw new HttpError(400, 'bad_request', 'expected one or more of {name, colour, groupId}');
+        if (patch === undefined) throw new HttpError(400, 'bad_request', 'expected one or more of {name, colour, groupId, hidden}');
         return sendJson(res, 200, { session: sessions.patch(id, patch) });
       }
       if (method !== 'POST' || (action !== 'stop' && action !== 'resume' && action !== 'restart' && action !== 'attention/ack')) throw notFound();

@@ -68,7 +68,7 @@ export function codexAdapter(options: { platform?: NodeJS.Platform } = {}): Agen
     label: 'Codex',
     startHook: false,
     noResumeReason: 'Nothing to resume: Codex hadn\'t finished a turn, and it reports its conversation only then.',
-    spend: { reported: false, source: 'Codex\'s notify reports no cost and no tokens (its token counts are only in its own log files), and Hangar doesn\'t estimate.' },
+    spend: { figure: 'none', cap: false, source: 'Codex\'s notify reports no cost and no tokens (its token counts are only in its own log files), and Hangar doesn\'t estimate.' },
     model: { placeholder: 'gpt-5-codex, or a model from codex debug models', note: 'Passed as --model; empty uses your Codex default.', supported: true },
     async detect(env) {
       return detectAgent('codex', env, platform);

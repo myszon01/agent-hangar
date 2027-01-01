@@ -100,11 +100,16 @@ export function sanitizeSessionRecord(raw: unknown): SessionRecord | undefined {
   if (isSessionColour(raw.colour)) record.colour = raw.colour;
   if (isSessionId(raw.recreatedFromId)) record.recreatedFromId = raw.recreatedFromId;
   if (raw.hooksSilent === true) record.hooksSilent = true;
+  if (raw.hidden === true) record.hidden = true;
   if (raw.startupQueriesPending === true) record.startupQueriesPending = true;
   if (isModelName(raw.model)) record.model = raw.model;
   const micro = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
   if (isRecord(raw.spend) && micro(raw.spend.microUsd) && micro(raw.spend.earlierRunsMicroUsd) && raw.spend.earlierRunsMicroUsd <= raw.spend.microUsd) {
     record.spend = { microUsd: raw.spend.microUsd, earlierRunsMicroUsd: raw.spend.earlierRunsMicroUsd };
+  }
+  const cap = raw.spendCap;
+  if (isRecord(cap) && micro(cap.microUsd) && cap.microUsd > 0 && micro(cap.basisMicroUsd)) {
+    record.spendCap = { microUsd: cap.microUsd, basisMicroUsd: cap.basisMicroUsd, ...(cap.reached === true && { reached: true as const }) };
   }
   const major = isRecord(raw.hostTarget) ? raw.hostTarget.hostMajor : undefined;
   if (isRecord(raw.hostTarget) && raw.hostTarget.backend === 'pty' && isHostId(raw.hostTarget.hostId) && typeof major === 'number' && Number.isInteger(major) && major >= 1 && major <= 99) {

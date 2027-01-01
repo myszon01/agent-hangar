@@ -2,6 +2,7 @@
  * The agent adapter interface (docs/architecture.md, section 2.4). Each agent's module in `src/agents/` is the
  * only place that knows that agent's flags and hook format; the coordinator sees only this interface.
  */
+import type { SpendFigure } from '../protocol/spend.ts';
 import type { AttentionSignal } from '../protocol/inbox.ts';
 import type { AgentKind, ConversationRef } from '../protocol/session.ts';
 
@@ -67,11 +68,13 @@ export interface ModelHint {
 
 /**
  * Where the agent reports spend, for the spend cap (maintainer decision 2026-12-31): always shown as "as reported by
- * <agent>", never estimated. `reported` false disables the cap's field, with `source` as the reason.
+ * <agent>", never estimated by Hangar. `figure` says what the number is (protocol/spend.ts); a spend from an agent
+ * whose figure is `none` is dropped. `cap` false disables the launcher's cap field, with `source` as the reason.
  */
 export interface SpendSource {
-  reported: boolean;
-  /** One sentence: where the figure comes from, or why there is none. */
+  figure: SpendFigure;
+  cap: boolean;
+  /** One sentence: where the figure comes from, or why there is none (and no cap). */
   source: string;
 }
 

@@ -85,6 +85,16 @@ describe('sessions.json', () => {
     for (const key of ['colour', 'groupId', 'conversationRef', 'hostTarget', 'exit', 'hookToken']) assert.ok(!(key in record), key);
   });
 
+  it('keeps a valid spend cap and the hidden flag; drops a malformed cap', () => {
+    const kept = sanitizeSessionRecord({ ...session, hidden: true, spendCap: { microUsd: 2_500_000, basisMicroUsd: 1_020_000, reached: true } });
+    assert.deepEqual(kept?.spendCap, { microUsd: 2_500_000, basisMicroUsd: 1_020_000, reached: true });
+    assert.equal(kept?.hidden, true);
+    for (const spendCap of [{ microUsd: 0, basisMicroUsd: 0 }, { microUsd: 1.5, basisMicroUsd: 0 }, { microUsd: 100, basisMicroUsd: -1 }, { microUsd: 100 }, 'lots']) {
+      assert.equal(sanitizeSessionRecord({ ...session, spendCap })?.spendCap, undefined, JSON.stringify(spendCap));
+    }
+    assert.equal(sanitizeSessionRecord({ ...session, hidden: 'yes' })?.hidden, undefined);
+  });
+
   it('accepts Windows and UNC cwd paths', () => {
     assert.ok(sanitizeSessionRecord({ ...session, cwd: 'C:\\work\\app' }));
     assert.ok(sanitizeSessionRecord({ ...session, cwd: '\\\\server\\share\\app' }));

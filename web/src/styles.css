@@ -757,3 +757,35 @@ button.danger,
     opacity: 1;
   }
 }
+
+.session-head .spend {
+  margin: 0.15rem 0 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+.session-head .spend .warn {
+  color: var(--amber-text);
+  background: var(--amber-bg);
+  padding: 0 0.25rem;
+}
+
+.session-row.hidden-row .session {
+  opacity: 0.6;
+  font-style: italic;
+}
+.show-hidden {
+  margin: 0.25rem 0.5rem;
+  font-size: 0.85rem;
+}
+
+/* A session's own colour: a stripe on its row, never the only signal (its name and status stay). */
+.session-row[class*=' colour-'] .session { border-left: 3px solid transparent; }
+.session-row.colour-slate .session { border-left-color: #64748b; }
+.session-row.colour-red .session { border-left-color: #dc2626; }
+.session-row.colour-orange .session { border-left-color: #ea580c; }
+.session-row.colour-yellow .session { border-left-color: #ca8a04; }
+.session-row.colour-green .session { border-left-color: #16a34a; }
+.session-row.colour-teal .session { border-left-color: #0d9488; }
+.session-row.colour-blue .session { border-left-color: #2563eb; }
+.session-row.colour-violet .session { border-left-color: #7c3aed; }
+.session-row.colour-pink .session { border-left-color: #db2777; }

@@ -1,0 +1,86 @@
+/**
+ * Spend as the agent reports it, and the spend cap (docs/architecture.md, section 6.12). Pure, shared with the
+ * dashboard. Hangar never estimates: every figure is the agent's own, labelled with the agent's name.
+ */
+
+/**
+ * What an agent's figure is: `reported` (the agent's own cost per answer, OpenCode and pi), `estimate` (the agent's
+ * own estimate at API list prices, not the bill: Claude Code's, shown only, never capped), `none` (Codex: never
+ * shown in dollars).
+ */
+export type SpendFigure = 'reported' | 'estimate' | 'none';
+
+export const SPEND_CAP_LIMITS = { minUsd: 0.01, maxUsd: 10_000 } as const;
+
+/** The spend on a session, for the browser; absent for an agent whose figure is `none` and until one arrives. */
+export interface SpendView {
+  microUsd: number;
+  figure: Exclude<SpendFigure, 'none'>;
+  /** The agent's name, for "as reported by <agent>". */
+  agent: string;
+}
+
+/** The cap on a session, for the browser. `usedMicroUsd` counts from the cap's basis (see capUsed). */
+export interface SpendCapView {
+  microUsd: number;
+  usedMicroUsd: number;
+  /** The session was stopped at it; a Resume allows another cap's worth. */
+  reached: boolean;
+}
+
+/**
+ * A cap as stored on the session. `basisMicroUsd` is the session's spend when this cap's budget began: 0 at
+ * launch, and the spend at the time of a Resume (or Restart fresh) after a stop at the cap. Any other stop and
+ * resume keeps the basis, so stopping and resuming doesn't refill the budget.
+ */
+export interface SpendCap {
+  microUsd: number;
+  basisMicroUsd: number;
+  reached?: true;
+}
+
+/** What counts against the cap: the spend since its basis. */
+export function capUsed(cap: SpendCap, spentMicroUsd: number): number {
+  return Math.max(0, spentMicroUsd - cap.basisMicroUsd);
+}
+
+export function capReached(cap: SpendCap, spentMicroUsd: number): boolean {
+  return capUsed(cap, spentMicroUsd) >= cap.microUsd;
+}
+
+/** A cap from the launcher, in dollars: a finite number within the limits, kept to the cent. */
+export function parseSpendCapUsd(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  if (value < SPEND_CAP_LIMITS.minUsd || value > SPEND_CAP_LIMITS.maxUsd) return undefined;
+  return Math.round(value * 100) * 10_000;
+}
+
+/** `$1.23`; under a cent shows as `<$0.01`, never as `$0.00` for spend that happened. */
+export function formatUsd(microUsd: number): string {
+  if (microUsd > 0 && microUsd < 10_000) return '<$0.01';
+  return `$${(Math.round(microUsd / 10_000) / 100).toFixed(2)}`;
+}
+
+export function spendText(spend: SpendView): string {
+  const amount = formatUsd(spend.microUsd);
+  return spend.figure === 'estimate'
+    ? `${amount} as reported by ${spend.agent}: its estimate at API list prices, not what you are billed`
+    : `${amount} as reported by ${spend.agent}`;
+}
+
+export function capText(cap: SpendCapView): string {
+  if (cap.reached) return `Stopped at its spend cap of ${formatUsd(cap.microUsd)}. Resume allows another ${formatUsd(cap.microUsd)}.`;
+  return `Spend cap ${formatUsd(cap.microUsd)}: ${formatUsd(cap.usedMicroUsd)} used`;
+}
+
+/** The inbox item when a session is stopped at its cap. */
+export function capStopTitle(cap: SpendCap, spentMicroUsd: number, agent: string): string {
+  return `Stopped at its spend cap: ${formatUsd(capUsed(cap, spentMicroUsd))} of ${formatUsd(cap.microUsd)}, as reported by ${agent}`;
+}
+
+export const CAP_STOP_TEXT =
+  'Spend is reported when a turn ends, so it may have gone over by up to one turn. Resume to carry on: that allows another cap\'s worth.';
+
+/** For the launcher: what the cap is and isn't. */
+export const CAP_NOTE =
+  'Stops the session once the agent reports this much (you can resume it). Spend is reported when a turn ends, so the cap may overshoot by one turn. A convenience, not a security control: the figure is the agent\'s own.';

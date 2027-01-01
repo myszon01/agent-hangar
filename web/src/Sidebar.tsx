@@ -27,7 +27,8 @@ import {
   type SidebarGroup,
 } from '../../src/protocol/groups.ts';
 import { makeId } from '../../src/protocol/ids.ts';
-import { SESSION_COLOURS, type SessionColour, type SessionView } from '../../src/protocol/session.ts';
+import { SESSION_COLOURS, SESSION_LIMITS, type SessionColour, type SessionView } from '../../src/protocol/session.ts';
+import { cleanLabel } from '../../src/protocol/json.ts';
 import { ApiError, api } from './api.ts';
 import { AGENT_TAG, groupSummaryForms, monogram, statusForms } from './group-labels.ts';
 
@@ -95,6 +96,46 @@ function Menu(props: { label: string; items: MenuItem[]; onClose: (refocus: bool
 }
 
 /** A group name field: the counter, and the reason a name can't be used, as the person types. */
+/** A session's name in its row: Enter or leaving the field saves it (as the group name field does), Esc keeps the old one. */
+function SessionNameField(props: { label: string; initial: string; onSave: (name: string) => void; onCancel: () => void }) {
+  const [value, setValue] = useState(props.initial);
+  const ref = useRef<HTMLInputElement>(null);
+  const done = useRef(false);
+  useEffect(() => {
+    ref.current?.focus();
+    ref.current?.select();
+  }, []);
+  const clean = cleanLabel(value, SESSION_LIMITS.maxNameChars);
+  const finish = (save: boolean) => {
+    if (done.current) return;
+    done.current = true;
+    if (save && clean !== undefined && clean !== props.initial) props.onSave(clean);
+    else props.onCancel();
+  };
+  return (
+    <div className="name-field">
+      <input
+        ref={ref}
+        aria-label={props.label}
+        value={value}
+        maxLength={SESSION_LIMITS.maxNameChars}
+        onChange={(e) => setValue(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            if (clean !== undefined) finish(true);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            finish(false);
+          }
+        }}
+        onBlur={() => finish(true)}
+      />
+    </div>
+  );
+}
+
 function NameField(props: { label: string; initial: string; draft?: string; model: GroupModel; exceptId?: string; onSave: (name: string) => void; onCancel: () => void }) {
   // `draft`: what the person typed before a save was refused because another window changed the groups.
   const [value, setValue] = useState(props.draft ?? props.initial);
@@ -217,7 +258,10 @@ export function Sidebar(props: {
   const { sidebar, model, sessions } = props;
   const [note, setNote] = useState<string | undefined>();
   const [announce, setAnnounce] = useState('');
-  const [menu, setMenu] = useState<{ for: string; page: 'main' | 'colour' } | undefined>();
+  const [menu, setMenu] = useState<{ for: string; page: 'main' | 'colour' | 'remove' } | undefined>();
+  // A session being renamed in its row, and whether hidden sessions are listed (dimmed) for now.
+  const [renamingSession, setRenamingSession] = useState<string | undefined>();
+  const [showHidden, setShowHidden] = useState(false);
   // `reopened` counts reopenings after a refusal, so each one is a fresh field (one that saved stays closed).
   const [renaming, setRenaming] = useState<{ id: string; draft?: string; reopened?: number } | undefined>();
   // A new group being named: from "+ New group", or from a session's "Move to → New group…" (then it moves there).
@@ -498,8 +542,51 @@ export function Sidebar(props: {
     ];
   };
 
+  /** A session change from its row menu: said once the list shows it, or the error in the note. */
+  const patchSession = async (s: SessionView, body: Record<string, unknown>, done: string): Promise<void> => {
+    try {
+      await api('PATCH', `/api/sessions/${s.id}`, body);
+      setNote(undefined);
+      await props.onChanged();
+      say(done);
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const removeSession = async (s: SessionView): Promise<void> => {
+    say(s.status === 'running' ? `Stopping and removing ${s.name}…` : `Removing ${s.name}…`);
+    try {
+      await api('DELETE', `/api/sessions/${s.id}`);
+      setNote(undefined);
+      await props.onChanged();
+      say(`Removed ${s.name}.`);
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const hiddenCount = [...sessions.values()].filter((s) => s.hidden).length;
+
   const sessionMenu = (s: SessionView): MenuItem[] => {
     const close = () => setMenu(undefined);
+    if (menu?.page === 'colour') {
+      return [
+        ...SESSION_COLOURS.map((c: SessionColour) => ({ label: `${c[0]!.toUpperCase()}${c.slice(1)}${s.colour === c ? ' ✓' : ''}`, onSelect: () => (close(), void patchSession(s, { colour: c }, `${s.name} is ${c} now.`)) })),
+        { label: `No colour${s.colour === null ? ' ✓' : ''}`, onSelect: () => (close(), void patchSession(s, { colour: null }, `${s.name} has no colour now.`)) },
+      ];
+    }
+    if (menu?.page === 'remove') {
+      // The confirmation, as the menu's own page: the first item is the safe one.
+      return [
+        { label: 'Keep it', onSelect: () => setMenu({ for: s.id, page: 'main' }) },
+        { label: s.status === 'running' ? `Stop and remove ${s.name}` : `Remove ${s.name}`, danger: true, onSelect: () => (close(), void removeSession(s)) },
+      ];
+    }
+    const actions: MenuItem[] = [
+      { label: 'Rename…', onSelect: () => (close(), setRenamingSession(s.id)) },
+      { label: 'Colour…', onSelect: () => setMenu({ for: s.id, page: 'colour' }) },
+    ];
     const targets: MenuItem[] = model.groups
       .filter((g) => g.id !== s.groupId)
       .map((g) => ({ label: `Move to ${g.name}`, onSelect: () => (close(), void moveSession(s.id, g.id)) }));
@@ -512,7 +599,14 @@ export function Sidebar(props: {
         else setCreating({ moving: s.id });
       },
     });
-    return targets;
+    return [
+      ...actions,
+      ...targets,
+      s.hidden
+        ? { label: 'Show in sidebar', onSelect: () => (close(), void patchSession(s, { hidden: false }, `${s.name} is shown in the sidebar again.`)) }
+        : { label: 'Hide from sidebar', onSelect: () => (close(), void patchSession(s, { hidden: true }, `${s.name} is hidden from the sidebar; it keeps running.`)) },
+      { label: 'Close & remove…', danger: true, onSelect: () => setMenu({ for: s.id, page: 'remove' }) },
+    ];
   };
 
   const canDrop = (group: SidebarGroup): boolean => {
@@ -572,7 +666,7 @@ export function Sidebar(props: {
       )}
       {props.children}
       {sidebar.map((group) => {
-        const members = group.sessionIds.map((id) => sessions.get(id)).filter((s): s is SessionView => s !== undefined);
+        const members = group.sessionIds.map((id) => sessions.get(id)).filter((s): s is SessionView => s !== undefined && (showHidden || !s.hidden));
         const custom = group.kind === 'custom';
         const menuOpen = menu?.for === group.id;
         return (
@@ -737,8 +831,28 @@ export function Sidebar(props: {
                 {members.length === 0 && custom && <li className="note empty">Drag a session here, or use its ⋯ menu.</li>}
                 {members.map((s) => {
                   const rowMenu = menu?.for === s.id;
+                  if (renamingSession === s.id) {
+                    return (
+                      <li key={s.id} className="session-row">
+                        <SessionNameField
+                          label={`Rename ${s.name}`}
+                          initial={s.name}
+                          onSave={(name) => {
+                            setRenamingSession(undefined);
+                            refocus.current = `[data-session="${CSS.escape(s.id)}"]`;
+                            void patchSession(s, { name }, `Renamed to ${name}.`);
+                          }}
+                          onCancel={() => {
+                            setRenamingSession(undefined);
+                            refocus.current = `[data-session="${CSS.escape(s.id)}"]`;
+                            setAnnounce('');
+                          }}
+                        />
+                      </li>
+                    );
+                  }
                   return (
-                    <li key={s.id} className="session-row">
+                    <li key={s.id} className={`session-row${s.hidden ? ' hidden-row' : ''}${s.colour !== null ? ` colour-${s.colour}` : ''}`}>
                       <button
                         type="button"
                         className={`session${s.id === props.selected ? ' selected' : ''}`}
@@ -758,6 +872,7 @@ export function Sidebar(props: {
                         onClick={() => props.onSelect(s.id)}
                       >
                         <span className={`session-name${[...s.name].length <= 8 ? ' short' : ''}`}>{s.name}</span>
+                        {s.hidden && <span className="visually-hidden">, hidden</span>}
                         <span className="agent-tag">{AGENT_TAG[s.kind]}</span>
                         <FitText className={`badge attention-${s.status === 'running' ? s.attention : s.status}`} forms={statusForms(props.statusText(s))} />
                       </button>
@@ -775,7 +890,8 @@ export function Sidebar(props: {
                         </button>
                         {rowMenu && (
                           <Menu
-                            label={`Actions for ${s.name}`}
+                            key={menu.page}
+                            label={menu.page === 'colour' ? `Colour for ${s.name}` : menu.page === 'remove' ? `Remove ${s.name}? Its inbox items go too` : `Actions for ${s.name}`}
                             items={sessionMenu(s)}
                             onClose={(back) => {
                               setMenu(undefined);
@@ -792,6 +908,11 @@ export function Sidebar(props: {
           </section>
         );
       })}
+      {hiddenCount > 0 && (
+        <button type="button" className="link show-hidden" aria-pressed={showHidden} onClick={() => setShowHidden(!showHidden)}>
+          {showHidden ? 'Stop showing hidden sessions' : `Show ${hiddenCount} hidden session${hiddenCount === 1 ? '' : 's'}`}
+        </button>
+      )}
       {creating !== undefined ? (
         <div className="new-group">
           <NameField

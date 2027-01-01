@@ -8,6 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -379,8 +380,10 @@ describe('dashboard (browser)', () => {
 
       // An open menu keeps its focus when the list re-renders (here: a session update arrives).
       await side.getByRole('button', { name: 'Actions for g-two' }).click();
-      await page.keyboard.press('ArrowDown');
-      await page.keyboard.press('ArrowDown');
+      // From the end: Close & remove…, Hide from sidebar, then the last move.
+      await page.keyboard.press('End');
+      await page.keyboard.press('ArrowUp');
+      await page.keyboard.press('ArrowUp');
       const focused = () => page.evaluate(() => document.activeElement?.textContent ?? '');
       const before = await focused();
       assert.equal(before, 'Move to new group…');
@@ -725,6 +728,97 @@ describe('dashboard (browser)', () => {
       await side.getByRole('region', { name: 'Launched', exact: true }).getByRole('button', { name: /^in-new/ }).waitFor();
       for (const v of coordinator.sessions.views().filter((s) => s.name === 'in-theirs' || s.name === 'in-new')) await coordinator.sessions.stop(v.id).catch(() => {});
       coordinator.sessions.putGroups(`"${coordinator.sessions.groups.revision}"`, { groups: [], collapsedBuckets: [] });
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('the launcher says whether git has uncommitted work and takes a spend cap; a row\'s ⋯ menu renames, colours, hides and removes', async () => {
+    const found = await findCoordinator(paths);
+    const link = await openDashboard(paths, found!, { print: true });
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      const { errors } = await watch(page);
+      await page.goto(link.codeUrl!);
+      const repo = realpathSync.native(mkdtempSync(path.join(root, 'repo-')));
+      const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { stdio: 'ignore' });
+      git('init', '-q');
+      writeFileSync(path.join(repo, 'new.txt'), 'x');
+
+      await page.getByRole('button', { name: 'New session' }).click();
+      const gitNote = page.locator('#git-note');
+      await page.getByLabel(/^Folder/).fill(repo);
+      await gitNote.filter({ hasText: 'Git: 1 untracked file not committed yet. The agent will work on top of them.' }).waitFor();
+      await page.getByLabel(/^Folder/).fill(path.join(repo, 'missing'));
+      await gitNote.filter({ hasText: 'does not exist' }).waitFor();
+      await page.getByLabel(/^Folder/).fill(work);
+      await gitNote.filter({ hasText: /^(Not a git repository: nothing to check\.|Git: )/ }).waitFor();
+
+      // The cap: checked at the field, and said what it is and isn't.
+      await page.getByText(/may overshoot by one turn\. A convenience, not a security control/).waitFor();
+      await page.getByLabel('Spend cap in US dollars (optional)').fill('lots');
+      await page.getByRole('alert').filter({ hasText: /^Spend cap: dollars and cents/ }).waitFor();
+      await page.getByLabel('Name (optional)').fill('capped');
+      await page.getByRole('button', { name: 'Start session' }).click();
+      assert.equal(coordinator.sessions.views().some((v) => v.name === 'capped'), false, 'nothing launched');
+      await page.getByLabel('Spend cap in US dollars (optional)').fill('2.50');
+      await page.getByRole('button', { name: 'Start session' }).click();
+      const head = page.locator('.session-head');
+      await head.getByText('Spend cap $2.50: $0.00 used').waitFor();
+      await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+      await page.locator('[data-testid="terminal"]').click();
+      await page.keyboard.type('spend 1.25');
+      await page.keyboard.press('Enter');
+      await head.getByText('Spend: $1.25 as reported by Claude Code').waitFor();
+      await head.getByText('Spend cap $2.50: $1.25 used').waitFor();
+      await page.keyboard.type('spend 2.75');
+      await page.keyboard.press('Enter');
+      await head.getByText('Stopped at its spend cap of $2.50. Resume allows another $2.50.').waitFor();
+      await page.getByRole('list').getByText('Stopped at its spend cap: $2.75 of $2.50, as reported by Claude Code').waitFor();
+      const id = coordinator.sessions.views().find((v) => v.name === 'capped')!.id;
+      await head.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'detached' });
+      assert.equal(coordinator.sessions.view(id).status, 'exited');
+
+      // The row's ⋯ menu.
+      const side = page.locator('.sidebar');
+      const menuButton = side.getByRole('button', { name: 'Actions for capped' });
+      await menuButton.click();
+      await side.getByRole('menuitem', { name: 'Rename…' }).click();
+      await side.getByLabel('Rename capped').fill('budget');
+      await page.keyboard.press('Enter');
+      await side.getByRole('button', { name: /^budget/ }).waitFor();
+      assert.equal(coordinator.sessions.view(id).name, 'budget');
+
+      await side.getByRole('button', { name: 'Actions for budget' }).click();
+      await side.getByRole('menuitem', { name: 'Colour…' }).click();
+      await side.getByRole('menu', { name: 'Colour for budget' }).getByRole('menuitem', { name: 'Teal' }).click();
+      await side.locator('.session-row.colour-teal').waitFor();
+      assert.equal(coordinator.sessions.view(id).colour, 'teal');
+
+      await side.getByRole('button', { name: 'Actions for budget' }).click();
+      await side.getByRole('menuitem', { name: 'Hide from sidebar' }).click();
+      await side.getByRole('button', { name: /^budget/ }).waitFor({ state: 'detached' });
+      assert.equal(coordinator.sessions.view(id).hidden, true);
+      await side.getByRole('button', { name: /^Show \d+ hidden sessions?$/ }).click();
+      await side.locator('.session-row.hidden-row [data-session]').filter({ hasText: 'budget, hidden' }).waitFor();
+      await side.getByRole('button', { name: 'Actions for budget' }).click();
+      await side.getByRole('menuitem', { name: 'Show in sidebar' }).click();
+      await side.locator('.session-row:not(.hidden-row) [data-session]').filter({ hasText: 'budget' }).waitFor();
+      assert.equal(coordinator.sessions.view(id).hidden, false);
+
+      // Close & remove asks first; Keep it is the first choice, and Esc goes back to the button.
+      await side.getByRole('button', { name: 'Actions for budget' }).click();
+      await side.getByRole('menuitem', { name: 'Close & remove…' }).click();
+      const confirm = side.getByRole('menu', { name: 'Remove budget? Its inbox items go too' });
+      assert.equal(await confirm.getByRole('menuitem').first().textContent(), 'Keep it');
+      await confirm.getByRole('menuitem', { name: 'Keep it' }).click();
+      await side.getByRole('menu', { name: 'Actions for budget' }).waitFor();
+      await side.getByRole('menuitem', { name: 'Close & remove…' }).click();
+      await side.getByRole('menuitem', { name: 'Remove budget' }).click();
+      await side.getByRole('button', { name: /^budget/ }).waitFor({ state: 'detached' });
+      assert.equal(coordinator.sessions.views().some((v) => v.id === id), false);
+      assert.deepEqual(errors, []);
     } finally {
       await context.close();
     }

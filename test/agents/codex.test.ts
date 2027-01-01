@@ -65,7 +65,8 @@ describe('Codex adapter (@openai/codex 0.180.0, section 6.4)', () => {
     assert.equal(adapter.notes!({ CODEX_HOME: home }).length, 2);
     assert.equal(setsOwnNotify('[tui]\nnotify = true\n'), false, 'a key inside a table is not the top-level notify');
     assert.equal(setsOwnNotify('  notify=["x"]'), true);
-    assert.equal(adapter.spend.reported, false);
+    assert.equal(adapter.spend.figure, 'none', 'never in dollars');
+    assert.equal(adapter.spend.cap, false);
   });
 });
 
