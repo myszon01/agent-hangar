@@ -72,10 +72,13 @@ describe('OpenCode adapter (opencode-ai 1.19.6, section 6.5)', () => {
     assert.deepEqual(results[0], { signals: [{ type: 'session-started' }], conversation: { kind: 'opencode', value: SES } });
     assert.deepEqual(results[1]!.signals, [{ type: 'prompt-submitted' }]);
     // A bash permission's one pattern is its command: shown, and rated, so "Why:" matches it.
-    assert.deepEqual(results[2]!.signals, [{ type: 'permission', title: 'OpenCode asks to use bash', detail: { text: 'bash: rm -rf build', tool: 'bash', command: 'rm -rf build' }, request: { tool: 'bash', command: 'rm -rf build' }, agentRequestId: 'per_01JH0000000000000000000000' }]);
+    assert.deepEqual(results[2]!.signals, [{ type: 'permission', title: 'OpenCode asks to use bash', detail: { text: 'bash: rm -rf build', tool: 'bash', command: 'rm -rf build', note: 'as-reported' }, request: { tool: 'bash', command: 'rm -rf build' }, agentRequestId: 'per_01JH0000000000000000000000' }]);
     assert.equal(classifyRisk((results[2]!.signals[0] as { request: RiskRequest }).request), 'destructive');
     // Cut by the plugin (300), hidden characters, several patterns, or another permission: shown, not rated.
-    for (const payload of [{ permission: 'bash', patterns: ['x'.repeat(300)] }, { permission: 'bash', patterns: ['ls\u200b'] }, { permission: 'bash', patterns: ['ls', 'rm x'] }, { permission: 'edit', patterns: ['a.ts'] }]) {
+    // Partial information only raises: OpenCode drops `cd /other/repo &&` from its patterns, so what looks like a
+    // read (or a local write) is not rated at all; only destructive and remote are.
+    assert.equal(classifyRisk((parseOpencodeHook('permission', { permission: 'bash', patterns: ['git push origin main'] }).signals[0] as { request: RiskRequest }).request), 'touches-remote');
+    for (const payload of [{ permission: 'bash', patterns: ['git status'] }, { permission: 'bash', patterns: ['ls'] }, { permission: 'bash', patterns: ['x'.repeat(300)] }, { permission: 'bash', patterns: ['ls\u200b'] }, { permission: 'bash', patterns: ['ls', 'rm x'] }, { permission: 'edit', patterns: ['a.ts'] }]) {
       assert.equal((parseOpencodeHook('permission', payload).signals[0] as { request?: RiskRequest }).request, undefined, JSON.stringify(payload).slice(0, 60));
     }
     assert.deepEqual(results[3]!.signals, [{ type: 'tool-finished', agentRequestId: 'per_01JH0000000000000000000000' }]);

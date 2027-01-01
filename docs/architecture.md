@@ -1225,7 +1225,7 @@ step 2 and used in v0.1 only to label inbox items.
 
 | Tier | Examples |
 |---|---|
-| `read-only` | the read tools; a shell command only in the plain form below (`ls`, `cat`, `git status`, …) |
+| `read-only` | the read tools; a shell command only in the plain form below (`ls`, `cat`, `grep`, …; never git) |
 | `writes-local` | a file tool (Write, Edit, …) whose target resolves inside the session's folder; never a shell command |
 | `touches-remote` | `git push`, `kubectl`, `terraform apply`, network writes, connector writes |
 | `destructive` | `rm -rf`, `git reset --hard`, force-push, deleting branches or worktrees |
@@ -1248,15 +1248,23 @@ prove where a command writes: symlinks (dangling ones too), characters the shell
 bundles (`-vtdir`) and more each broke an earlier attempt. So a command is `destructive` or `touches-remote`
 when it matches those rules, `read-only` only in a plain form, and `unknown` otherwise, with the "Why:" line
 "Runs a shell command; Hangar can't tell what it touches." The plain form: printable ASCII split on spaces; one
-of `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `pwd`, or `git status|diff|log|show`; options with no value
-attached; operands that are relative paths with no `..` segment; no redirection, pipe, chain, quote or other
-shell syntax. `npm i -g`, `pip install --user` and other writes are `unknown` with it.
+of `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `pwd`; options with no value attached; operands that are
+relative paths with no `..` segment; no redirection, pipe, chain, quote or other shell syntax. No git command is
+`read-only`: even `git status` and `git diff` run programs a repository's config names (`core.fsmonitor`,
+`diff.external`). `npm i -g`, `pip install --user` and other writes are `unknown` with it. Partial information
+only ever raises a rating: OpenCode's bash pattern leaves out a `cd` before the command, so from it only
+`destructive` and `touches-remote` are taken, and the preview says it is as the agent reported it.
 
 A file tool's target is resolved by the coordinator one component at a time (`src/coordinator/tool-calls.ts`),
 with `lstat` and `readlink` only, never `realpath` (which follows a link before it is checked). A symlink whose
 target is absolute or remote-looking, or that leads out of the folder, puts the path outside it (`unknown`); a
 missing link target counts as the target; `..` applies after the links before it (`link/../z` follows `link`).
-The session's folder itself is taken as given. The walk is asynchronous and bounded (see 6.3).
+The session's folder itself is taken as given. The walk is asynchronous and bounded (see 6.3). A file tool's
+path with a `..` component is `unknown` before any lookup (a link's target may have one: after a missing
+component the walk climbs back and looks things up again). A write under `.git/` (at any depth) or to an agent's
+own folder at the top (`.claude/`, `.codex/`, `.opencode/`, `.pi/`) is `unknown` with "it changes tool
+configuration": it can make later commands run programs. So is a file with another hard link, and on Windows
+any 8.3 short name or `:` stream; names are compared case-folded, with Windows' trailing dots and spaces dropped.
 - anything that runs scripts or a configured program: `npm install`/`run`/`test` and the like, `make`, linters
   and formatters with JS configs, `git -c`, `git --config-env`, `git rebase -x`, `git bisect run`, `git grep -O`,
   `--output`, `--ext-diff`, `fd -x` and `rg --pre`.

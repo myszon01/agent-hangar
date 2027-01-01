@@ -309,7 +309,7 @@ function Item(props: { item: InboxItem; sessions: Map<string, SessionView>; onOp
 function ToolPreview(props: { item: InboxItem }) {
   const { detail, risk } = props.item;
   const structured = detail?.tool !== undefined;
-  const shown = detail?.command !== undefined ? previewText(detail.command) : undefined;
+  const shown = detail?.command !== undefined ? previewText(detail.command, detail.commandChars) : undefined;
   return (
     <>
       {shown !== undefined && (
@@ -319,6 +319,7 @@ function ToolPreview(props: { item: InboxItem }) {
         </code>
       )}
       {shown !== undefined && shown.more > 0 && <span className="item-detail warn">… cut short ({shown.more} more characters): see the whole command in the terminal before you answer.</span>}
+      {detail?.note === 'as-reported' && <span className="item-detail">As the agent reported it: it can leave parts out (such as a cd before it).</span>}
       {detail?.truncated === true && shown !== undefined && shown.more === 0 && <span className="item-detail warn">Cut short: see the whole command in the terminal before you answer.</span>}
       {detail?.truncated === true && detail.command === undefined && detail.path === undefined && structured && <span className="item-detail warn">Too long to show here: see it in the terminal before you answer.</span>}
       {structured && (
@@ -330,7 +331,7 @@ function ToolPreview(props: { item: InboxItem }) {
       )}
       <span className={`item-why risk-${risk}`}>
         <span className="item-detail-label">Why: </span>
-        {RISK_LABEL[risk]}: {riskReason(risk, structured, detail?.command !== undefined)}
+        {RISK_LABEL[risk]}: {detail?.note === 'tool-config' ? "it changes tool configuration (git's or an agent's), which can make later commands run programs." : riskReason(risk, structured, detail?.command !== undefined)}
       </span>
     </>
   );

@@ -4,7 +4,7 @@ import { classifyCommand, classifyRisk, maxRisk, riskRank, type RiskTier } from 
 
 const cases: [string, RiskTier][] = [
   ['ls -la', 'read-only'],
-  ['git status', 'read-only'],
+  ['git status', 'unknown'], // runs core.fsmonitor and other repository-configured programs
   ['git -C /tmp/x log --oneline', 'unknown'],
   ['git --no-pager diff HEAD~1', 'unknown'],
   ['rg TODO src | head -20', 'unknown'],
@@ -206,8 +206,9 @@ const cases: [string, RiskTier][] = [
   ['head -n 20 README.md', 'read-only'],
   ['grep -rn TODO src', 'read-only'],
   ['rg -n TODO src', 'read-only'],
-  ['git log --oneline -5', 'read-only'],
-  ['git diff HEAD~1', 'read-only'],
+  ['git log --oneline -5', 'unknown'],
+  ['git diff HEAD~1', 'unknown'],
+  ['ls -la src', 'read-only'],
   ['wc -l src/a.ts', 'read-only'],
   ['cat ../outside/x', 'unknown'],
   ['cat /etc/passwd', 'unknown'],

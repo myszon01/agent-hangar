@@ -116,7 +116,7 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
      is about to use (for a file, `Write · hello.txt · in <folder>`: relative to the folder when it is inside), and a **Why:** line saying how risky Hangar
      ranks it and why (from its own rules, never from what the agent says). A command is shown exactly, with any
      hidden character as `<U+XXXX>`. A shell command is never ranked as only writing locally: unless it is a
-     plain read (`ls`, `cat`, `git status`, …) or matches a destructive or network rule, **Why:** says "Runs a shell
+     plain read (`ls`, `cat`, `grep`, …; never git, which runs programs a repository's config names) or matches a destructive or network rule, **Why:** says "Runs a shell
      command; Hangar can't tell what it touches." If Claude Code made several tool calls at once, the item has only
      its message and says the risk is unknown: Hangar doesn't guess which call it is. A command longer than 2,000
      characters or 20 lines is shown cut, with "… cut short (N more characters)".

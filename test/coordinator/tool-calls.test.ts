@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -158,8 +158,8 @@ describe('riskRequest (paths resolved on disk)', () => {
     assert.equal(await tier({ tool: 'Write', path: 'sub/new.txt', cwd: repo }), 'writes-local');
     assert.equal(await tier({ tool: 'Write', path: 'sub/deeper/new.txt' }), 'writes-local', 'missing folders');
     assert.equal(await tier({ tool: 'Edit', path: path.join(repo, 'a') }), 'writes-local');
-    assert.equal(await tier({ tool: 'Write', path: 'sub/../a' }), 'writes-local');
-    assert.equal(await tier({ tool: 'Bash', command: 'git status', cwd: path.join(repo, 'sub') }), 'read-only');
+    assert.equal(await tier({ tool: 'Bash', command: 'ls -la', cwd: path.join(repo, 'sub') }), 'read-only');
+    assert.equal(await tier({ tool: 'Bash', command: 'git status', cwd: path.join(repo, 'sub') }), 'unknown', 'git runs repository-configured programs');
     if (!symlinked) return;
     const request = await riskRequest({ tool: 'Write', path: 'inner/x' }, repo);
     assert.deepEqual(request.paths, [path.join(repo, 'sub', 'x')], 'a link inside the folder is followed');
@@ -257,11 +257,43 @@ describe('riskRequest (paths resolved on disk)', () => {
     }
   });
 
+  it('never rates a path with `..` local, and climbs back to looking things up after a missing component', async () => {
+    assert.equal(await tier({ tool: 'Write', path: 'sub/../a' }), 'unknown');
+    assert.equal(await tier({ tool: 'Write', path: `${repo}${path.sep}nothere${path.sep}..${path.sep}a` }), 'unknown');
+    if (!symlinked) return;
+    // The security re-check's repros: a missing folder, `..`, then a link out.
+    for (const file of ['nothere/../link/passwd', [repo, 'nothere', '..', 'link', 'passwd'].join(path.sep), 'nothere/../rel/x']) {
+      assert.equal(await tier({ tool: 'Write', path: file }), 'unknown', file);
+    }
+    // The same through a link's own target, where `..` is allowed: it climbs back, and the link out is seen.
+    symlinkSync(path.join('nothere', '..', 'rel'), path.join(repo, 'via'), 'dir');
+    assert.equal(await tier({ tool: 'Write', path: 'via/x' }), 'unknown');
+  });
+
+  it('rates a write to git or agent configuration unknown, with its own note', async () => {
+    mkdirSync(path.join(repo, '.git'), { recursive: true });
+    mkdirSync(path.join(repo, 'sub', 'nested', '.git'), { recursive: true });
+    for (const file of ['.git/config', '.git/hooks/pre-commit', 'sub/nested/.git/config', '.claude/settings.json', '.codex/config.toml', '.opencode/plugin/x.js', '.pi/extensions/x.ts', '.GIT/config']) {
+      assert.equal(await tier({ tool: 'Write', path: file }), 'unknown', file);
+    }
+    assert.equal(await tier({ tool: 'Write', path: 'sub/.claude-notes.md' }), 'writes-local', 'only the folders themselves');
+    const calls = new ToolCalls();
+    calls.track('s', repo, [start('w1')], { agentRequestId: 'w1', tool: 'Write', path: '.git/config' });
+    const [signal] = await settled(calls.track('s', repo, [{ ...permission, forTool: 'Write' } as AttentionSignal], undefined));
+    assert.equal(signal?.type === 'permission' && signal.detail?.note, 'tool-config');
+    // Another name for a file (a hard link) may be one of those.
+    linkSync(path.join(repo, 'a'), path.join(repo, 'hard'));
+    assert.equal(await tier({ tool: 'Write', path: 'hard' }), 'unknown');
+    assert.equal(await tier({ tool: 'Write', path: 'a' }), 'unknown', 'both names');
+    rmSync(path.join(repo, 'hard'));
+    assert.equal(await tier({ tool: 'Write', path: 'a' }), 'writes-local');
+  });
+
   it('accepts the folder named through a link to it (the folder itself is not resolved)', async () => {
     if (!symlinked) return;
     const alias = path.join(root, 'alias');
     symlinkSync(repo, alias, 'dir');
-    assert.equal(await tier({ tool: 'Bash', command: 'git status', cwd: alias }, alias), 'read-only');
+    assert.equal(await tier({ tool: 'Bash', command: 'ls', cwd: alias }, alias), 'read-only');
     assert.equal(await tier({ tool: 'Write', path: path.join(alias, 'sub', 'n.txt') }, alias), 'writes-local');
     assert.equal(await tier({ tool: 'Write', path: path.join(alias, 'link', 'n.txt') }, alias), 'unknown');
   });

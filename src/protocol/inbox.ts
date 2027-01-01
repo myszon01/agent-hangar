@@ -33,6 +33,22 @@ export interface InboxDetail {
    * truncated command as the whole command.
    */
   truncated?: true;
+  /** The command's whole length as the agent reported it, when more than is kept. */
+  commandChars?: number;
+  /**
+   * Hangar's own note on the rating, from a closed set (never agent text): `tool-config`, the file is tool
+   * configuration; `as-reported`, the command is as the agent reported it, which can leave parts out.
+   */
+  note?: InboxNote;
+}
+
+export const INBOX_NOTES = ['tool-config', 'as-reported'] as const;
+export type InboxNote = (typeof INBOX_NOTES)[number];
+
+/** The closed-set, non-text fields of a detail, validated. */
+function detailExtras(from: { commandChars?: unknown; note?: unknown }, out: InboxDetail): void {
+  if (typeof from.commandChars === 'number' && Number.isInteger(from.commandChars) && from.commandChars > 0 && from.commandChars <= 1e9) out.commandChars = from.commandChars;
+  if (typeof from.note === 'string' && (INBOX_NOTES as readonly string[]).includes(from.note)) out.note = from.note as InboxNote;
 }
 
 const DETAIL_TEXT_KEYS = ['command', 'cwd', 'tool', 'path', 'text'] as const;
@@ -114,8 +130,11 @@ export function displayPath(file: string, folder: string | undefined): string {
 /** A preview shows at most this much of a command; the rest is in the terminal. */
 export const PREVIEW_LIMITS = { maxChars: 2000, maxLines: 20 } as const;
 
-/** A command as a preview shows it: at most PREVIEW_LIMITS, and how many characters were left out. */
-export function previewText(command: string): { text: string; more: number } {
+/**
+ * A command as a preview shows it: at most PREVIEW_LIMITS, and how many characters were left out, counted from
+ * `total` (the whole command's length as reported) when the stored copy is itself cut.
+ */
+export function previewText(command: string, total = command.length): { text: string; more: number } {
   let text = command.length > PREVIEW_LIMITS.maxChars ? command.slice(0, PREVIEW_LIMITS.maxChars) : command;
   let breaks = 0;
   for (let i = 0; i < text.length; i++) {
@@ -124,7 +143,7 @@ export function previewText(command: string): { text: string; more: number } {
       break;
     }
   }
-  return { text, more: command.length - text.length };
+  return { text, more: Math.max(total, command.length) - text.length };
 }
 
 export type InboxSnooze = { until: string } | { nextTurn: true };
@@ -245,6 +264,8 @@ export interface ToolCall {
   cwd?: string;
   /** A field was cut or had characters removed: the call can be shown, but its risk is `unknown`. */
   inexact?: true;
+  /** The command's whole length as reported, when it was cut. */
+  commandChars?: number;
 }
 
 export type AttentionSignal =
@@ -302,8 +323,13 @@ function cleanDetail(detail: InboxDetail | undefined): InboxDetail | undefined {
     if (cleaned.length > INBOX_LIMITS.maxDetailChars) cut = true;
     const text = cleaned.slice(0, INBOX_LIMITS.maxDetailChars);
     if (text !== '') out[key] = text;
+    if (key === 'command' && cleaned.length > text.length) out.commandChars = cleaned.length;
   }
   if (Object.keys(out).length === 0) return undefined;
+  const extras: InboxDetail = {};
+  detailExtras(detail, extras);
+  if (extras.commandChars !== undefined && out.command !== undefined && extras.commandChars > (out.commandChars ?? out.command.length)) out.commandChars = extras.commandChars;
+  if (extras.note !== undefined) out.note = extras.note;
   if (cut) out.truncated = true;
   return out;
 }
@@ -699,6 +725,7 @@ export function sanitizeInboxItem(raw: unknown): InboxItem | undefined {
       if (typeof value === 'string') source[key] = value;
     }
     if (raw.detail.truncated === true) source.truncated = true;
+    detailExtras(raw.detail, source);
     const detail = cleanDetail(source);
     if (detail !== undefined) item.detail = detail;
   }

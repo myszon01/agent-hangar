@@ -80,6 +80,7 @@ export function claudeToolCall(payload: unknown): ToolCall {
   if (isRecord(input)) {
     const command = field(input.command, MAX_COMMAND_CHARS, true);
     if (command !== undefined) call.command = command;
+    if (command !== undefined && typeof input.command === 'string' && input.command.length > command.length) call.commandChars = input.command.length;
     const file = field(input.file_path ?? input.notebook_path, MAX_PATH_CHARS);
     if (file !== undefined) call.path = file;
   }

@@ -494,6 +494,8 @@ describe('previewText (a long command)', () => {
     assert.deepEqual(previewText('ls -la'), { text: 'ls -la', more: 0 });
     const long = 'x'.repeat(20_000);
     assert.deepEqual(previewText(long), { text: 'x'.repeat(2000), more: 18_000 });
+    // Counted from the whole command, not the stored (cut) copy.
+    assert.deepEqual(previewText('x'.repeat(4096), 20_000), { text: 'x'.repeat(2000), more: 18_000 });
     const lines = Array.from({ length: 30 }, (_, i) => `echo ${i}`).join('\n');
     const shown = previewText(lines);
     assert.equal(shown.text.split('\n').length, 20);

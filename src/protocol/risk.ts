@@ -134,7 +134,7 @@ function isInside(target: string, root: string): boolean {
 const OPAQUE = /`|\$\(|\$\{|<\(|>\(|<<|\beval\b|\bexec\b|\bsource\b/;
 
 /**
- * A shell command's tier. The shell can't be parsed well enough to prove where a command writes (symlinks,
+ * A shell command's tier (partial information only ever raises it). The shell can't be parsed well enough to prove where a command writes (symlinks,
  * characters the shell doesn't split on, option bundles), so a command is never `writes-local`: it is
  * `destructive` or `touches-remote` when it matches those rules, `read-only` only in the plain form below, and
  * otherwise `unknown`.
@@ -146,14 +146,13 @@ export function classifyCommand(command: string): RiskTier {
 }
 
 const PLAIN_PROGRAMS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'pwd']);
-const PLAIN_GIT = new Set(['status', 'diff', 'log', 'show']);
 const PLAIN_OPTION = /^--?[A-Za-z0-9][A-Za-z0-9-]*$/;
 /** A relative word: no quotes, expansions, globs, separators or `:` (drives, hosts); `~` and `^` only inside. */
 const PLAIN_OPERAND = /^[A-Za-z0-9_.,+%@][A-Za-z0-9_.,+%@/~^-]*$/;
 
 /**
  * The only form a shell command is `read-only` in: printable ASCII split on plain spaces, one allowlisted program
- * (or `git status|diff|log|show`), options with no values attached, and operands that are plain relative paths
+ * (not git, whose reads run repository-configured programs), options with no values attached, and operands that are plain relative paths
  * with no `..` segment. No redirection, pipe, chain, quote or other shell syntax.
  */
 function isPlainRead(command: string): boolean {
@@ -161,12 +160,9 @@ function isPlainRead(command: string): boolean {
   const words = command.split(' ').filter((w) => w !== '');
   if (words.length === 0 || words.length > 64) return false;
   const [program, ...args] = words as [string, ...string[]];
-  let rest = args;
-  if (program === 'git') {
-    if (!PLAIN_GIT.has(args[0] ?? '')) return false;
-    rest = args.slice(1);
-  } else if (!PLAIN_PROGRAMS.has(program)) return false;
-  return rest.every((w) => (w.startsWith('-') ? PLAIN_OPTION.test(w) : PLAIN_OPERAND.test(w) && !w.split('/').includes('..')));
+  // No git: even `git status` runs programs a repository's config names (core.fsmonitor, diff.external).
+  if (!PLAIN_PROGRAMS.has(program)) return false;
+  return args.every((w) => (w.startsWith('-') ? PLAIN_OPTION.test(w) : PLAIN_OPERAND.test(w) && !w.split('/').includes('..')));
 }
 
 function classifyCommandWords(command: string): RiskTier {

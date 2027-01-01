@@ -158,6 +158,10 @@ describe('Claude hooks', () => {
   it('makes permission and idle items from a bounded, cleaned message; a stop finishes the turn', () => {
     const permission = parseClaudeHook('permission', { message: 'Claude needs your permission to use Bash\u0007\u001b[31m', session_id: UUID });
     assert.deepEqual(permission.signals, [{ type: 'permission', title: 'Claude needs your permission to use Bash[31m', detail: { text: 'Claude needs your permission to use Bash[31m' } }]);
+    // A cut command keeps its whole length, so the preview counts what it leaves out from the real command.
+    const long = parseClaudeHook('tool-start', { tool_use_id: 't9', tool_name: 'Bash', tool_input: { command: 'y'.repeat(10_000) } }).toolCall!;
+    assert.equal(long.commandChars, 10_000);
+    assert.equal(long.inexact, true);
     // A call notify could only scan (a 100 KB command): its ID and tool, no command, and inexact.
     assert.deepEqual(parseClaudeHook('tool-start', { tool_use_id: 'toolu_big', tool_name: 'Bash', hangar_cut: true }).toolCall, { agentRequestId: 'toolu_big', tool: 'Bash', inexact: true });
     assert.deepEqual(parseClaudeHook('tool-start', { tool_use_id: 'toolu_big', tool_name: 'Ba sh', hangar_cut: true }).toolCall, { agentRequestId: 'toolu_big', inexact: true });

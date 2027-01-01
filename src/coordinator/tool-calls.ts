@@ -86,21 +86,28 @@ async function withPreview(signal: PermissionSignal, call: ToolCall, sessionCwd:
     ...signal.detail,
     ...(call.tool !== undefined && { tool: call.tool }),
     ...(call.command !== undefined && { command: call.command }),
+    ...(call.commandChars !== undefined && { commandChars: call.commandChars }),
     ...(call.path !== undefined && { path: call.path }),
     cwd: call.cwd ?? sessionCwd,
     // Too big for notify to read: the tool is known, its command or file isn't.
     ...(call.inexact === true && call.command === undefined && call.path === undefined && { truncated: true as const }),
   };
+  const request = await riskRequest(call, sessionCwd, platform);
+  if (request === TOOL_CONFIG) detail.note = 'tool-config';
   return {
     ...signal,
     detail,
     ...(call.agentRequestId !== undefined && { agentRequestId: call.agentRequestId }),
-    request: await riskRequest(call, sessionCwd, platform),
+    request,
   };
 }
 
 /** A request the classifier ranks `unknown`. */
 const UNKNOWN: RiskRequest = Object.freeze({});
+/** `unknown` because the file is tool configuration (git's, an agent's): it can make later commands run programs. */
+const TOOL_CONFIG: RiskRequest = Object.freeze({});
+/** Folders whose files configure git or an agent: a write there is `unknown`. */
+const CONFIG_DIRS = new Set(['.git', '.claude', '.codex', '.opencode', '.pi']);
 
 /**
  * The classifier's input for a call (section 6.10). The call's folder and a file tool's target must resolve
@@ -125,8 +132,18 @@ export async function riskRequest(call: ToolCall, sessionCwd: string, platform: 
     }
     const request: RiskRequest = { tool, cwd: walk.root };
     if (call.path !== undefined) {
+      // `..` in a file tool's path is never rated local: nobody needs it to be, and it is where walks go wrong.
+      if (walk.hasDotDot(call.path)) return UNKNOWN;
       const target = await walk.resolve(call.path, base);
       if (target === undefined) return UNKNOWN;
+      // Components under the session's folder: `.git` anywhere (a nested repository too), an agent's folder at the top.
+      // Case folded (case-insensitive file systems), and on Windows trailing dots and spaces dropped as Windows
+      // does; an 8.3 short name (`GIT~1`) or a stream (`:`) could name anything, so it is unknown there.
+      if (platform === 'win32' && target.some((c) => /~\d/.test(c) || c.includes(':'))) return UNKNOWN;
+      const fold = (c: string) => (platform === 'win32' ? c.replace(/[. ]+$/, '') : c).toLowerCase();
+      if (target.some((c, i) => fold(c) === '.git' || (i === 0 && CONFIG_DIRS.has(fold(c))))) return TOOL_CONFIG;
+      // A file with other hard links may be one of those under another name.
+      if (await walk.linked(target)) return UNKNOWN;
       request.paths = [p.join(walk.root, ...target)];
     }
     if (call.command !== undefined) request.command = call.command;
@@ -165,6 +182,16 @@ class Walk {
     this.#stopped = true;
   }
 
+  /** The file exists with more than one hard link (or can't be checked); false for a new file. */
+  async linked(parts: readonly string[]): Promise<boolean> {
+    const entry = await this.#lookup(parts);
+    return entry.kind === 'unsettled' || (entry.kind === 'found' && !entry.dir && entry.links > 1);
+  }
+
+  hasDotDot(value: string): boolean {
+    return this.#split(value).includes('..');
+  }
+
   #split(value: string): string[] {
     return value.split(this.#platform === 'win32' ? /[\\/]/ : '/').filter((c) => c !== '' && c !== '.');
   }
@@ -192,21 +219,24 @@ class Walk {
       current = [...base];
     }
     let links = 0;
-    let missing = false;
+    // The depth of the first missing component: below it nothing exists, so nothing is a link. A `..` (from a
+    // link's target) that climbs back above it goes back to looking things up.
+    let missingAt: number | undefined;
     while (queue.length > 0) {
       const name = queue.shift()!;
       if (name === '..') {
         if (current.length === 0) return undefined; // above the folder
         current.pop();
+        if (missingAt !== undefined && current.length <= missingAt) missingAt = undefined;
         continue;
       }
-      if (missing) {
+      if (missingAt !== undefined) {
         current.push(name);
         continue;
       }
       const entry = await this.#lookup([...current, name]);
       if (entry.kind === 'missing') {
-        missing = true; // nothing further exists, so nothing further is a link
+        missingAt = current.length;
         current.push(name);
       } else if (entry.kind === 'link') {
         const target = entry.target;
@@ -238,7 +268,7 @@ class Walk {
     this.#left--;
     try {
       const stat = await fsp.lstat(full);
-      if (!stat.isSymbolicLink()) return { kind: 'found', dir: stat.isDirectory() };
+      if (!stat.isSymbolicLink()) return { kind: 'found', dir: stat.isDirectory(), links: stat.nlink };
       if (this.#stopped || this.#left <= 0) return { kind: 'unsettled' };
       this.#left--;
       return { kind: 'link', target: await fsp.readlink(full) };
@@ -248,7 +278,7 @@ class Walk {
   }
 }
 
-type Entry = { kind: 'found'; dir: boolean } | { kind: 'missing' } | { kind: 'unsettled' } | { kind: 'link'; target: string };
+type Entry = { kind: 'found'; dir: boolean; links: number } | { kind: 'missing' } | { kind: 'unsettled' } | { kind: 'link'; target: string };
 
 /** A UNC, device or network-mount path: never looked up (it could reach another machine, or block). */
 export function isRemoteLooking(value: string, platform: NodeJS.Platform): boolean {
