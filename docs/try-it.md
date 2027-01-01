@@ -410,7 +410,12 @@ from a local copy of hangar-crew, which Hangar labels **development, not verifie
    session without changing your `~/.codex`. OpenCode and pi take packs too (OpenCode not if you have set
    `OPENCODE_CONFIG_DIR` yourself; pi without the agents, which it doesn't have).
 9. Optional: the palette (Ctrl+K), then `>pack`: each pack has a **New session with pack …** entry.
-10. Remove `developmentPacks` from `settings.json` and restart Hangar: the packs then show
+10. Optional, OpenCode offline: turn off your network and start an **OpenCode** session with crew-core. It
+    should show its prompt within a few seconds (not a minute), with `/plan` there. OpenCode's background install
+    of `@opencode-ai/plugin` fails, which is expected. To run the automated version instead, in the clone:
+    `AGENT_HANGAR_OPENCODE_BIN=$(command -v opencode) node --test test/agents/opencode-packs-offline.test.ts`
+    (it fakes "offline" with a closed proxy; it takes about 5 seconds).
+11. Remove `developmentPacks` from `settings.json` and restart Hangar: the packs then show
     "isn't released yet", because this build has no published pack to pin.
 
 ## 5. What Hangar writes, and how to remove everything

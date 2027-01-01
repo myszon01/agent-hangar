@@ -1,0 +1,53 @@
+/**
+ * OpenCode with packs, offline, against the real binary (docs/architecture.md, section 9). OpenCode 1.19.6
+ * installs `@opencode-ai/plugin` in the background into every config folder, the pack folder included; with no
+ * network that fails, and the session must still start with the packs loaded, and soon: OpenCode waits for that
+ * install before it loads plugins (Hangar's hook plugin is one), so the adapter shortens npm's retry backoff. Runs only when
+ * AGENT_HANGAR_OPENCODE_BIN names an OpenCode binary (e.g. from `npm pack opencode-linux-x64@1.19.6`), so CI skips
+ * it; try-it and the step 10 checklist run it.
+ */
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, describe, it } from 'node:test';
+import { opencodeAdapter } from '../../src/agents/opencode.ts';
+import { PackStore } from '../../src/packs/store.ts';
+import { fixturePack, writeFixture } from '../packs/fixture-packs.ts';
+
+const BIN = process.env['AGENT_HANGAR_OPENCODE_BIN'];
+const root = mkdtempSync(path.join(tmpdir(), 'hangar-oc-offline-'));
+after(() => rmSync(root, { recursive: true, force: true }));
+
+describe('OpenCode with packs, offline (real binary)', { skip: BIN === undefined || BIN === '' ? 'set AGENT_HANGAR_OPENCODE_BIN to run it' : false }, () => {
+  it('starts with the packs loaded when its background plugin install fails, and touches nothing outside Hangar\'s folder', async () => {
+    const home = path.join(root, 'home');
+    const project = path.join(root, 'project');
+    const sessionDir = path.join(root, 'session');
+    for (const d of [home, project, sessionDir]) mkdirSync(d, { recursive: true });
+    const dev = path.join(root, 'packs');
+    writeFixture(path.join(dev, 'crew-core'), fixturePack('crew-core'));
+    writeFixture(path.join(dev, 'crew-java'), fixturePack('crew-java', { requires: ['crew-core'] }));
+    const store = new PackStore({ stateDir: path.join(root, 'state'), developmentPacks: dev });
+    await store.load();
+    const applied = store.apply(['crew-java'], { target: 'opencode', oneFolder: true }, sessionDir);
+    const base = { PATH: process.env['PATH'] ?? '', HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, '.config'), XDG_DATA_HOME: path.join(home, '.data'), XDG_CACHE_HOME: path.join(home, '.cache'), XDG_STATE_HOME: path.join(home, '.state') };
+    const spec = opencodeAdapter().buildLaunch({ install: { executable: BIN! }, sessionId: 's_x', cwd: project, sessionDir, notifyCommand: [process.execPath, '-e', ''], env: base, packs: { folders: applied.folders, instructionsFile: applied.instructionsFile! } });
+    // Offline: every proxy and the npm registry point at a closed port.
+    const dead = 'http://127.0.0.1:9';
+    const env = { ...base, ...spec.env, HTTPS_PROXY: dead, HTTP_PROXY: dead, https_proxy: dead, http_proxy: dead, NO_PROXY: '', npm_config_registry: `${dead}/`, OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1' };
+    const started = Date.now();
+    const run = spawnSync(BIN!, ['debug', 'config', '--print-logs', '--log-level', 'WARN'], { cwd: project, env, encoding: 'utf8', timeout: 180_000 });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stderr, /background dependency install failed/, 'the install was tried and failed, as offline');
+    // With npm's default backoff this took about 71 s (OpenCode waits for the install before loading plugins,
+    // and Hangar's hook plugin is one); with the adapter's shorter backoff about 5 s.
+    assert.ok(Date.now() - started < 30_000, `ready in ${Date.now() - started} ms`);
+    const config = JSON.parse(run.stdout) as { command?: Record<string, unknown>; agent?: Record<string, unknown>; instructions?: string[] };
+    assert.ok(config.command?.['crew-core-go'] !== undefined && config.command['crew-java-go'] !== undefined, 'the packs\' commands loaded');
+    assert.ok(config.agent?.['crew-java-helper'] !== undefined, 'the packs\' agents loaded');
+    assert.ok(config.instructions?.includes(applied.instructionsFile!), 'the instructions are in');
+    assert.deepEqual(readdirSync(project), [], 'nothing in the project');
+  });
+});

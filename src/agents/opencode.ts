@@ -2,6 +2,10 @@
  * OpenCode, opencode-ai 1.19.6 (docs/architecture.md, sections 6.5 and 6.11): the only module that knows its
  * flags and plugin API. Verified at tag v1.19.6 (commit f4e363c); citations in section 6.5.
  *
+ * Packs: at 1.19.6 OPENCODE_CONFIG_DIR is added to the config folders (config/paths.ts). RE-CHECK AT THE
+ * OpenCode 2 BUMP: there it replaces the global folder, which would hide the person's own config (section 9;
+ * a step 10 checklist item).
+ *
  * - Hooks: a per-session plugin, `<session-dir>/opencode-plugin.mjs`, listed in a per-session config that
  *   OPENCODE_CONFIG names. OpenCode merges it with the user's config (plugin lists add up). If the user set
  *   OPENCODE_CONFIG themselves, it is kept and the plugin goes in OPENCODE_CONFIG_CONTENT instead; if both are
@@ -200,11 +204,25 @@ export function opencodeAdapter(options: { platform?: NodeJS.Platform } = {}): A
         added = { OPENCODE_CONFIG: file };
       }
       if (packFolder !== undefined) added['OPENCODE_CONFIG_DIR'] = packFolder;
+      Object.assign(added, opencodeOfflineNpm(env));
       return { argv: [input.install.executable, ...(input.install.prefixArgs ?? []), ...args], env: added };
     },
     packs: (env) => (env['OPENCODE_CONFIG_DIR'] ? { none: OPENCODE_PACKS_REFUSED } : { layout: { target: 'opencode', oneFolder: true } }),
     parseHook: parseOpencodeHook,
   };
+}
+
+/**
+ * OpenCode 1.19.6 installs @opencode-ai/plugin in the background into every config folder (config/config.ts), and
+ * because Hangar's hook plugin is listed, it waits for those installs before loading plugins
+ * (plugin/index.ts: `if (plugins.length) yield* config.waitForDependencies()`). Offline, npm's default retry backoff
+ * (10 s, then up to 60 s) kept the TUI on its logo for about 72 s, packs or not (measured; section 9). A shorter
+ * backoff keeps npm's retries and brings that to about 5 s. It also reaches npm run from the agent's shell; npm
+ * retry settings the person set (any case, either prefix) are kept. RE-CHECK AT THE OpenCode 2 BUMP.
+ */
+export function opencodeOfflineNpm(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  if (Object.keys(env).some((k) => /^npm_config_fetch[_-]retr/i.test(k))) return {};
+  return { npm_config_fetch_retry_mintimeout: '1000', npm_config_fetch_retry_maxtimeout: '3000' };
 }
 
 const OPENCODE_PACKS_REFUSED = 'OPENCODE_CONFIG_DIR is set in your environment, and Hangar would have to replace it to add a pack, so OpenCode sessions get none.';
