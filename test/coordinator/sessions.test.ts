@@ -30,6 +30,7 @@ import { opencodeAdapter } from '../../src/agents/opencode.ts';
 import { piAdapter } from '../../src/agents/pi.ts';
 import { execFileSync } from 'node:child_process';
 import { raw } from './helpers.ts';
+import { stopLiveHosts } from './live-hosts.ts';
 import { WebSocket } from 'ws';
 import { decodeOutputFrame } from '../../src/protocol/terminal.ts';
 
@@ -38,50 +39,8 @@ const root = mkdtempSync(path.join(tmpdir(), 'ah-sessions-'));
 /** Every set of paths a test here used: their hosts are asked at the end what still runs. */
 const allPaths = new Set<string>();
 
-/** Whether `pid` is still running; ESRCH (gone) and EPERM (no longer ours to signal) count as gone. */
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 after(async () => {
-  // Stop only what a live session host reports: its running sessions (the host kills each agent itself) and the
-  // host's own PID, read from it now. Never a PID from a file or from earlier, which may be another program's by
-  // now. Then wait until they have exited: on Windows a process keeps its working folder (inside root) busy until
-  // it is gone, and an agent whose host was killed can take seconds to go.
-  const pids: number[] = [];
-  for (const json of allPaths) {
-    const paths = JSON.parse(json) as Paths;
-    if (!existsSync(paths.runtime)) continue;
-    let client: HostClient | undefined;
-    try {
-      client = await HostClient.connect(hostEndpoint(paths), loadOrCreateHostSecret(paths), { retryMs: 0, requestTimeoutMs: 2000 });
-      const live = (await client.list()).filter((session) => session.running);
-      for (const session of live) {
-        pids.push(session.pid);
-        await client.kill(session.hostId).catch(() => {});
-      }
-      const host = (await client.info()).pid;
-      client.close();
-      client = undefined;
-      pids.push(host);
-      try {
-        process.kill(host, 'SIGKILL');
-      } catch {
-        // Gone already.
-      }
-    } catch {
-      // No host answers there: nothing of it runs.
-    } finally {
-      client?.close();
-    }
-  }
-  const until = Date.now() + 30_000;
-  while (pids.some(alive) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 100));
+  await stopLiveHosts([...allPaths].map((json) => JSON.parse(json) as Paths));
   const unlock = (dir: string) => {
     chmodSync(dir, 0o755);
     for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) unlock(path.join(dir, e.name));

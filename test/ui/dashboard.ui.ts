@@ -19,13 +19,15 @@ import { findCoordinator, openDashboard } from '../../src/cli/dashboard.ts';
 import { defaultHostConnector } from '../../src/coordinator/hosts.ts';
 import { startCoordinator, type RunningCoordinator } from '../../src/coordinator/main.ts';
 import { fakeAdapters, type FakeAgentControl } from '../coordinator/fake-adapter.ts';
+import { stopLiveHosts, type TestPaths } from '../coordinator/live-hosts.ts';
 
 const SRC = fileURLToPath(new URL('../../src', import.meta.url));
 const WEB = fileURLToPath(new URL('../../dist/web', import.meta.url));
 const root = mkdtempSync(path.join(tmpdir(), 'ah-ui-'));
 const paths = { state: path.join(root, 'state'), runtime: path.join(root, 'run'), config: path.join(root, 'config') };
 const work = realpathSync.native(mkdtempSync(path.join(root, 'cwd-')));
-const hostPids = new Set<number>();
+/** Every set of paths a coordinator here used: their hosts are asked at the end what still runs. */
+const allPaths = new Set<TestPaths>([paths]);
 
 let browser: Browser;
 let coordinator: RunningCoordinator;
@@ -42,11 +44,7 @@ before(async () => {
     log: () => {},
     flags: { bind: { port: 0 } },
     adapters: fake.adapters,
-    hostConnector: async (o) => {
-      const host = await connect(o);
-      hostPids.add(host.info.pid);
-      return host;
-    },
+    hostConnector: connect,
   });
   const executablePath = process.env['AGENT_HANGAR_CHROMIUM'];
   browser = await chromium.launch(executablePath !== undefined && executablePath !== '' ? { executablePath } : {});
@@ -55,13 +53,7 @@ before(async () => {
 after(async () => {
   await browser?.close();
   await coordinator?.close();
-  for (const pid of hostPids) {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // Gone already.
-    }
-  }
+  await stopLiveHosts(allPaths);
   const unlock = (dir: string) => {
     chmodSync(dir, 0o755);
     for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) unlock(path.join(dir, e.name));
@@ -112,6 +104,7 @@ async function watch(page: Page): Promise<{ violations: () => Promise<string[]>;
 
 /** A coordinator of its own (state under `dir`), for tests that stop and restart one. */
 async function ownCoordinator(dir: { state: string; runtime: string; config: string }, port = 0): Promise<RunningCoordinator> {
+  allPaths.add(dir);
   const fake = fakeAdapters();
   const connect = defaultHostConnector(dir, { version: '0.0.0', log: () => {}, distRoot: SRC });
   return startCoordinator(dir, {
@@ -119,11 +112,7 @@ async function ownCoordinator(dir: { state: string; runtime: string; config: str
     log: () => {},
     flags: { bind: { port } },
     adapters: fake.adapters,
-    hostConnector: async (o) => {
-      const host = await connect(o);
-      hostPids.add(host.info.pid);
-      return host;
-    },
+    hostConnector: connect,
   });
 }
 
@@ -1700,16 +1689,16 @@ describe('dashboard (browser)', () => {
     const start = page.getByRole('button', { name: 'Start session' });
     assert.equal(await start.getAttribute('aria-disabled'), null, 'Start is free again');
     await page.getByLabel(/^Folder/).fill(work);
-    await page.getByLabel('Name (optional)').fill('after-cancel');
+    await page.getByLabel('Name (optional)').fill('reopened-launch');
     hang = false;
     release();
     await eventually(() => coordinator.sessions.views().some((v) => v.name === 'hung-first'));
     await new Promise((resolve) => setTimeout(resolve, 500));
     assert.equal(await form.count(), 1, 'the late answer did not close the new launcher');
-    assert.equal(await page.getByLabel('Name (optional)').inputValue(), 'after-cancel', 'nor drop what was typed');
+    assert.equal(await page.getByLabel('Name (optional)').inputValue(), 'reopened-launch', 'nor drop what was typed');
     await start.click();
     await form.waitFor({ state: 'detached' });
-    await eventually(() => coordinator.sessions.views().some((v) => v.name === 'after-cancel'));
+    await eventually(() => coordinator.sessions.views().some((v) => v.name === 'reopened-launch'));
     // A launch nobody answers gives up with a message, and Start is free again.
     hang = true;
     await page.getByRole('button', { name: 'New session' }).click();
