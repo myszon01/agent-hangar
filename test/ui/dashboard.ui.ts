@@ -129,6 +129,18 @@ async function ownCoordinator(dir: { state: string; runtime: string; config: str
 
 const terminalText = (page: Page) => page.locator('[data-testid="terminal"] .xterm-rows').innerText();
 
+/** Runs axe-core in the page (through the debugger, so the page's CSP needn't allow it): no serious or critical findings. */
+const AXE = readFileSync(fileURLToPath(new URL('../../node_modules/axe-core/axe.min.js', import.meta.url)), 'utf8');
+async function axeCheck(page: Page, what: string): Promise<void> {
+  const found = await page.evaluate(async (source) => {
+    const w = window as unknown as { axe?: { run: (ctx: Document, opts: object) => Promise<{ violations: { id: string; impact: string | null; nodes: { target: string[] }[] }[] }> } };
+    if (w.axe === undefined) (0, eval)(source);
+    const result = await w.axe!.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'] } });
+    return result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(' ')).slice(0, 5).join(', ')}`);
+  }, AXE);
+  assert.deepEqual(found, [], `axe on ${what}`);
+}
+
 describe('dashboard (browser)', () => {
   it('signs in with a launch code, runs a session end to end and stays inside its CSP', async () => {
     const found = await findCoordinator(paths);
@@ -1387,6 +1399,331 @@ describe('dashboard (browser)', () => {
       squatter.close();
       await second.close();
     }
+  });
+
+  it('keyboard only: the terminal keeps its keys, the palette and the shortcuts work elsewhere, and axe finds nothing serious', async () => {
+    const link = await openDashboard(paths, (await findCoordinator(paths))!, { print: true });
+    const context = await browser.newContext({ reducedMotion: 'reduce' });
+    const page = await context.newPage();
+    const { errors } = await watch(page);
+    await page.goto(link.codeUrl!);
+    await page.getByRole('button', { name: 'New session' }).waitFor();
+    // Everything from the keyboard: Alt+N opens the launcher, Esc closes it and focus goes back where it was.
+    await page.locator('body').focus();
+    await page.keyboard.press('Alt+KeyN');
+    await page.getByRole('form', { name: 'New session' }).waitFor();
+    await axeCheck(page, 'the launcher');
+    await page.keyboard.press('Escape');
+    await page.getByRole('form', { name: 'New session' }).waitFor({ state: 'detached' });
+    // Ctrl+N as well, where the browser passes it on (it does here; a normal Chrome tab keeps it for a new window).
+    await page.keyboard.press('Control+KeyN');
+    await page.getByRole('form', { name: 'New session' }).waitFor();
+    // A name written like markup stays text, in the sidebar and in the palette.
+    const markup = '<img src=x onerror="window.__owned=1">a11y';
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByLabel('Name (optional)').fill(markup);
+    await page.keyboard.press('Enter');
+    await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+
+    // In the terminal every key goes to the agent: Ctrl+K, Alt+N, Alt+Z and ? open nothing.
+    await page.locator('[data-testid="terminal"]').click();
+    for (const key of ['Control+KeyK', 'Alt+KeyN', 'Alt+KeyZ', 'Shift+Slash', 'Control+KeyN']) await page.keyboard.press(key);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await page.locator('dialog[open]').count(), 0, 'no shortcut acts in the terminal');
+    assert.equal(await page.locator('.app.focus-mode').count(), 0);
+    // (They went to the agent: end that line.) A permission request reaches the inbox; the live region says so.
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('permission');
+    await page.keyboard.press('Enter');
+    await page.getByRole('button', { name: '◆ 1 needs you' }).waitFor();
+    // In Hangar's words only: the session's name and the total, never the agent's title ("…needs your permission…").
+    // (The name is read as the person wrote it, cut to 40 characters.)
+    const said = `${[...markup].slice(0, 40).join('')} needs you. 1 needs you.`;
+    await page.waitForFunction((want) => document.querySelector('[data-testid="announcer"]')?.textContent === want, said, { timeout: 10_000 });
+    assert.ok(!(await page.getByTestId('announcer').textContent())!.includes('permission'), 'no agent text is read out');
+    // F6 leaves the terminal, to the session's buttons; then the shortcuts work.
+    await page.keyboard.press('F6');
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Stop');
+    await page.keyboard.press('Control+KeyK');
+    const palette = page.getByRole('dialog', { name: 'Command palette' });
+    await palette.waitFor();
+    await axeCheck(page, 'the palette');
+    await page.keyboard.type('a11y');
+    const option = palette.getByRole('option').first();
+    assert.equal(await option.locator('.palette-label').textContent(), markup, 'the name is text');
+    assert.equal(await page.evaluate(() => (window as unknown as { __owned?: number }).__owned), undefined);
+    // Tab lists its actions; Stop never runs from here: it goes to the session's own Stop button.
+    await page.keyboard.press('Tab');
+    await palette.getByRole('listbox', { name: `Actions for ${markup}` }).waitFor();
+    assert.deepEqual(
+      (await palette.getByRole('option').locator('.palette-label').allTextContents()).map((t) => t.replace(markup, 'S')),
+      ['Open S', 'Stop S… (goes to its Stop button)', 'More for S: rename, colour, hide… (its ⋯ menu)'],
+    );
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await palette.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-action') === 'stop');
+    const id = coordinator.sessions.views().find((v) => v.name === markup)!.id;
+    assert.equal(coordinator.sessions.views().find((v) => v.id === id)?.status, 'running', 'the palette did not stop it');
+    // Esc closes the palette and focus goes back where it was.
+    await page.keyboard.press('Control+KeyK');
+    await palette.waitFor();
+    await page.keyboard.press('Escape');
+    await palette.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-action') === 'stop');
+    // `>` lists the commands, each with its shortcut; focus mode hides the sidebar and the inbox.
+    await page.keyboard.press('Control+KeyK');
+    await page.keyboard.type('>');
+    const commands = await palette.getByRole('option').allTextContents();
+    assert.ok(commands.some((c) => c.startsWith('New session') && c.includes('Alt+N')), JSON.stringify(commands));
+    assert.ok(commands.some((c) => c.startsWith('Keyboard shortcuts') && c.endsWith('?')), JSON.stringify(commands));
+    await page.keyboard.type('focus');
+    await page.keyboard.press('Enter');
+    await page.locator('.app.focus-mode').waitFor();
+    assert.equal(await page.getByRole('complementary', { name: 'Sessions' }).count(), 0, 'the sidebar is hidden');
+    assert.equal(await page.getByRole('complementary', { name: 'Inbox' }).count(), 0, 'the inbox is hidden');
+    await page.locator('.focus-bar').getByText('◆ 1 needs you', { exact: false }).waitFor();
+    await axeCheck(page, 'focus mode');
+    await page.keyboard.press('Alt+KeyZ');
+    await page.getByRole('complementary', { name: 'Inbox' }).waitFor();
+    // ? lists every shortcut; Esc closes it and focus goes back.
+    await page.locator('.session-head [data-action="stop"]').focus();
+    await page.keyboard.press('Shift+Slash');
+    const help = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
+    await help.waitFor();
+    assert.ok((await help.locator('dt').count()) >= 13);
+    await axeCheck(page, 'the shortcuts');
+    await page.keyboard.press('Escape');
+    await help.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-action') === 'stop');
+    // Moving on at once is not undone: focus stays where the person put it after the dialog closed.
+    await page.keyboard.press('Shift+Slash');
+    await help.waitFor();
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'New session' }).focus();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'New session', 'focus was not pulled back');
+
+    // Tab through the whole page from its start: every stop has a name and a visible focus ring.
+    await page.getByRole('button', { name: 'New session' }).focus();
+    const stops: string[] = ['New session'];
+    for (let i = 0; i < 80; i++) {
+      await page.keyboard.press('Tab');
+      const stop = await page.evaluate(() => {
+        const el = document.activeElement as HTMLElement | null;
+        if (el === null || el === document.body) return { name: 'body', ring: true, terminal: false };
+        const terminal = el.closest('[data-testid="terminal"]') !== null;
+        const style = getComputedStyle(el);
+        const ring = (style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0) || style.boxShadow !== 'none';
+        const labelledBy = el.getAttribute('aria-labelledby');
+        const labels = (el as HTMLInputElement).labels;
+        const name = el.getAttribute('aria-label') ?? (labelledBy !== null ? document.getElementById(labelledBy)?.textContent : undefined) ?? (labels !== null && labels !== undefined && labels.length > 0 ? labels[0]!.textContent : el.textContent);
+        return { name: (name ?? '').trim(), ring, terminal };
+      });
+      if (stop.terminal) {
+        // The terminal takes Tab as a key for the agent: F6 is the way on.
+        stops.push('terminal');
+        await page.keyboard.press('F6');
+        break;
+      }
+      assert.ok(stop.name !== '', `stop ${i} has a name`);
+      assert.ok(stop.ring, `stop ${i} (${stop.name}) shows focus`);
+      stops.push(stop.name);
+    }
+    for (const name of ['New session', 'Commands Ctrl+K', 'Shortcuts ?', 'Focus mode', '◆ 1 needs you', 'terminal']) assert.ok(stops.includes(name), `${name} in ${JSON.stringify(stops)}`);
+    // F6 left the terminal for its buttons; F6 again moves to the next pane, the inbox, then the sessions, and Tab
+    // goes on from there. Shift+F6 goes back.
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-action')), 'stop');
+    await page.keyboard.press('F6');
+    assert.ok(await page.evaluate(() => document.activeElement?.classList.contains('item-open')), 'F6: the inbox\'s first item');
+    await page.keyboard.press('Tab');
+    assert.ok(await page.evaluate(() => document.activeElement?.closest('.inbox') !== null), 'Tab stays in the inbox');
+    await page.keyboard.press('F6');
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-current')), 'true', 'F6: the shown session\'s row');
+    await page.keyboard.press('Shift+F6');
+    assert.ok(await page.evaluate(() => document.activeElement?.closest('.inbox') !== null), 'Shift+F6: back to the inbox');
+    await page.keyboard.press('Shift+F6');
+    assert.ok(await page.evaluate(() => document.activeElement?.closest('[data-testid="terminal"]') !== null), 'Shift+F6: the terminal');
+    await page.keyboard.press('F6');
+    await axeCheck(page, 'the dashboard');
+
+    // Reduced motion: no transitions, and the cursor doesn't blink.
+    assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('button')!).transitionDuration), '1e-06s');
+    assert.deepEqual(errors, []);
+    await page.getByRole('button', { name: 'Stop' }).click();
+    await eventually(() => coordinator.sessions.views().find((v) => v.id === id)?.status !== 'running');
+    // Close & remove from the palette only opens the session's own confirmation; Esc there keeps the session.
+    await page.getByRole('button', { name: 'Close & remove' }).waitFor();
+    await page.getByRole('button', { name: 'Close & remove' }).focus();
+    await page.keyboard.press('Control+KeyK');
+    await page.keyboard.type('a11y');
+    await page.keyboard.press('Tab');
+    await palette.getByRole('option', { name: /^Close & remove .*\(asks first\)$/ }).click();
+    await page.getByRole('group', { name: 'Confirm removal' }).waitFor();
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Keep');
+    assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'nothing removed yet');
+    await page.keyboard.press('Escape');
+    await page.getByRole('group', { name: 'Confirm removal' }).waitFor({ state: 'detached' });
+    assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'kept');
+    // Esc puts focus back on Close & remove, as a dialog returns it to its opener (not on the page).
+    await page.waitForFunction(() => document.activeElement?.textContent?.trim() === 'Close & remove');
+    await context.close();
+  });
+
+  it('a held key acts only where it went down: held Enter never reaches the agent, Stop or Remove after a palette entry or a button moved focus', async () => {
+    const link = await openDashboard(paths, (await findCoordinator(paths))!, { print: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const { errors } = await watch(page);
+    await page.goto(link.codeUrl!);
+    /** Enter pressed and held: the first keydown, `repeats` auto-repeat keydowns ~30 ms apart, then the keyup. */
+    const holdEnter = async (repeats = 5) => {
+      await page.keyboard.down('Enter');
+      await new Promise((resolve) => setTimeout(resolve, 550));
+      for (let i = 0; i < repeats; i++) {
+        await page.keyboard.down('Enter'); // already down: Playwright sends it as a repeat
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      await page.keyboard.up('Enter');
+    };
+    const gots = async () => ((await terminalText(page)).match(/got/g) ?? []).length;
+
+    // A held Enter on New session opens the launcher once and doesn't submit it.
+    await page.getByRole('button', { name: 'New session' }).focus();
+    await holdEnter();
+    await page.getByRole('form', { name: 'New session' }).waitFor();
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByLabel('Name (optional)').fill('held-keys');
+    await page.getByRole('button', { name: 'Start session' }).click();
+    await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+    const id = coordinator.sessions.views().find((v) => v.name === 'held-keys')!.id;
+
+    // In the terminal a held key still repeats for the agent.
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.down('x');
+    for (let i = 0; i < 4; i++) await page.keyboard.down('x');
+    await page.keyboard.up('x');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got xxxxx'));
+
+    // 1. Palette, Tab, Open with a held Enter: focus lands in the terminal, and no repeat reaches the agent.
+    await page.keyboard.press('F6');
+    const before = await gots();
+    await page.keyboard.press('Control+KeyK');
+    const palette = page.getByRole('dialog', { name: 'Command palette' });
+    await palette.waitFor();
+    await page.keyboard.type('held-keys');
+    await page.keyboard.press('Tab');
+    await palette.getByRole('option').filter({ hasText: /^Open held-keys/ }).waitFor();
+    await holdEnter();
+    await palette.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.closest('[data-testid="terminal"]') !== null);
+    await page.keyboard.type('marker');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('got marker'));
+    assert.equal(await gots(), before + 1, 'only the line typed afterwards reached the agent');
+
+    // 2. Palette, Stop… with a held Enter: focus on Stop, and the session still runs.
+    await page.keyboard.press('F6');
+    await page.keyboard.press('Control+KeyK');
+    await page.keyboard.type('held-keys');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('ArrowDown');
+    await holdEnter();
+    await palette.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-action') === 'stop');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(coordinator.sessions.views().find((v) => v.id === id)?.status, 'running', 'a held Enter did not press Stop');
+
+    // IME: an Enter that commits composed text runs nothing in the palette, and a composing key is no shortcut.
+    await page.keyboard.press('Control+KeyK');
+    await page.keyboard.type('held');
+    await page.locator('#palette-input').dispatchEvent('keydown', { key: 'Enter', code: 'Enter', isComposing: true, keyCode: 229, bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await palette.count(), 1, 'the palette is still open');
+    await page.keyboard.press('Escape');
+    await palette.waitFor({ state: 'detached' });
+    await page.locator('.session-head [data-action="stop"]').dispatchEvent('keydown', { key: '?', code: 'Slash', shiftKey: true, isComposing: true, keyCode: 229, bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await page.locator('dialog[open]').count(), 0, 'no shortcut while composing');
+
+    // 3. Stopped: a held Enter on Close & remove opens the confirmation with Keep focused, and removes nothing;
+    // holding Enter on Remove itself needs a fresh press there.
+    await page.getByRole('button', { name: 'Stop' }).click();
+    await page.getByRole('button', { name: 'Close & remove' }).waitFor();
+    await page.getByRole('button', { name: 'Close & remove' }).focus();
+    await holdEnter();
+    const confirm = page.getByRole('group', { name: 'Confirm removal' });
+    await confirm.waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Keep');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'a held Enter removed nothing');
+    await confirm.getByRole('button', { name: 'Keep' }).click();
+    await confirm.waitFor({ state: 'detached' });
+    assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'kept');
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+
+  it('a slow launch starts one session: a held Enter on Start or in a field, and Enter pressed again, all wait for it', async () => {
+    const link = await openDashboard(paths, (await findCoordinator(paths))!, { print: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const { errors } = await watch(page);
+    await page.goto(link.codeUrl!);
+    let posts = 0;
+    // Every launch's request takes 800 ms, more than a key's repeat delay.
+    await page.route('**/api/sessions', async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      posts++;
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      return route.continue();
+    });
+    const holdEnter = async () => {
+      await page.keyboard.down('Enter');
+      await new Promise((resolve) => setTimeout(resolve, 550));
+      for (let i = 0; i < 8; i++) {
+        await page.keyboard.down('Enter');
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      await page.keyboard.up('Enter');
+    };
+    const named = (name: string) => coordinator.sessions.views().filter((v) => v.name === name).length;
+    const launch = async (name: string, press: () => Promise<void>) => {
+      await page.getByRole('button', { name: 'New session' }).click();
+      await page.getByLabel(/^Folder/).fill(work);
+      await page.getByLabel('Name (optional)').fill(name);
+      const before = posts;
+      await press();
+      await page.getByRole('form', { name: 'New session' }).waitFor({ state: 'detached' });
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      assert.equal(named(name), 1, `${name}: one session`);
+      assert.equal(posts - before, 1, `${name}: one request`);
+    };
+    await launch('slow-held-start', async () => {
+      await page.getByRole('button', { name: /^Start session/ }).focus();
+      await holdEnter();
+    });
+    await launch('slow-held-field', async () => {
+      await page.getByLabel('Name (optional)').focus();
+      await holdEnter();
+    });
+    // Enter pressed twice (not held: no repeat for the key guard to drop), and a double click: the launcher waits
+    // for the first request, and says so.
+    await launch('slow-twice', async () => {
+      await page.getByRole('button', { name: /^Start session/ }).focus();
+      await page.keyboard.press('Enter');
+      await page.getByRole('button', { name: 'Starting…' }).waitFor();
+      assert.equal(await page.getByRole('button', { name: 'Starting…' }).getAttribute('aria-disabled'), 'true');
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Starting…', 'focus stays on the button');
+      await page.keyboard.press('Enter');
+      await page.keyboard.press('Enter');
+    });
+    await launch('slow-double-click', () => page.getByRole('button', { name: /^Start session/ }).dblclick());
+    assert.deepEqual(errors, []);
+    await context.close();
   });
 
   it('is usable at 390x844: panes stack, nothing scrolls sideways, and the PTY keeps a usable size', async () => {

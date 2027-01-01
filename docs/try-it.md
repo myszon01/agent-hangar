@@ -178,7 +178,40 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    - in **New session**, type a folder: below it, a line says whether git has uncommitted work there ("Git: 1
      untracked file is not committed yet…"), that it isn't a repository, or that the folder isn't there. It only reads:
      nothing the repository configures (hooks, filters, fsmonitor) runs.
-9. **Restart Hangar under a running session** (reconnect): start a new session, click its terminal and type a
+9. **Keys, the palette and focus mode**, with the keyboard only. The rule: while the terminal has focus, every
+   key goes to the agent except **F6** (leave it, to the session's buttons) and **Shift+F6** (to its row in the
+   sidebar). Everywhere else these work, unless you are typing in a field:
+
+   | Keys | What it does |
+   |---|---|
+   | **Ctrl+K** (⌘K on a Mac) | The command palette |
+   | **Alt+N** (Ctrl+N too where the browser passes it on) | New session |
+   | **Alt+Z** | Focus mode: hide or show the sidebar and the inbox |
+   | **?** | The keyboard shortcuts |
+   | **F6** / **Shift+F6** | The next or previous pane: the sessions, the terminal, the inbox |
+   | **Alt+↑** / **Alt+↓** | In the sidebar: move the session to the group above or below |
+   | **]** / **[**, **Enter**, **d**, **Esc** | In the inbox: next, previous, open, dismiss, back to the terminal |
+   | **Esc** | In a dialog: close it; focus goes back where it was |
+
+   Your browser keeps **Ctrl+N** for a new window (Chrome never lets a page have it in a normal tab), so New
+   session is **Alt+N**. Try:
+   - click in a terminal and press Ctrl+K, Alt+N, Alt+Z and **?**: nothing opens, and the agent gets the keys
+     (Ctrl+K in a shell cuts to the end of the line). Press **F6**: focus is on **Stop**;
+   - **Ctrl+K**, type part of a session's name, **Enter**: you are in its terminal. **Ctrl+K**, a name, **Tab**: its
+     actions. **Stop…** takes you to its **Stop** button and stops nothing; on an ended session **Close & remove…**
+     shows the usual "Remove this session…?" with **Keep** (Esc keeps it too);
+   - **Ctrl+K** and type `>`: every command with its shortcut. `>focus`, **Enter**: the sidebar and the inbox go,
+     and a bar says "Focus mode" (with "◆ 1 needs you" when something waits). **Alt+Z** brings them back;
+   - **?** lists every shortcut; **Esc** closes it, and focus is back where it was;
+   - a held key acts only where you pressed it: in the palette, pick **Open** for a running session and hold
+     **Enter** for a second. You land in its terminal and the agent gets no Enter (a held key in the terminal still
+     repeats as usual). Holding Enter on **Close & remove** opens the question with **Keep** selected, and removes
+     nothing; **Esc** there puts you back on **Close & remove**. Holding Enter on **Start session** (or pressing it
+     twice) starts one session: the button says **Starting…** until it has;
+   - with a screen reader (VoiceOver, NVDA): when a session starts waiting it says "<its name> needs you. 1 needs
+     you.", at most every few seconds, and never what the agent wrote (the command or the prompt's text). With reduced motion turned on in your system, nothing animates and the
+     terminal cursor doesn't blink.
+10. **Restart Hangar under a running session** (reconnect): start a new session, click its terminal and type a
    few characters. In the first terminal press Ctrl+C (or run `agent-hangar stop` in another). You should see:
    - the banner **Lost connection to Hangar**, and over the terminal **Reconnecting in 2s… Agents keep running.
      What you type now is not sent.** (counting down to the next try; just **Reconnecting…** while it tries) and a **Retry now** button.
@@ -190,7 +223,7 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
 
    The session kept running while Hangar was stopped. The tab retries quickly at first, then every 10 seconds at
    most; when the computer comes back online or the tab is shown again, it tries at once.
-10. **Stop Hangar**: press Ctrl+C in the first terminal (or close it), or run `agent-hangar stop`. An open
+11. **Stop Hangar**: press Ctrl+C in the first terminal (or close it), or run `agent-hangar stop`. An open
    dashboard tab then says **Lost connection to Hangar**. It reconnects by itself if Hangar comes back at the same
    address and you haven't reloaded it. After a reload, or if Hangar restarted on another port, run
    `agent-hangar open`. A tab never sends its sign-in to a program that can't prove it is Hangar; if its sign-in no
@@ -413,7 +446,7 @@ collect this for you, comes in step 10.)
 - You answer permission prompts in the terminal, not in the Inbox (deciding from Hangar is planned for v0.2).
   The inbox's preview and **Why:** are for Claude Code only (its tool hooks); other agents' items have their
   message, and an unknown risk.
-- Not yet: the command palette, Ctrl+N, the focus toggle, settings and themes.
+- Not yet: settings and themes. Ctrl+N opens a browser window in a normal tab; New session is Alt+N (step 9).
 - After a session ends you see its last 64 KiB of output, and **Open full log** shows the last 256 KiB as plain
   text. If the session host itself stopped (a crash, or the computer restarted), the session shows as lost and its
   output is gone.

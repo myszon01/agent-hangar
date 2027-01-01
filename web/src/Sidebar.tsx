@@ -821,11 +821,12 @@ export function Sidebar(props: {
                   Delete {group.name}? Its {group.sessionIds.length === 1 ? 'session goes back to its repository group' : `${group.sessionIds.length} sessions go back to their repository groups`}; nothing is stopped.
                 </p>
                 <div className="actions">
-                  <button type="button" className="danger" autoFocus onClick={() => remove(group)}>
+                  <button type="button" className="danger" onClick={() => remove(group)}>
                     Delete group
                   </button>
                   <button
                     type="button"
+                    autoFocus
                     onClick={() => {
                       setConfirmDelete(undefined);
                       root.current?.querySelector<HTMLElement>(`[data-group-menu="${CSS.escape(group.id)}"]`)?.focus();

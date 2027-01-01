@@ -16,6 +16,41 @@ import { Terminal } from './Terminal.tsx';
 import { Sidebar } from './Sidebar.tsx';
 import { UsagePanel } from './UsagePanel.tsx';
 import { restoreWarning } from './restore-warning.ts';
+import { Palette, ShortcutsDialog, type PaletteEntry } from './Palette.tsx';
+import { announce, type AnnounceState } from './announce.ts';
+import { usePending } from './pending.ts';
+import { SHORTCUTS, globalAction, shortcutKeys, shortcutsAllowedAt, type GlobalAction } from './shortcuts.ts';
+
+/** The rule the shortcuts follow, as the help dialog and try-it state it. */
+const KEY_RULE =
+  "While the terminal has focus, every key goes to the agent except F6 and Shift+F6, which leave it. Elsewhere the shortcuts work unless you're typing in a field. Your browser keeps Ctrl+N for a new window, so New session is Alt+N.";
+
+/**
+ * Announces what changed for a screen reader, politely and at most every ANNOUNCE_MS: the latest summary of the
+ * sessions that need you and who just started to, never one message per event (announce.ts says what).
+ */
+const ANNOUNCE_MS = 4000;
+function Announcer(props: { message: string | undefined }) {
+  const [said, setSaid] = useState('');
+  const last = useRef(0);
+  const pending = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => {
+    if (props.message === undefined) return;
+    const message = props.message;
+    clearTimeout(pending.current);
+    const wait = Math.max(0, last.current + ANNOUNCE_MS - Date.now());
+    pending.current = setTimeout(() => {
+      last.current = Date.now();
+      setSaid(message);
+    }, wait);
+    return () => clearTimeout(pending.current);
+  }, [props.message]);
+  return (
+    <div className="visually-hidden" role="status" aria-live="polite" data-testid="announcer">
+      {said}
+    </div>
+  );
+}
 import { GROUP_LIMITS, GROUP_LIMIT_TEXT, groupNameError, groupNameLength, type GroupModel } from '../../src/protocol/groups.ts';
 
 /** Shape and word for each state (section 6.1): never colour alone. */
@@ -229,10 +264,40 @@ export function App() {
   }, []);
   // The session whose terminal is open: it stays on screen (last output) after the session ends.
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const { pending, start } = usePending();
+  // Esc on the removal question puts focus back on Close & remove, as a dialog returns it to its opener.
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const refocusClose = useRef(false);
+  useEffect(() => {
+    if (!confirmRemove && refocusClose.current) {
+      refocusClose.current = false;
+      closeButton.current?.focus();
+    }
+  }, [confirmRemove]);
   const [error, setError] = useState<string | undefined>();
   const [launching, setLaunching] = useState(false);
   const [connection, setConnection] = useState<'ok' | 'lost' | 'impostor'>('ok');
   const inboxRef = useRef<HTMLElement | null>(null);
+  const [palette, setPalette] = useState(false);
+  const [help, setHelp] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
+  /** Where focus was when a dialog opened: it goes back there when the dialog closes without acting. */
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const openDialog = (open: () => void) => {
+    returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    open();
+  };
+  const restoreFocus = () => {
+    const el = returnFocus.current;
+    returnFocus.current = null;
+    // After React has removed the dialog, and only if focus was lost (on the page itself, gone with the dialog, or
+    // still in one): the browser often puts it back on its own, and by then the person may have moved on.
+    setTimeout(() => {
+      const at = document.activeElement;
+      if (at !== null && at !== document.body && at.isConnected && at.closest('dialog') === null) return;
+      (el !== null && el.isConnected ? el : document.querySelector<HTMLElement>('main'))?.focus();
+    }, 0);
+  };
   // The clock snoozes are read with: it ticks when the next timed snooze ends, so the item shows again.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -322,6 +387,103 @@ export function App() {
   const running = current !== undefined && (current.status === 'running' || current.status === 'starting');
   const waiting = needsYou(state?.sessions ?? [], state?.inbox ?? [], now);
 
+  // What the announcer says: only Hangar's own words (announce.ts), never an item's title or command.
+  const announced = useRef<AnnounceState | undefined>(undefined);
+  const [announcement, setAnnouncement] = useState<string | undefined>();
+  useEffect(() => {
+    if (state === undefined) return;
+    const next = announce(announced.current, state.sessions, state.inbox, now);
+    announced.current = next.state;
+    if (next.message !== undefined) setAnnouncement(next.message);
+  }, [state, now]);
+  const setFocusNote = setAnnouncement;
+
+  /** F6 outside the terminal: the next pane (sessions, terminal, inbox), skipping hidden ones. */
+  const movePane = useCallback((step: 1 | -1) => {
+    const panes = [
+      { root: document.querySelector<HTMLElement>('.sidebar'), target: () => document.querySelector<HTMLElement>('.sidebar [data-session][aria-current="true"]') ?? document.querySelector<HTMLElement>('.sidebar button') },
+      { root: document.querySelector<HTMLElement>('main'), target: () => document.querySelector<HTMLElement>('[data-testid="terminal"] textarea') ?? document.querySelector<HTMLElement>('main') },
+      { root: inboxRef.current, target: () => inboxRef.current?.querySelector<HTMLElement>('.item-open') ?? inboxRef.current },
+    ].filter((p) => p.root !== null && !p.root.hidden);
+    if (panes.length === 0) return;
+    const at = panes.findIndex((p) => p.root!.contains(document.activeElement));
+    const next = panes[(at === -1 ? 0 : at + step + panes.length) % panes.length]!;
+    next.target()?.focus();
+  }, []);
+  const toggleFocusMode = useCallback(() => {
+    setFocusMode((on) => {
+      setFocusNote(on ? 'Focus mode off: the sidebar and the inbox are back.' : 'Focus mode on: the sidebar and the inbox are hidden.');
+      return !on;
+    });
+  }, []);
+  const actOn = useCallback(
+    (action: GlobalAction) => {
+      if (action === 'palette') openDialog(() => setPalette(true));
+      else if (action === 'help') openDialog(() => setHelp(true));
+      else if (action === 'new-session') openDialog(() => setLaunching(true));
+      else if (action === 'focus-mode') toggleFocusMode();
+      else movePane(action === 'next-pane' ? 1 : -1);
+    },
+    [toggleFocusMode, movePane],
+  );
+  useEffect(() => {
+    if (phase !== 'ready') return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat) return;
+      const action = globalAction(e);
+      if (action === undefined || !shortcutsAllowedAt(document.activeElement, action)) return;
+      if (palette || help || launching) return;
+      e.preventDefault();
+      actOn(action);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [phase, palette, help, launching, actOn]);
+
+  const focusLater = (selector: string) => setTimeout(() => document.querySelector<HTMLElement>(selector)?.focus(), 50);
+  const paletteCommands: PaletteEntry[] = [
+    { id: 'new-session', label: 'New session', hint: shortcutKeys('new-session'), run: () => setLaunching(true) }, // focus then goes to the launcher, and back to where the palette was opened
+    { id: 'focus-mode', label: focusMode ? 'Leave focus mode (show the sidebar and the inbox)' : 'Focus mode (hide the sidebar and the inbox)', hint: shortcutKeys('focus-mode'), run: toggleFocusMode },
+    { id: 'help', label: 'Keyboard shortcuts', hint: shortcutKeys('help'), run: () => setHelp(true) },
+    { id: 'to-inbox', label: 'Go to the inbox', run: () => {
+      if (focusMode) toggleFocusMode();
+      setTimeout(() => (inboxRef.current?.querySelector<HTMLElement>('.item-open') ?? inboxRef.current)?.focus(), 50);
+    } },
+    { id: 'to-terminal', label: 'Go to the terminal', hint: 'F6 leaves it', run: () => focusLater('[data-testid="terminal"] textarea') },
+    { id: 'to-sidebar', label: 'Go to the sessions', run: () => {
+      if (focusMode) toggleFocusMode();
+      focusLater('.sidebar [data-session][aria-current="true"], .sidebar button');
+    } },
+  ];
+  const paletteActions = (id: string): PaletteEntry[] => {
+    const s = sessions.get(id);
+    if (s === undefined) return [];
+    const live = s.status === 'running' || s.status === 'starting';
+    const out: PaletteEntry[] = [{ id: 'open', label: `Open ${s.name}`, hint: 'Enter', run: () => {
+      select(id);
+      focusLater('[data-testid="terminal"] textarea');
+    } }];
+    // Never run from here: each takes you to the session's own control, which asks or acts as it always does.
+    if (s.status === 'running') out.push({ id: 'stop', label: `Stop ${s.name}… (goes to its Stop button)`, run: () => {
+      select(id);
+      focusLater('.session-head [data-action="stop"]');
+    } });
+    if (!live) out.push({ id: 'remove', label: `Close & remove ${s.name}… (asks first)`, run: () => {
+      select(id);
+      setTimeout(() => setConfirmRemove(true), 0);
+    } });
+    out.push({ id: 'menu', label: `More for ${s.name}: rename, colour, hide… (its ⋯ menu)`, run: () => {
+      if (focusMode) toggleFocusMode();
+      focusLater(`[data-session-menu="${CSS.escape(id)}"]`);
+    } });
+    return out;
+  };
+  const groupOf = new Map((state?.sidebar ?? []).flatMap((g) => g.sessionIds.map((sid) => [sid, g.name] as const)));
+  const paletteSessions = (state?.sidebar ?? []).flatMap((g) => g.sessionIds).flatMap((sid) => {
+    const s = sessions.get(sid);
+    return s === undefined ? [] : [{ id: s.id, name: s.name, detail: `${groupOf.get(s.id) ?? ''} ${s.cwd} ${s.kind}`, status: statusText(s) }];
+  });
+
   if (phase === 'signing-in') return <main className="center">Signing in…</main>;
   if (phase === 'signed-out') {
     return (
@@ -338,12 +500,46 @@ export function App() {
   }
 
   return (
-    <div className="app">
-      <aside className="sidebar" aria-label="Sessions">
+    <div className={`app${focusMode ? ' focus-mode' : ''}`}>
+      <Announcer message={announcement} />
+      {palette && (
+        <Palette
+          sessions={paletteSessions}
+          commands={paletteCommands}
+          actionsFor={paletteActions}
+          onClose={(ran) => {
+            setPalette(false);
+            if (!ran) restoreFocus();
+            else returnFocus.current = null;
+          }}
+        />
+      )}
+      {help && (
+        <ShortcutsDialog
+          shortcuts={SHORTCUTS}
+          rule={KEY_RULE}
+          onClose={() => {
+            setHelp(false);
+            restoreFocus();
+          }}
+        />
+      )}
+      <aside className="sidebar" aria-label="Sessions" hidden={focusMode}>
         <div className="sidebar-head">
           <h1>Agent Hangar</h1>
-          <button type="button" onClick={() => setLaunching(true)}>
+          <button type="button" onClick={() => openDialog(() => setLaunching(true))} aria-keyshortcuts="Alt+N">
             New session
+          </button>
+        </div>
+        <div className="sidebar-tools">
+          <button type="button" onClick={() => openDialog(() => setPalette(true))} aria-keyshortcuts="Control+K Meta+K">
+            Commands <kbd>Ctrl+K</kbd>
+          </button>
+          <button type="button" onClick={() => openDialog(() => setHelp(true))} aria-keyshortcuts="Shift+?">
+            Shortcuts <kbd>?</kbd>
+          </button>
+          <button type="button" onClick={toggleFocusMode} aria-keyshortcuts="Alt+Z" aria-pressed={focusMode}>
+            Focus mode
           </button>
         </div>
         {waiting.count > 0 && (
@@ -374,7 +570,15 @@ export function App() {
         {state?.usage !== undefined && <UsagePanel usage={state.usage} onChanged={() => void refresh()} />}
       </aside>
 
-      <main className="main">
+      <main className="main" tabIndex={-1}>
+        {focusMode && (
+          <p className="focus-bar">
+            Focus mode: the sidebar and the inbox are hidden{waiting.count > 0 ? ` (◆ ${needsYouText(waiting)})` : ''}.{' '}
+            <button type="button" onClick={toggleFocusMode} aria-keyshortcuts="Alt+Z">
+              Show them <kbd>Alt+Z</kbd>
+            </button>
+          </p>
+        )}
         {connection === 'lost' && (
           <div className="error" role="alert">
             Lost connection to Hangar; what you see may be out of date. This tab reconnects if Hangar comes back at this address ({location.host}). If it
@@ -392,13 +596,16 @@ export function App() {
             {error} <button type="button" onClick={() => setError(undefined)}>Dismiss</button>
           </div>
         )}
-        {launching && state !== undefined && <Launcher groups={state.groups} onCancel={() => setLaunching(false)} onLaunch={(body) => run(async () => {
+        {launching && state !== undefined && <Launcher groups={state.groups} onCancel={() => {
+          setLaunching(false);
+          restoreFocus();
+        }} onLaunch={(body) => start('launch', () => run(async () => {
           // A new group goes with the launch: the coordinator makes it only once the session has started.
           const res = await api<{ session: SessionView; launchToken?: string }>('POST', '/api/sessions', body);
           launchedHere.current.set(res.session.id, Promise.resolve(res.launchToken));
           setLaunching(false);
           setSelected(res.session.id);
-        })} />}
+        }))} />}
         {current === undefined ? (
           <div className="center">
             {state?.sessions.length ? (
@@ -408,7 +615,7 @@ export function App() {
                 <h2 id="first-run">No sessions yet</h2>
                 <p>Pick a folder and an agent: Hangar starts it in a terminal here, with its hooks, and tells you when it needs you.</p>
                 <div className="actions">
-                  <button type="button" className="primary" onClick={() => setLaunching(true)}>Start your first session</button>
+                  <button type="button" className="primary" onClick={() => openDialog(() => setLaunching(true))}>Start your first session</button>
                 </div>
               </section>
             )}
@@ -429,9 +636,13 @@ export function App() {
                 )}
               </div>
               <span className="badge">{statusText(current)}</span>
-              {current.status === 'running' && <button type="button" onClick={() => void run(() => api('POST', `/api/sessions/${current.id}/stop`, {}))}>Stop</button>}
+              {current.status === 'running' && (
+                <button type="button" data-action="stop" aria-disabled={pending(`stop:${current.id}`) || undefined} onClick={() => void start(`stop:${current.id}`, () => run(() => api('POST', `/api/sessions/${current.id}/stop`, {})))}>
+                  Stop
+                </button>
+              )}
               {!running && !confirmRemove && (
-                <button type="button" onClick={() => setConfirmRemove(true)}>
+                <button type="button" ref={closeButton} onClick={() => setConfirmRemove(true)}>
                   Close &amp; remove
                 </button>
               )}
@@ -441,16 +652,20 @@ export function App() {
                   role="group"
                   aria-label="Confirm removal"
                   onKeyDown={(e) => {
-                    if (e.key === 'Escape') setConfirmRemove(false);
+                    if (e.key !== 'Escape') return;
+                    e.stopPropagation();
+                    refocusClose.current = true;
+                    setConfirmRemove(false);
                   }}
                 >
                   Remove this session and its inbox items?
-                  <button type="button" className="danger" autoFocus onClick={() => void run(async () => {
+                  {/* Keep has focus: Enter or a held key never removes (section 6.14). */}
+                  <button type="button" className="danger" aria-disabled={pending(`remove:${current.id}`) || undefined} onClick={() => void start(`remove:${current.id}`, () => run(async () => {
                     await api('DELETE', `/api/sessions/${current.id}`);
                     setConfirmRemove(false);
                     setSelected(undefined);
-                  })}>Remove</button>
-                  <button type="button" onClick={() => setConfirmRemove(false)}>Keep</button>
+                  }))}>Remove</button>
+                  <button type="button" autoFocus onClick={() => setConfirmRemove(false)}>Keep</button>
                 </span>
               )}
             </header>
@@ -484,6 +699,7 @@ export function App() {
       </main>
 
       <Inbox
+        hidden={focusMode}
         inbox={state?.inbox ?? []}
         loaded={state !== undefined}
         review={state?.review ?? []}
@@ -509,7 +725,10 @@ type LaunchBody = { kind: AgentKind; cwd: string; name?: string; model?: string;
 const AUTO_GROUP = '';
 const NEW_GROUP = 'new';
 
-function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (body: LaunchBody) => void }) {
+function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (body: LaunchBody) => Promise<void> }) {
+  // One launch at a time: while its request is on its way, Start does nothing (a held Enter, a double click).
+  const { pending: launchPending, start: launchOnce } = usePending();
+  const starting = launchPending('launch');
   const [cwd, setCwd] = useState('');
   const [group, setGroup] = useState(AUTO_GROUP);
   const [newGroup, setNewGroup] = useState('');
@@ -572,16 +791,16 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
       onSubmit={(e) => {
         e.preventDefault();
         const m = model.trim();
-        if (modelInvalid || capInvalid || newGroupError !== undefined) return;
+        if (starting || modelInvalid || capInvalid || newGroupError !== undefined) return;
         localStorage.setItem('agent-hangar:last-kind', kind);
-        props.onLaunch({
+        void launchOnce('launch', () => props.onLaunch({
           kind,
           cwd: cwd.trim(),
           ...(name.trim() !== '' && { name: name.trim() }),
           ...(m !== '' && agent?.model.supported !== false && { model: m }),
           ...(capAllowed && capValue !== undefined && { spendCapUsd: capValue }),
           ...(group === NEW_GROUP ? { newGroup: newGroup.trim() } : group !== AUTO_GROUP && { groupId: group }),
-        });
+        }));
       }}
     >
       <h2>New session</h2>
@@ -678,7 +897,7 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
         {agent === undefined ? '' : capAllowed ? `${CAP_NOTE} ${agent.label}: ${agent.spend.source}` : agent.spend.source}
       </p>
       <div className="row">
-        <button type="submit">Start session</button>
+        <button type="submit" aria-disabled={starting || undefined}>{starting ? 'Starting…' : 'Start session'}</button>
         <button type="button" onClick={props.onCancel}>
           Cancel
         </button>

@@ -35,29 +35,68 @@ import { decodeOutputFrame } from '../../src/protocol/terminal.ts';
 
 const SRC = fileURLToPath(new URL('../../src', import.meta.url));
 const root = mkdtempSync(path.join(tmpdir(), 'ah-sessions-'));
-const hostPids = new Set<number>();
-after(() => {
-  for (const pid of hostPids) {
+/** Every set of paths a test here used: their hosts are asked at the end what still runs. */
+const allPaths = new Set<string>();
+
+/** Whether `pid` is still running; ESRCH (gone) and EPERM (no longer ours to signal) count as gone. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+after(async () => {
+  // Stop only what a live session host reports: its running sessions (the host kills each agent itself) and the
+  // host's own PID, read from it now. Never a PID from a file or from earlier, which may be another program's by
+  // now. Then wait until they have exited: on Windows a process keeps its working folder (inside root) busy until
+  // it is gone, and an agent whose host was killed can take seconds to go.
+  const pids: number[] = [];
+  for (const json of allPaths) {
+    const paths = JSON.parse(json) as Paths;
+    if (!existsSync(paths.runtime)) continue;
+    let client: HostClient | undefined;
     try {
-      process.kill(pid, 'SIGKILL');
+      client = await HostClient.connect(hostEndpoint(paths), loadOrCreateHostSecret(paths), { retryMs: 0, requestTimeoutMs: 2000 });
+      const live = (await client.list()).filter((session) => session.running);
+      for (const session of live) {
+        pids.push(session.pid);
+        await client.kill(session.hostId).catch(() => {});
+      }
+      const host = (await client.info()).pid;
+      client.close();
+      client = undefined;
+      pids.push(host);
+      try {
+        process.kill(host, 'SIGKILL');
+      } catch {
+        // Gone already.
+      }
     } catch {
-      // Gone already.
+      // No host answers there: nothing of it runs.
+    } finally {
+      client?.close();
     }
   }
+  const until = Date.now() + 30_000;
+  while (pids.some(alive) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 100));
   const unlock = (dir: string) => {
     chmodSync(dir, 0o755);
     for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) unlock(path.join(dir, e.name));
   };
   unlock(root);
-  // Windows keeps a folder busy for a moment after a killed agent (or the host) exits: retry for up to 5 s, so
-  // one failed test doesn't fail the whole file.
+  // Windows can still hold a folder for a moment after its last process has exited: retry for up to 5 s.
   rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 });
 
 let n = 0;
 function fresh() {
   const dir = path.join(root, String(n++));
-  return { state: path.join(dir, 'state'), runtime: path.join(dir, 'run'), config: path.join(dir, 'config') };
+  const paths = { state: path.join(dir, 'state'), runtime: path.join(dir, 'run'), config: path.join(dir, 'config') };
+  allPaths.add(JSON.stringify(paths));
+  return paths;
 }
 type Paths = ReturnType<typeof fresh>;
 const quiet = () => {};
@@ -83,6 +122,7 @@ interface Harness {
 }
 
 async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; capStopWaitMs?: number; log?: (line: string) => void; adapters?: AgentAdapters; agentEnv?: NodeJS.ProcessEnv } = {}): Promise<Harness> {
+  allPaths.add(JSON.stringify(paths));
   const fake = fakeAdapters();
   const control = fake.control;
   const adapters = options.adapters ?? fake.adapters;
@@ -96,12 +136,8 @@ async function harness(paths: Paths = fresh(), options: { version?: string; wrap
     ...(options.agentEnv !== undefined && { agentEnv: options.agentEnv }),
     ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),
     ...(options.capStopWaitMs !== undefined && { capStopWaitMs: options.capStopWaitMs }),
-    // Every host a test connects to is killed at the end, even one connected before this function returns.
-    hostConnector: async (o) => {
-      const host = await connect(o);
-      hostPids.add(host.info.pid);
-      return host;
-    },
+    // Every host is asked at the end what still runs there (its paths are in allPaths), and stopped.
+    hostConnector: connect,
   });
   const port = coordinator.port;
   const origin = `http://127.0.0.1:${port}`;
@@ -1646,7 +1682,6 @@ describe('sessions: upgrades', () => {
     const paths = fresh();
     const old = await installVersion(paths, '0.0.1', packageCopyFiles({ distRoot: SRC }));
     const started = await startHost(paths, { hostEntry: old.hostEntry, versionId: old.id });
-    hostPids.add(started.info.pid);
     started.client.close();
 
     // Idle: drained and replaced by a host from this coordinator's copy (0.0.0).
@@ -1926,6 +1961,11 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
         assert.equal((await h.api('PATCH', '/api/usage/prefs', { codexPlanLimits: true })).status, 200);
         const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'codex', cwd: work }));
         await eventually(() => h.coordinator.sessions.record(s.id)?.agentVersion === version);
+        // The turn's input only once the agent is up and reading (its banner is out): on Windows, input sent into
+        // the pseudo-terminal before the program has attached can be lost, and then no turn ends.
+        const v = await viewer(h, s.id);
+        await eventually(() => v.output().includes('ready'));
+        v.ws.close();
         const onDisk = JSON.parse(readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; agentVersion?: string }[] };
         assert.equal(onDisk.sessions.find((r) => r.id === s.id)?.agentVersion, version, 'kept in sessions.json');
         h.coordinator.hosts.current!.client.write(h.coordinator.sessions.record(s.id)!.hostTarget!.hostId, 'stop\r');

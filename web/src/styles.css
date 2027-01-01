@@ -987,3 +987,145 @@ button.danger,
   box-shadow: 0 2px 8px rgb(0 0 0 / 15%);
   overflow-wrap: anywhere;
 }
+
+/* Step 8e: the palette, the shortcuts, focus mode. */
+[hidden] {
+  display: none !important;
+}
+
+.sidebar-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.sidebar-tools button {
+  font-size: 12px;
+}
+
+kbd {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.app.focus-mode {
+  grid-template-columns: 1fr;
+}
+
+.focus-bar {
+  margin: 0 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.palette-dialog {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  width: min(640px, calc(100vw - 24px));
+  margin-top: 12vh;
+}
+
+.palette-dialog::backdrop {
+  background: rgb(0 0 0 / 40%);
+}
+
+.palette {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  display: grid;
+  gap: 8px;
+  color: var(--text);
+}
+
+.palette input {
+  font-size: 15px;
+  padding: 8px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.palette-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+.palette-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+/* The active entry is marked by an outline and a mark, not by colour alone. */
+.palette-list li.active {
+  outline: 2px solid var(--focus, #3b82f6);
+  outline-offset: -2px;
+}
+
+.palette-list li.active .palette-label::before {
+  content: '▸ ';
+}
+
+.palette-hint {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.shortcuts dl {
+  margin: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.shortcuts .shortcut {
+  display: grid;
+  grid-template-columns: minmax(120px, 40%) 1fr;
+  gap: 8px;
+}
+
+.shortcuts dd {
+  margin: 0;
+}
+
+.shortcuts h3 {
+  margin: 8px 0 4px;
+  font-size: 13px;
+}
+
+/* Visible focus everywhere. */
+:focus-visible {
+  outline: 2px solid var(--focus, #3b82f6);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* A request on its way (section 6.14): the button keeps focus but does nothing until it settles. */
+button[aria-disabled='true'] {
+  opacity: 0.6;
+  cursor: progress;
+}

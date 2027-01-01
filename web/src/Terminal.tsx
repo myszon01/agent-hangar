@@ -74,7 +74,7 @@ export function Terminal({ sessionId, claimLaunch, endedReason }: { sessionId: s
   useEffect(() => {
     const element = host.current;
     if (element === null) return;
-    const term = new XTerm({ allowProposedApi: true, cursorBlink: true, scrollback: 5000, fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: 13, screenReaderMode: false });
+    const term = new XTerm({ allowProposedApi: true, cursorBlink: !window.matchMedia('(prefers-reduced-motion: reduce)').matches, scrollback: 5000, fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: 13, screenReaderMode: false });
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.loadAddon(new Unicode11Addon());
