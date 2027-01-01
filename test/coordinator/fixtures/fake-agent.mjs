@@ -35,7 +35,9 @@ const ALLOWED = ['AGENT_HANGAR_SESSION_ID', 'AGENT_HANGAR_URL', 'AGENT_HANGAR_DI
 const dir = option('--dir');
 if (dir !== undefined) {
   writeFileSync(
-    path.join(dir, `started-${process.pid}.json`),
+    // One file per start, never per PID alone: Windows reuses a PID soon, so a resumed agent would overwrite the
+    // previous run's file and the count of starts would not go up.
+    path.join(dir, `started-${process.pid}-${randomUUID()}.json`),
     JSON.stringify({ args, cwd: process.cwd(), sessionId: process.env.AGENT_HANGAR_SESSION_ID ?? null, secretSeen: Object.keys(process.env).filter((k) => k.startsWith('AGENT_HANGAR_') && !ALLOWED.includes(k)), hooks: process.env.AGENT_HANGAR_HOOK_TOKEN !== undefined, hookToken: process.env.AGENT_HANGAR_HOOK_TOKEN ?? null }),
   );
 }
