@@ -59,6 +59,14 @@ export function parseResumeRequest(body: unknown): { spendCapMicroUsd?: number }
   return cap === undefined ? undefined : { spendCapMicroUsd: cap };
 }
 
+/**
+ * Restart fresh takes no fields: it keeps the session's spend cap, which counts from $0 again (section 6.12). A
+ * cap change there would be a second way to set one, so any field is refused rather than ignored.
+ */
+export function isEmptyActionBody(body: unknown): boolean {
+  return body === undefined || body === null || (isRecord(body) && Object.keys(body).length === 0);
+}
+
 export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
   if (!isRecord(body) || !onlyKeys(body, ['kind', 'cwd', 'name', 'groupId', 'newGroup', 'model', 'spendCapUsd', 'cols', 'rows'])) return undefined;
   const { kind, cwd, name, groupId, newGroup, model, spendCapUsd, cols, rows } = body;

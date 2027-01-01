@@ -1780,6 +1780,9 @@ describe('sessions: the spend cap', () => {
       assert.equal(view().spendCap?.reached, true, '$1.32 + $0.20 reaches the raised $1.50');
       await eventually(() => view().status === 'exited');
       assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, {})).status, 409);
+      // Restart fresh takes no fields (a cap there would be ignored, so it is refused), and nothing starts.
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/restart`, { spendCapUsd: 5 })).status, 400);
+      assert.equal(view().status, 'exited');
       // Restart fresh: a new run with a fresh basis, so the cap counts from $0 again.
       await run('restart');
       assert.deepEqual(view().spendCap, { microUsd: 1_500_000, usedMicroUsd: 0, reached: false, totalMicroUsd: 1_520_000 });

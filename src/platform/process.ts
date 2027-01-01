@@ -4,8 +4,9 @@
  * Node has no getpgid, so the group and session IDs are read from /proc on Linux and from `ps` on macOS. The
  * host signals a group only when the leader it spawned still leads it.
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 
 export interface ProcessGroupInfo {
   pgid: number;
@@ -74,4 +75,62 @@ export async function leadsOwnGroup(pid: number, platform: NodeJS.Platform = pro
   const info = await readProcessGroup(pid, platform);
   if (info === undefined) return false;
   return info.pgid === pid && (info.sid === undefined || info.sid === pid);
+}
+
+/** Ends a process and everything it started: its process group on POSIX (spawned `detached`), its tree on Windows. */
+export function killTree(pid: number | undefined): void {
+  if (pid === undefined) return;
+  try {
+    if (process.platform === 'win32') {
+      const taskkill = path.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+      spawn(taskkill, ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {});
+    } else process.kill(-pid, 'SIGKILL');
+  } catch {
+    // Gone already.
+  }
+}
+
+/**
+ * Runs a short command off the event loop, as an argument array: its own process group (its tree on Windows), its
+ * stdout kept up to `maxBytes`, and the whole group ended at `timeoutMs` or once that much output arrived. Resolves
+ * to its stdout, or undefined if it failed, timed out or could not start; never rejects.
+ */
+export function runBounded(file: string, args: readonly string[], options: { env: NodeJS.ProcessEnv; timeoutMs: number; maxBytes: number }): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    let out = '';
+    let bytes = 0;
+    let settled = false;
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(file, [...args], { env: options.env, stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32', windowsHide: true });
+    } catch {
+      return resolve(undefined);
+    }
+    const finish = (value: string | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      killTree(child.pid);
+      finish(undefined);
+    }, options.timeoutMs);
+    child.stdout!.on('data', (chunk: Buffer) => {
+      if (bytes >= options.maxBytes) return;
+      const part = chunk.subarray(0, options.maxBytes - bytes);
+      bytes += part.length;
+      out += part.toString('utf8');
+      if (bytes >= options.maxBytes) {
+        killTree(child.pid);
+        finish(out);
+      }
+    });
+    child.once('error', () => finish(undefined));
+    child.once('close', (code) => {
+      // A grandchild may outlive the command: end the group either way.
+      killTree(child.pid);
+      finish(code === 0 ? out : undefined);
+    });
+  });
 }

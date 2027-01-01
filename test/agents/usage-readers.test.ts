@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { claudeAccount } from '../../src/agents/claude.ts';
-import { CODEX_LOG_LIMITS, findCodexLog, findCodexLogEntry, readCodexLogTail, readCodexUsage } from '../../src/agents/codex.ts';
+import { CODEX_LOG_LIMITS, codexVersion, findCodexLog, findCodexLogEntry, readCodexLogTail, readCodexUsage } from '../../src/agents/codex.ts';
 
 const home = mkdtempSync(path.join(os.tmpdir(), 'hangar-codex-home-'));
 after(() => rmSync(home, { recursive: true, force: true }));
@@ -72,6 +72,44 @@ describe('the Codex log reader against a swapped file', { skip: process.platform
     rmSync(file);
     execFileSync('mkfifo', [file]);
     assert.equal(findCodexLog(home, thread, now), undefined);
+  });
+});
+
+describe('the Codex version probe', { skip: process.platform === 'win32' && 'a POSIX shell script as the fake codex' }, () => {
+  it('runs off the event loop and ends the whole group at 2 s: a codex that ignores SIGTERM leaves nothing behind', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'hangar-codex-probe-'));
+    try {
+      const pidFile = path.join(dir, 'grandchild.pid');
+      const script = path.join(dir, 'codex.sh');
+      // Ignores SIGTERM, and a grandchild keeps stdout open.
+      writeFileSync(script, `trap '' TERM\nsh -c 'echo $$ > "${pidFile}"; exec sleep 60' &\nsleep 60\n`);
+      let ticks = 0;
+      const ticker = setInterval(() => ticks++, 50);
+      const started = Date.now();
+      const version = await codexVersion({ executable: '/bin/sh', prefixArgs: [script] }, { PATH: process.env['PATH'] ?? '' });
+      clearInterval(ticker);
+      const took = Date.now() - started;
+      assert.equal(version, undefined);
+      assert.ok(took >= 1900 && took < 3000, `${took} ms`);
+      assert.ok(ticks >= 30, `the event loop kept running (${ticks} ticks)`);
+      const pid = Number(readFileSync(pidFile, 'utf8'));
+      const until = Date.now() + 2000;
+      let alive = true;
+      while (alive && Date.now() < until) {
+        try {
+          process.kill(pid, 0);
+          await new Promise((r) => setTimeout(r, 25));
+        } catch {
+          alive = false;
+        }
+      }
+      assert.equal(alive, false, 'no process left');
+      // A well-behaved one answers.
+      writeFileSync(script, 'echo "codex-cli 0.180.0"\n');
+      assert.equal(await codexVersion({ executable: '/bin/sh', prefixArgs: [script] }, { PATH: process.env['PATH'] ?? '' }), '0.180.0');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

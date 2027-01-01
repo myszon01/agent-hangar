@@ -45,7 +45,7 @@ import { InboxError, type InboxManager } from './inbox.ts';
 import { parseResolveRequest } from '../protocol/inbox.ts';
 import { isInboxItemId } from '../protocol/ids.ts';
 import { FULL_LOG_BYTES, SessionError, type SessionManager } from './sessions.ts';
-import { SESSION_ERRORS, parseLaunchRequest, parseResumeRequest, parseSessionPatch, sessionIdFromPath } from '../protocol/api.ts';
+import { SESSION_ERRORS, isEmptyActionBody, parseLaunchRequest, parseResumeRequest, parseSessionPatch, sessionIdFromPath } from '../protocol/api.ts';
 import { parseGitCheckRequest } from '../protocol/git.ts';
 import { checkSessionName } from '../protocol/groups.ts';
 import { SPEND_CAP_LIMITS, parseSpendCapUsd } from '../protocol/spend.ts';
@@ -419,7 +419,10 @@ export class CoordinatorServer {
       }
       if (action === 'stop') return sendJson(res, 200, { session: await sessions.stop(id) });
       let resumed: SessionView;
-      if (action === 'restart') resumed = await sessions.restartFresh(id);
+      if (action === 'restart') {
+        if (!isEmptyActionBody(actionBody)) throw new HttpError(400, 'bad_request', 'expected {}: Restart fresh keeps the spend cap, which counts from $0 again');
+        resumed = await sessions.restartFresh(id);
+      }
       else {
         const request = parseResumeRequest(actionBody);
         if (request === undefined) throw new HttpError(400, 'bad_request', `expected {} or {spendCapUsd}: Spend cap: a number of dollars from ${SPEND_CAP_LIMITS.minUsd} to ${SPEND_CAP_LIMITS.maxUsd}`);

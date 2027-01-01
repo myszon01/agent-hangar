@@ -20,12 +20,12 @@
  *   Codex's rollout files, not read in v0.1, and dollars only in the server-side account usage. Hangar never
  *   estimates (maintainer decision 2026-12-31), so the spend cap is unavailable for Codex.
  */
-import { execFileSync } from 'node:child_process';
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { isUuid } from '../protocol/argv.ts';
 import type { AttentionSignal } from '../protocol/inbox.ts';
+import { runBounded } from '../platform/process.ts';
 import { isRecord } from '../protocol/json.ts';
 import { LaunchRefusedError, type AgentAdapter, type AgentInstall, type HookResult, type LaunchInput, type LaunchSpec, type UsageReadInput } from './adapter.ts';
 import { codexRateLimitsFromTail, type UsageReport } from '../protocol/usage.ts';
@@ -150,7 +150,9 @@ export function readCodexUsage(input: UsageReadInput): UsageReport | 'untested' 
  * Codex's version, without running anything when it is an npm install (the package.json next to its script);
  * otherwise `codex --version` once (an argument array, 2 s). Undefined if neither says.
  */
-export function codexVersion(install: AgentInstall, env: NodeJS.ProcessEnv = process.env): string | undefined {
+export const CODEX_VERSION_LIMITS = { timeoutMs: 2000, maxBytes: 4096 } as const;
+
+export async function codexVersion(install: AgentInstall, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
   const script = install.prefixArgs?.[install.prefixArgs.length - 1];
   if (script !== undefined && path.isAbsolute(script)) {
     try {
@@ -160,12 +162,9 @@ export function codexVersion(install: AgentInstall, env: NodeJS.ProcessEnv = pro
       // Not an npm install, or not readable: ask Codex.
     }
   }
-  try {
-    const out = execFileSync(install.executable, [...(install.prefixArgs ?? []), '--version'], { env, timeout: 2000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-    return /(\d+\.\d+\.\d+)/.exec(out.slice(0, 200))?.[1];
-  } catch {
-    return undefined;
-  }
+  // Off the event loop, in its own process group, ended with everything it started at 2 s or 4 KiB of output.
+  const out = await runBounded(install.executable, [...(install.prefixArgs ?? []), '--version'], { env, timeoutMs: CODEX_VERSION_LIMITS.timeoutMs, maxBytes: CODEX_VERSION_LIMITS.maxBytes });
+  return out === undefined ? undefined : /(\d+\.\d+\.\d+)/.exec(out.slice(0, 200))?.[1];
 }
 
 export function parseCodexHook(event: string, payload: unknown): HookResult {

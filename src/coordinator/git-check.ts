@@ -21,7 +21,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import path from 'node:path';
+import { killTree } from '../platform/process.ts';
 import { absolutePathEntries, resolveExecutable } from '../platform/which.ts';
 import { GIT_CHECK_LIMITS, countPorcelain, filterDriverNames, type GitCheck } from '../protocol/git.ts';
 
@@ -65,19 +65,6 @@ export function resolveGit(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = p
   const key = `${platform}\0${env['PATH'] ?? ''}\0${env['Path'] ?? ''}`;
   if (!resolved.has(key)) resolved.set(key, resolveExecutable('git', platform === 'win32' ? { ...env, PATHEXT: '.exe' } : env, platform));
   return resolved.get(key);
-}
-
-/** Ends a process and everything it started: its process group on POSIX, its tree on Windows. */
-function killTree(pid: number | undefined): void {
-  if (pid === undefined) return;
-  try {
-    if (process.platform === 'win32') {
-      const taskkill = path.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'taskkill.exe');
-      spawn(taskkill, ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {});
-    } else process.kill(-pid, 'SIGKILL');
-  } catch {
-    // Gone already.
-  }
 }
 
 function run(git: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, maxBytes: number): Promise<Run> {

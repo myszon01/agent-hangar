@@ -1294,7 +1294,9 @@ resumes only once the cap is above the spend counted against it: the state card 
 value is above the use. `POST /api/sessions/:id/resume` takes `{spendCapUsd}` for the raise and refuses a Resume at
 the cap without one, or with one not above the use (`not_resumable`: "… raise the cap above $2.75 to resume").
 **Restart fresh** is a new run with a fresh basis: the basis becomes the spend so far, so the cap counts from $0
-again, and its button says so ("Restart fresh (the cap counts from $0)"). A stop and resume of the person's own
+again, and its button says so ("Restart fresh (the cap counts from $0)"). `POST /api/sessions/:id/restart` takes
+`{}` only: any field (a `spendCapUsd` included) is refused with 400, not ignored, so the cap is set at launch and
+raised only on Resume. A stop and resume of the person's own
 never refills. Tested in `test/coordinator/sessions.test.ts` ("the spend cap"): $1 cap, stopped at $1.02; Resume is
 refused, also with $1.02; raised to $1.50 it resumes with $1.02 used; a stop and resume of the person's own keeps
 $1.32 used; $0.20 more reaches $1.50; Restart fresh counts from $0 with $1.52 in total.
@@ -1329,8 +1331,9 @@ imports only `notify` and `src/protocol`, with the same ESLint fast-start rule).
    are copied into ours. Claude Code runs a status line command through a shell, so the wrapper does too (POSIX
    `sh -c`; on Windows Git Bash, else PowerShell): the one documented exception to argument arrays
    ([4.2](#42-launch)), for the person's own string only, with Hangar's variables (the hook token)
-   removed from its environment. It gets Claude Code's whole input (up to 8 MiB; the 64 KiB hook limit is only
-   for what Hangar sends), and its output is cut at 64 KiB. It runs in its own process group (POSIX; on Windows
+   removed from its environment. It gets Claude Code's whole input up to 8 MiB (the 64 KiB hook limit is only
+   for what Hangar sends); an input over 8 MiB is cut there, and such an update is not reported. Its output is cut
+   at 64 KiB. It runs in its own process group (POSIX; on Windows
    `taskkill /T /F` ends its tree), so at the 10 s deadline, at the output cap and when Claude Code cancels the
    update (SIGTERM or SIGINT to the wrapper) everything it started ends, not just the shell (`sleep 300 | cat`
    included); on a cancel the wrapper then exits without reporting.
@@ -1352,7 +1355,9 @@ When it's on, after each Codex hook naming the thread, the coordinator finds tha
 reads its last 256 KiB only. The file is opened with `O_NOFOLLOW | O_NONBLOCK` and read only if the open file is
 a regular file with the device and inode the search found, so a symlink or FIFO swapped in meanwhile reads nothing
 and never blocks the coordinator. Codex's version comes from its npm `package.json`, else its `--version` run
-with the launch environment, and is kept on the session once the probe answers. Of those lines it looks only at `token_count` events; every other line is dropped at
+with the launch environment, off the event loop in its own process group (its tree on Windows), ended with
+everything it started at 2 s or 4 KiB of output (`runBounded`, `src/platform/process.ts`); it is kept on the
+session once the probe answers. Of those lines it looks only at `token_count` events; every other line is dropped at
 once, and of the newest `rate_limits` only `primary`/`secondary` (`used_percent`, `window_minutes`, `resets_at`) and
 `plan_type` are kept. Nothing from the file is logged, stored or forwarded (a test with a marker in every other
 line proves it). The format is defined only in Codex's source, so the reader is gated on the tested versions
@@ -1368,7 +1373,9 @@ replace it and a prompt doesn't accept it; Done or selecting the session does. T
 `seven_day`; Codex `primary`, `secondary` when enabled; a gateway's `spend_limit`. Off for cloud accounts, and for
 a router except its spend limit. A period is recognised by its reset time even when that drifts from report to
 report: a window warns again only once its reset has moved on by half a window or more, or after a report below
-the threshold (`windowsToWarn`; 50 reports with the reset drifting 10 min each give one warning).
+the threshold; a report with no reset time changes nothing. Whatever the resets say, a window warns at most once
+per its own length, at least an hour (`windowsToWarn`; 50 reports with the reset drifting 10 min each, resets
+alternating by half a window, or alternating with none, each give one warning).
 
 **Stored** in `state/usage.json` (at most 50 accounts, the warned windows per account, when each was last used,
 the two prefs). A sign-in no session has launched with or reported for in 7 days has no card until one does. Rebuilt

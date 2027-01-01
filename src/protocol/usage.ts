@@ -362,34 +362,48 @@ function windowMs(w: UsageWindow): number {
 
 /**
  * The warning (maintainer decision: a warning only, no pause): once per window and period, when a report shows a
- * window at or past the threshold. `warned` holds `<window>~<reset in minutes>` per window warned about. The same
- * period is recognised even if its reset time drifts from report to report: a window warns again only once its
- * reset has moved on by half a window or more (a new period), or after a report below the threshold re-arms it.
- * Returns the windows to warn about and the new `warned` list. Cloud and router accounts have no plan window and so
- * no warning, except a gateway's spend limit.
+ * window at or past the threshold. `warned` holds `<window>~<reset in minutes>~<warned at, in minutes>` per window,
+ * with `~r` once a report below the threshold re-armed it. The same period is recognised even if its reset time
+ * drifts: a window warns again only once its reset has moved on by half a window or more (a new period), or after
+ * a re-arm; a report with no reset time changes nothing. And whatever the resets say, a window warns at most once
+ * per its own length, at least an hour (so resets alternating by half a window, or a 1-minute window, can't crowd
+ * the inbox). Returns the windows to warn about and the new `warned` list. Cloud and router accounts have no plan
+ * window and so no warning, except a gateway's spend limit.
  */
-export function windowsToWarn(account: AccountRef, report: UsageReport, warnPercent: number, warned: readonly string[]): { warn: UsageWindow[]; warned: string[] } {
-  const last = new Map<string, number | null>();
+export function windowsToWarn(account: AccountRef, report: UsageReport, warnPercent: number, warned: readonly string[], now: number): { warn: UsageWindow[]; warned: string[] } {
+  const last = new Map<string, { reset: number | null; at: number; armed: boolean }>();
   for (const entry of warned) {
-    const m = /^([a-z_]{1,20})~(\d{1,16}|none)$/.exec(entry);
-    if (m !== null) last.set(m[1]!, m[2] === 'none' ? null : Number(m[2]) * 60_000);
+    const m = /^([a-z_]{1,20})~(\d{1,16}|none)(?:~(\d{1,16}))?(~r)?$/.exec(entry);
+    if (m !== null) last.set(m[1]!, { reset: m[2] === 'none' ? null : Number(m[2]) * 60_000, at: m[3] === undefined ? 0 : Number(m[3]) * 60_000, armed: m[4] !== undefined });
   }
   const warn: UsageWindow[] = [];
   if (account.provider.kind !== 'cloud') {
     for (const w of report.windows) {
       if (account.provider.kind === 'router' && w.key !== 'spend_limit') continue;
+      const previous = last.get(w.key);
       if (w.usedPercent < warnPercent) {
-        last.delete(w.key);
+        if (previous !== undefined) previous.armed = true;
         continue;
       }
-      const previous = last.get(w.key);
-      const samePeriod = previous !== undefined && (previous === null || w.resetsAtMs === null ? previous === w.resetsAtMs : Math.abs(w.resetsAtMs - previous) < windowMs(w) / 2);
-      if (!samePeriod) warn.push(w);
-      // Follow the drift, so the period is compared with its latest reset time.
-      last.set(w.key, w.resetsAtMs);
+      if (previous === undefined) {
+        warn.push(w);
+        last.set(w.key, { reset: w.resetsAtMs, at: now, armed: false });
+        continue;
+      }
+      // No reset time in this report: no news about the period.
+      const reset = w.resetsAtMs ?? previous.reset;
+      const samePeriod = previous.reset === null || reset === null ? previous.reset === reset : Math.abs(reset - previous.reset) < windowMs(w) / 2;
+      const rested = now - previous.at >= Math.max(windowMs(w), 3600_000);
+      if ((previous.armed || !samePeriod) && rested) {
+        warn.push(w);
+        last.set(w.key, { reset, at: now, armed: false });
+      } else {
+        // Follow the drift, so the period is compared with its latest reset time.
+        previous.reset = reset;
+      }
     }
   }
-  const next = [...last].map(([key, reset]) => `${key}~${reset === null ? 'none' : Math.round(reset / 60_000)}`);
+  const next = [...last].map(([key, e]) => `${key}~${e.reset === null ? 'none' : Math.round(e.reset / 60_000)}~${Math.round(e.at / 60_000)}${e.armed ? '~r' : ''}`);
   return { warn, warned: next };
 }
 
@@ -406,7 +420,7 @@ export interface StoredAccount {
   asOfMs?: number;
   /** When a session last launched with it or reported for it. */
   usedMs?: number;
-  /** Windows already warned about, as `<window>~<reset in minutes>` (windowsToWarn). */
+  /** Windows already warned about, as `<window>~<reset>~<warned at>[~r]`, in minutes (windowsToWarn). */
   warned: string[];
 }
 
@@ -460,7 +474,7 @@ export function sanitizeUsageFile(raw: unknown): UsageFile {
     }
     if (typeof a['asOfMs'] === 'number' && Number.isSafeInteger(a['asOfMs']) && a['asOfMs'] > 0) stored.asOfMs = a['asOfMs'];
     if (typeof a['usedMs'] === 'number' && Number.isSafeInteger(a['usedMs']) && a['usedMs'] > 0) stored.usedMs = a['usedMs'];
-    if (Array.isArray(a['warned'])) stored.warned = a['warned'].filter((k): k is string => typeof k === 'string' && /^[a-z_]{1,20}~(\d{1,16}|none)$/.test(k)).slice(-USAGE_FILE_LIMITS.maxWarned);
+    if (Array.isArray(a['warned'])) stored.warned = a['warned'].filter((k): k is string => typeof k === 'string' && /^[a-z_]{1,20}~(\d{1,16}|none)(~\d{1,16}(~r)?)?$/.test(k)).slice(-USAGE_FILE_LIMITS.maxWarned);
     out.accounts.push(stored);
   }
   return out;

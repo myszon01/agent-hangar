@@ -99,7 +99,7 @@ export class UsageManager {
     stored.report = report;
     stored.asOfMs = this.#now();
     stored.usedMs = stored.asOfMs;
-    const { warn, warned } = windowsToWarn(account, report, this.#prefs.warnPercent, stored.warned);
+    const { warn, warned } = windowsToWarn(account, report, this.#prefs.warnPercent, stored.warned, this.#now());
     stored.warned = warned.slice(-USAGE_FILE_LIMITS.maxWarned);
     for (const window of warn) {
       this.#log(`usage: ${AGENT_LABEL[account.agent]} ${window.key} at ${window.usedPercent}%`);
