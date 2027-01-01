@@ -195,6 +195,11 @@ describe('dashboard (browser)', () => {
     assert.equal(await page.locator('.needs-you-pill').count(), 0, 'nothing needs you now');
     await inbox.getByRole('button', { name: 'Review' }).click();
     await inbox.getByText('No finished turns.').waitFor();
+    // The undo toast: Review is undone within its window, and done again.
+    await inbox.getByRole('status').getByText('Reviewed: Claude Code finished its turn').waitFor();
+    await inbox.getByRole('status').getByRole('button', { name: 'Undo' }).click();
+    await inbox.getByRole('button', { name: 'Review' }).click();
+    await inbox.getByText('No finished turns.').waitFor();
 
     // A tool call, then the permission prompt: the item previews the call, with the classifier's reason (6.3, 6.10).
     await page.locator('[data-testid="terminal"]').click();
@@ -203,9 +208,51 @@ describe('dashboard (browser)', () => {
     await inbox.locator('.item-command', { hasText: 'git push origin main' }).waitFor();
     await inbox.getByText('Why: Touches a remote: it reaches the network or another machine.').waitFor();
     assert.match(await inbox.locator('.item-context').innerText(), /^Bash · in \//);
+
+    // The pill takes you to the inbox: focus on its first item.
+    await page.getByRole('button', { name: '◆ 1 needs you' }).click();
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('item-open')), true, 'focus is on the first inbox item');
+    // Snooze: it leaves the list and the count, under "1 snoozed"; the session still says Needs you.
+    await inbox.getByRole('button', { name: /^Snooze: / }).click();
+    await inbox.getByRole('group', { name: 'Snooze for' }).getByRole('button', { name: '15 minutes' }).click();
+    await inbox.getByText('Nothing needs you now.').waitFor();
+    assert.equal(await page.locator('.needs-you-pill').count(), 0, 'a snoozed wait leaves the count');
+    await page.locator('.session-row').getByText('Needs you').waitFor();
+    await inbox.getByRole('button', { name: '1 snoozed' }).click();
+    await inbox.getByText(/^Snoozed until /).waitFor();
+    await inbox.getByRole('button', { name: 'Unsnooze' }).click();
+    await inbox.locator('.item-command', { hasText: 'git push origin main' }).waitFor();
+    // The keys: d dismisses the focused item, and Undo brings it back; ] moves to the next item.
+    await page.getByRole('button', { name: '◆ 1 needs you' }).click();
+    await page.keyboard.press('d');
+    await inbox.getByRole('status').getByText('Dismissed: Fake agent needs your permission to use Bash').waitFor();
+    await inbox.getByText('Nothing needs you.').waitFor();
+    await inbox.getByRole('status').getByRole('button', { name: 'Undo' }).click();
+    await inbox.locator('.item-command', { hasText: 'git push origin main' }).waitFor();
+    await inbox.locator('.item-open').first().focus();
+    await page.keyboard.press(']');
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('item-open')), true, '] stays on an item (it wraps)');
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => document.activeElement?.closest('[data-testid="terminal"]') !== null), true, 'Esc goes back to the terminal');
     // The call ends (it was answered in the terminal): its item goes.
     await page.locator('[data-testid="terminal"]').click();
     await page.keyboard.type('tool-done');
+    await page.keyboard.press('Enter');
+    await inbox.getByText('Nothing needs you.').waitFor();
+    // Items arriving out of view: "N new ↓" takes you to them. A short window, several waits.
+    const size = page.viewportSize()!;
+    await page.setViewportSize({ width: size.width, height: 420 });
+    for (let i = 0; i < 6; i++) {
+      await page.locator('[data-testid="terminal"]').click();
+      await page.keyboard.type('permission');
+      await page.keyboard.press('Enter');
+      await inbox.locator('.item').nth(i).waitFor();
+    }
+    await inbox.getByRole('button', { name: /^\d+ new ↓$/ }).click();
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('item-open')), true, 'focus on the first new item');
+    await page.setViewportSize(size);
+    await page.locator('[data-testid="terminal"]').click();
+    await page.keyboard.type('stop');
     await page.keyboard.press('Enter');
     await inbox.getByText('Nothing needs you.').waitFor();
     assert.match(await terminalText(page), /got permission[\s\S]*got stop/);

@@ -932,3 +932,58 @@ button.danger,
 .usage-threshold input {
   width: 4.5em;
 }
+
+/* Inbox controls (step 8d) */
+.item-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.snooze {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.snooze-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.snoozed {
+  margin: 8px 0;
+}
+
+.keys kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 0 3px;
+}
+
+.new-items {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: block;
+  margin: 4px auto;
+  font-weight: 600;
+}
+
+.toast-slot {
+  position: sticky;
+  bottom: 0;
+}
+
+.toast {
+  margin-top: 8px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 15%);
+  overflow-wrap: anywhere;
+}

@@ -111,8 +111,12 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
 3. **Ask for something that needs permission**: click the terminal and type
    `Create a file called hello.txt containing hi`, then Enter. When Claude Code asks for permission, you should
    see within a second or two:
-   - the session shows **◆ Needs you** (amber) in the sidebar;
-   - an item in the **Inbox** on the right: "Claude needs your permission…".
+   - the session shows **◆ Needs you** (amber) in the sidebar, and the top bar **◆ 1 needs you**;
+   - an item in the **Inbox** on the right: "Claude needs your permission…", with the file or command Claude Code
+     is about to use (for a file, `Write · <path> · in <folder>`), and a **Why:** line saying how risky Hangar
+     ranks it and why (from its own rules, never from what the agent says). A command is shown exactly, with any
+     hidden character as `<U+XXXX>`. If Claude Code made several tool calls at once, the item has only its
+     message and says the risk is unknown: Hangar doesn't guess which call it is.
 4. **Approve it in the terminal**: answer Claude Code's own prompt in the terminal pane, choosing yes. Claude
    Code carries on and creates the file. When its turn ends, the item leaves the Inbox and **Ready for review**
    shows "Claude Code finished its turn". Click **Review**, or click the running session in the sidebar.
@@ -121,6 +125,18 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    shows **○ Idle**: Claude Code is still waiting in the terminal).
    *Keyboard*: while the terminal has focus, every key goes to Claude Code, Tab and Esc included. Press **F6** to
    leave the terminal (focus moves to **Stop**); **Shift+F6** goes to the sidebar.
+   *The inbox* (ask for two more permissions to have items to try this on):
+   - **◆ N need you** in the top bar takes you to the inbox, on its first item. Hidden sessions count
+     ("(1 hidden)"); snoozed items don't.
+   - In the inbox, **]** and **[** move between items, **Enter** opens the session, **d** dismisses, **Esc** goes
+     back to the terminal.
+   - After **Dismiss** (or **d**) or **Review**, a note at the bottom of the inbox says so with **Undo**, for
+     about 8 seconds: **Undo** brings the item back as it was.
+   - **Snooze** › **15 minutes**, **1 hour** or **Until the next turn**: the item leaves the list and the top bar's
+     count, and **1 snoozed** below the list shows it with **Unsnooze**. The session still says **Needs you**
+     (Claude Code is still waiting). It comes back by itself at the time, or when a turn starts or ends.
+   - With a short window and several items, an item that arrives out of view shows **1 new ↓** (or **↑**); it
+     takes you there.
 5. **Deny one**: ask `Delete hello.txt`. When the permission prompt appears, choose no in the terminal. You should
    see the Inbox item appear, then clear when the turn ends.
 6. **Close and reopen the tab**: close the dashboard tab, then run `agent-hangar open` in a second terminal. You
@@ -392,7 +408,9 @@ collect this for you, comes in step 10.)
 - Codex, OpenCode and pi were checked against their sources at the versions in section 1 and tested with
   stand-ins, not yet with live logins; please report anything that differs.
 - You answer permission prompts in the terminal, not in the Inbox (deciding from Hangar is planned for v0.2).
-- Not yet: the command palette, settings and themes.
+  The inbox's preview and **Why:** are for Claude Code only (its tool hooks); other agents' items have their
+  message, and an unknown risk.
+- Not yet: the command palette, Ctrl+N, the focus toggle, settings and themes.
 - After a session ends you see its last 64 KiB of output, and **Open full log** shows the last 256 KiB as plain
   text. If the session host itself stopped (a crash, or the computer restarted), the session shows as lost and its
   output is gone.

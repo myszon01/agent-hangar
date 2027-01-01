@@ -529,6 +529,7 @@ the hook token instead. Every request must pass the `Host` check (L2). Dashboard
 | `GET /api/sessions/:id/log` | An ended session's full log as plain text (`{log: {text, bytes, fromStart, limitBytes} \| null}`), [4.3](#43-close-stop-resume) |
 | `DELETE /api/sessions/:id` | Close & remove |
 | `GET /api/inbox` · `POST /api/inbox/:id/resolve` | Inbox and Ready-for-review items; v0.1 resolve takes only `acknowledged` (review items: Done) or `dismissed` |
+| `POST /api/inbox/:id/snooze` · `POST /api/inbox/:id/reopen` | Snooze an open wait or error (`{minutes}` 1 min to a week, `{nextTurn: true}`, `{off: true}`); undo a Dismiss or Review from the dashboard within 8 s (`{}`), 409 otherwise ([6.1](#61-model)) |
 | `POST /api/control/stop` | `agent-hangar stop [--logout]`: the control handshake with its own proof role (`cli-stop`), so a launch-code proof can't stop the coordinator; refused with an `Origin`. `logout` revokes every dashboard credential. Sessions keep running |
 | `GET /api/agents` | Detected agents and versions |
 | `GET /api/fs/dirs?path=&q=` | Launcher directory browsing (directories only, no file contents) |
@@ -882,6 +883,14 @@ Rules:
   twice and adds nothing. Any other hook item (a finished turn's `review`, an `error`) is a different event: a
   wait the agent signals just after it (Codex finishing a turn, then asking for approval) still raises an item. While a hook's wait is open, a fallback signal adds nothing at all: the session already says it needs the
   person, with more than a bell can say.
+- **Snooze** (step 8d): an open wait or error can be snoozed for a time (1 minute to a week) or until the
+  session's next turn starts or ends (`snooze`, persisted). A snoozed item leaves the inbox list for "N snoozed"
+  and leaves the top bar's "N need you", which counts sessions with an open wait that isn't snoozed, hidden
+  sessions included. The session's attention is unchanged (still Needs you: the agent still waits), and nothing is
+  paused. Review items aren't snoozed; they have their own list.
+- **Undo** (step 8d): a Dismiss or Review from the dashboard can be undone for 8 s by the server's clock
+  (`reopenItem`): the item is open again as it was. Nothing the agent or the terminal resolved can be undone, nor
+  a review a newer finished turn replaced, and the open-item limit still holds.
 - Reserved kinds (`decide`, `connector-write`) can't be resolved through `POST /api/inbox/:id/resolve`.
   `expiresAt` is set only by the v0.2 remote flows; an expired item can't be resolved.
 - Attention priority: `needs-you` (open `permission`, `question` or the reserved kinds) → `review` → `error`
@@ -1843,6 +1852,12 @@ Small PRs, each green on all three OSes, each merged by the maintainer:
   - **8c**: account usage ([6.13](#613-account-usage)): Claude Code's status line wrapper, Codex plan limits
     (opt-in, unofficial), cloud and router cards, the warning at a threshold, and Claude's cost as a display-only
     estimate. The usage-provider extensions it leaves a seam for are planned in step 9.
+  - **8d**: the inbox ([6.1](#61-model)): the "N need you" pill, Claude Code's permission previews from its tool
+    hooks ([6.3](#63-claude-code)) with "Why:" from the classifier, snooze, undo, "N new", the inbox keys, the
+    status-unknown hint, and each agent's waits checked against 6.1. Still no decision from Hangar (6.9 stays
+    reserved) and nothing paused.
+  - **8e**: the command palette (Tab actions, the `>` prefix), Ctrl+N, the focus toggle and the full
+    accessibility pass.
 - **9. Packs**: crew-core loader and per-session apply (depends on hangar-crew PR #1). Also **usage-provider
   extensions** (`usage-provider/1`, [6.13](#613-account-usage)), with LiteLLM as the reference extension in a
   separate pack; each needs the maintainer's go-ahead, as the later items of 6.13 do.
@@ -1867,26 +1882,26 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Top-bar "N need you" pill | Done in 8d: sessions whose attention is Needs you, hidden ones included (the pill says how many are hidden); it opens the session of the oldest such item |
 | Command preview and context line on permission items. Needs the `PreToolUse` hook (the `Notification` hook has only a message), which also gives `agentRequestId` for matching ([6.1](#61-model)). | Done in 8d ([6.3](#63-claude-code)): `PreToolUse` and `PostToolUse`, read-only, no decision |
 | The "Why:" rationale on items | Done in 8d, on permission items: the classifier's tier and its reason in words (`riskReason`, [6.10](#610-risk-classifier)); text from the agent itself is never shown as a reason |
-| Inbox keymap (`]` next, `⏎` open, `d` dismiss, `Esc`) | 8 (accessibility pass) |
-| Undo toast after Dismiss / Review | 8 (the resolve route needs an undo window) |
+| Inbox keymap (`]` next, `⏎` open, `d` dismiss, `Esc`) | Done in 8d, with `[` previous; keys act only with focus in the inbox, never in the terminal or a field (the full accessibility pass: 8e) |
+| Undo toast after Dismiss / Review | Done in 8d: `POST /api/inbox/:id/reopen`, 8 s by the server's clock ([6.1](#61-model)) |
 | `cols×rows` readout in the terminal header | Done in 8a |
 | Model choice in the launcher | 7a (per adapter: each agent's own flag, in `src/agents/<kind>.ts`) |
 | Spend cap in the launcher | 7a (the source per adapter, [6.12](#612-spend-as-reported-by-the-agent)); done in 8b2: the launcher field (OpenCode and pi; disabled with the reason for Claude Code and Codex), a stop at the cap (resumable) and the review item saying why, the resume basis; in the 8c follow-up it stays capped on Resume until the cap is raised, and Restart fresh counts from $0 (maintainer decision 2027-01-01). maintainer decision 2026-12-31: enforced only from spend the agent reports |
 | Cost "as reported by agents" | 7a (recorded on the session); done in 8b2: shown on the session's header, labelled "as reported by <agent>" (Claude Code's figure, if one arrives, as its estimate at API list prices; Codex never in dollars); never estimated by Hangar |
 | The "git clean" check in the launcher | Done in 8b2: read-only `git status --porcelain` in the cwd, 2 s limit, nothing the repository configures runs ([4.2](#42-launch)) |
-| Snooze on inbox items | 8 |
-| "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint in 8 |
+| Snooze on inbox items | Done in 8d: 15 min, 1 h, or until the next turn; "N snoozed", and left out of "N need you" ([6.1](#61-model)) |
+| "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint: done in 8d, on the "Status unknown" note |
 | Last output and **Open full log** for a crashed session | Last output: done in 6 (the last 64 KiB, kept by the coordinator at exit, so it survives a reload and a coordinator restart; not when the host itself died). Full log: done in 8a (the last 256 KiB as plain text, [4.3](#43-close-stop-resume)) |
 | The crash tip | Done in 8a, only from the exit code or signal (the mock's "tests in watch mode" tip would need the agent's output read as fact, which Hangar doesn't do) |
-| Focus toggle (hide the sidebar and inbox) | 8 |
+| Focus toggle (hide the sidebar and inbox) | 8e |
 | Terminal footer: "Typing on" (who has the size) and `cols×rows` | Done in 8a |
 | The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | The row's ⋯ menu: move to group done in 8b; rename, colour, hide and Close & remove done in 8b2. The header keeps its Stop and Close & remove buttons |
 | The launcher's Group field | Done in 8b (automatic, a custom group, or a new one named there) |
 | Custom groups: create, rename, colour, collapse, reorder, delete, and moving sessions by menu, keyboard and drag | Done in 8b ([2.2](#22-coordinator)). Selecting several sessions at once: not in v0.1 |
 | The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | Done in 8a as state cards: crashed, exited and lost sessions, and first run. The first-run card's "an agent is detected, and Hangar offers to install its hooks" is not in 8a: detection comes with `doctor` (10), and Hangar never installs hooks into the user's settings ([6.3](#63-claude-code)); sessions it starts get them. "Plan coordinator stopped" comes with the plan board (v0.3); "Hangar isn't running" is the existing banner |
-| Command palette Tab actions and the `>` command prefix | 8, with the palette |
-| Ctrl+N for New session | 8 (accessibility pass: every shortcut is listed and avoids keys the terminal needs) |
-| "1 new ↑" in the inbox when items arrive above the fold | 8 |
+| Command palette Tab actions and the `>` command prefix | 8e, with the palette |
+| Ctrl+N for New session | 8e (accessibility pass: every shortcut is listed and avoids keys the terminal needs) |
+| "1 new ↑" in the inbox when items arrive above the fold | Done in 8d: "N new ↑" or "↓", whichever way the new items are out of view (the inbox is oldest first, so usually ↓) |
 | Install from a git URL (`npm install -g git+https://…#<sha>`) fails in npm's git-dependency prepare step (ENOTDIR), leaving a dangling global link (client acceptance B). Unsupported until then; try-it says so. Look at `prepack` and `files` first | 10 (packaging) |
 | A "Lost connection to Hangar" banner | Done in 5; reconnecting with resync (backoff, `Last-Event-ID`, terminals reattach at their offset, input dropped while disconnected) done in 6 |
 | **Restart fresh** for a crashed session (a new conversation in the same folder, [4.3](#43-close-stop-resume)) | Done in 8a, for any ended session |
