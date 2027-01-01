@@ -1,0 +1,218 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, describe, it } from 'node:test';
+import { packOrder, packPathError, packText } from '../../src/protocol/packs.ts';
+import type { PackPin } from '../../src/packs/pins.ts';
+import { PackStore, integrityOf, type TarballFetcher } from '../../src/packs/store.ts';
+import { PackRefusedError } from '../../src/packs/tarball.ts';
+import { fixturePack, packTarball, writeFixture } from './fixture-packs.ts';
+
+const root = mkdtempSync(path.join(tmpdir(), 'hangar-packs-'));
+after(() => rmSync(root, { recursive: true, force: true }));
+let n = 0;
+const fresh = (): string => path.join(root, `t${++n}`);
+
+/** Fixture packs as npm tarballs, with pins carrying their own hashes, and a fetcher that counts its calls. */
+function pinned(packs: Record<string, Buffer>, override: Partial<Record<string, Partial<PackPin>>> = {}) {
+  const pins: Record<string, PackPin> = {};
+  for (const [name, tgz] of Object.entries(packs)) pins[name] = { package: `@myszon01/${name}`, version: '0.1.0', integrity: integrityOf(tgz), ...override[name] };
+  const calls: string[] = [];
+  const fetchTarball: TarballFetcher = async (pin) => {
+    calls.push(pin.package);
+    const name = pin.package.split('/')[1]!;
+    return packs[name]!;
+  };
+  return { pins, calls, fetchTarball };
+}
+
+describe('pack protocol helpers', () => {
+  it('orders requirements first, each once, and names a cycle or a missing pack', () => {
+    const req: Record<string, string[]> = { 'crew-core': [], 'crew-java': ['crew-core'], 'crew-ts': ['crew-core'], a: ['b'], b: ['a'], lone: ['gone'] };
+    assert.deepEqual(packOrder(['crew-java', 'crew-ts'], (x) => req[x]), { ok: true, order: ['crew-core', 'crew-java', 'crew-ts'] });
+    assert.deepEqual(packOrder(['crew-core', 'crew-java'], (x) => req[x]), { ok: true, order: ['crew-core', 'crew-java'] });
+    const cycle = packOrder(['a'], (x) => req[x]);
+    assert.ok(!cycle.ok && /cycle.*a → b → a/.test(cycle.error));
+    const missing = packOrder(['lone'], (x) => req[x]);
+    assert.ok(!missing.ok && /lone requires gone/.test(missing.error));
+    const unknown = packOrder(['nope'], (x) => req[x]);
+    assert.ok(!unknown.ok && /no pack named nope/.test(unknown.error));
+  });
+
+  it('refuses paths that could leave the pack or mean something else on another system', () => {
+    for (const bad of ['', '/etc/x', '../x', 'a/../b', 'a/./b', 'a//b', 'a\\b', 'C:/x', 'c:x', 'a/CON', 'a/nul.txt', 'a/x.', 'a/x ', 'a/x:y', 'a\u0000b', 'a/b\u001b', 'x'.repeat(201), 'a/b/c/d/e/f/g/h/i']) {
+      assert.notEqual(packPathError(bad), undefined, JSON.stringify(bad));
+    }
+    for (const good of ['bundle.json', 'skills/a-b/SKILL.md', 'skills/x/scripts/run.mjs', '.gitignore']) assert.equal(packPathError(good), undefined, good);
+  });
+
+  it('keeps pack text on one line, cut to its limit', () => {
+    assert.equal(packText('a\nb\u2028c\u001b[31m', 100), 'a b c [31m');
+    assert.equal(packText('x'.repeat(10), 5), 'xxxx…');
+    assert.equal(packText(42, 5), '');
+  });
+});
+
+describe('pack store: pinned packs', () => {
+  it('fetches, checks the integrity, and keeps the tarball; a language pack brings crew-core', async () => {
+    const f = pinned({ 'crew-core': packTarball(fixturePack('crew-core', { scripts: true })), 'crew-java': packTarball(fixturePack('crew-java', { requires: ['crew-core'] })) });
+    const state = fresh();
+    const store = new PackStore({ stateDir: state, developmentPacks: null, pins: f.pins, fetchTarball: f.fetchTarball });
+    await store.load();
+    const views = store.views();
+    assert.deepEqual(views.map((v) => [v.name, v.error, v.verified, v.source.kind]), [['crew-core', undefined, true, 'npm'], ['crew-java', undefined, true, 'npm']]);
+    const core = views[0]!;
+    assert.equal(core.description, 'crew-core: a fixture pack');
+    assert.deepEqual(core.skills, [{ name: 'crew-core-skill', description: 'The crew-core skill.' }]);
+    assert.deepEqual(core.commands.map((c) => c.name), ['crew-core-go']);
+    assert.deepEqual(core.agents.map((a) => a.name), ['crew-core-helper']);
+    assert.deepEqual(core.executables, [{ path: 'skills/crew-core-skill/scripts/run.mjs', kind: 'skill-script' }]);
+    assert.deepEqual(views[1]!.requires, ['crew-core']);
+    assert.deepEqual(store.resolve(['crew-java']), { ok: true, order: ['crew-core', 'crew-java'] });
+    assert.equal(f.calls.length, 2);
+    // A new store (the coordinator restarted) uses the kept tarballs, checked again, without fetching.
+    const again = new PackStore({ stateDir: state, developmentPacks: null, pins: f.pins, fetchTarball: f.fetchTarball });
+    await again.load();
+    assert.equal(again.views().filter((v) => v.error === undefined).length, 2);
+    assert.equal(f.calls.length, 2);
+    // A kept tarball that was changed is fetched again.
+    writeFileSync(path.join(state, 'packs', 'tarballs', 'crew-java-0.1.0.tgz'), 'changed');
+    await new PackStore({ stateDir: state, developmentPacks: null, pins: f.pins, fetchTarball: f.fetchTarball }).load();
+    assert.equal(f.calls.length, 3);
+  });
+
+  it('refuses a tarball that does not match its pin before reading any of it', async () => {
+    const good = packTarball(fixturePack('crew-core'));
+    const f = pinned({ 'crew-core': good });
+    // What comes back is not even gzip: the integrity check comes first, so that is never found out.
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: null, pins: f.pins, fetchTarball: async () => Buffer.from('not gzip') });
+    await store.load();
+    assert.match(store.views()[0]!.error!, /doesn't match the integrity pinned/);
+    assert.deepEqual(store.resolve(['crew-core']).ok, false);
+  });
+
+  it('shows a pack not released yet, and never fetches it', async () => {
+    const f = pinned({ 'crew-core': packTarball(fixturePack('crew-core')) }, { 'crew-core': { integrity: null } });
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: null, pins: f.pins, fetchTarball: f.fetchTarball });
+    await store.load();
+    assert.match(store.views()[0]!.error!, /isn't released yet/);
+    assert.equal(f.calls.length, 0);
+  });
+
+  it('refuses a pinned pack with hooks or MCP servers, and shows the refusal on its card', async () => {
+    const f = pinned({
+      'crew-core': packTarball(fixturePack('crew-core', { extra: { 'hooks/hooks.json': '{}' } })),
+      'crew-mcp': packTarball(fixturePack('crew-mcp', { extra: { 'mcp.json': '{"servers":{"x":{"command":"x"}}}' } })),
+      'crew-java': packTarball(fixturePack('crew-java', { requires: ['crew-core'] })),
+    });
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: null, pins: f.pins, fetchTarball: f.fetchTarball });
+    await store.load();
+    const byName = new Map(store.views().map((v) => [v.name, v]));
+    assert.match(byName.get('crew-core')!.error!, /hooks/);
+    assert.match(byName.get('crew-mcp')!.error!, /MCP/);
+    // Its requirement can't be used, so neither can it.
+    assert.match(byName.get('crew-java')!.error!, /requires crew-core/);
+  });
+
+  it('shows a cycle or a missing requirement on the card', async () => {
+    const f = pinned({
+      'crew-a': packTarball(fixturePack('crew-a', { requires: ['crew-b'] })),
+      'crew-b': packTarball(fixturePack('crew-b', { requires: ['crew-a'] })),
+      'crew-c': packTarball(fixturePack('crew-c', { requires: ['crew-gone'] })),
+    });
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: null, pins: f.pins, fetchTarball: f.fetchTarball });
+    await store.load();
+    const byName = new Map(store.views().map((v) => [v.name, v]));
+    assert.match(byName.get('crew-a')!.error!, /cycle/);
+    assert.match(byName.get('crew-b')!.error!, /cycle/);
+    assert.match(byName.get('crew-c')!.error!, /crew-gone/);
+  });
+});
+
+describe('pack store: development folders and applying to a session', () => {
+  const dev = path.join(root, 'dev-packs');
+  writeFixture(path.join(dev, 'crew-core'), fixturePack('crew-core', { scripts: true }));
+  writeFixture(path.join(dev, 'crew-java'), fixturePack('crew-java', { requires: ['crew-core'] }));
+  writeFixture(path.join(dev, 'crew-ts'), fixturePack('crew-ts', { requires: ['crew-core'] }));
+
+  it('loads a development folder, labelled not verified, scripts listed', async () => {
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev });
+    await store.load();
+    const views = store.views();
+    assert.deepEqual(views.map((v) => [v.name, v.error, v.verified, v.source.kind]), [['crew-core', undefined, false, 'development'], ['crew-java', undefined, false, 'development'], ['crew-ts', undefined, false, 'development']]);
+    assert.equal(views[0]!.executables.length, 1);
+    assert.equal(store.development, true);
+  });
+
+  it('renders Claude Code plugin folders, one per pack, requirements first, and one instructions file', async () => {
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev });
+    await store.load();
+    const session = fresh();
+    const applied = store.apply(['crew-java'], { target: 'claude', oneFolder: false }, session);
+    assert.deepEqual(applied.names, ['crew-core', 'crew-java']);
+    assert.deepEqual(applied.folders, [path.join(session, 'packs', 'crew-core'), path.join(session, 'packs', 'crew-java')]);
+    const core = applied.folders[0]!;
+    assert.ok(existsSync(path.join(core, '.claude-plugin', 'plugin.json')));
+    assert.ok(existsSync(path.join(core, 'skills', 'crew-core-skill', 'SKILL.md')));
+    assert.ok(existsSync(path.join(core, 'commands', 'crew-core-go.md')));
+    assert.ok(existsSync(path.join(core, 'agents', 'crew-core-helper.md')));
+    // No hook from the renderer, and the instructions come once, through Hangar's file.
+    assert.ok(!existsSync(path.join(core, 'hooks')));
+    assert.ok(!existsSync(path.join(core, 'AGENTS.md')));
+    const instructions = readFileSync(applied.instructionsFile!, 'utf8');
+    assert.ok(instructions.indexOf('# crew-core') < instructions.indexOf('# crew-java'));
+    if (process.platform !== 'win32') assert.notEqual(statSync(path.join(core, 'skills', 'crew-core-skill', 'scripts', 'run.mjs')).mode & 0o100, 0);
+  });
+
+  it('renders OpenCode into one folder, and pi without agents', async () => {
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev });
+    await store.load();
+    const oc = fresh();
+    const a = store.apply(['crew-java', 'crew-ts'], { target: 'opencode', oneFolder: true }, oc);
+    assert.deepEqual(a.folders, [path.join(oc, 'packs', 'opencode')]);
+    for (const rel of ['skills/crew-core-skill/SKILL.md', 'skills/crew-java-skill/SKILL.md', 'agents/crew-ts-helper.md', 'commands/crew-core-go.md']) assert.ok(existsSync(path.join(a.folders[0]!, rel)), rel);
+    // Nothing of the person's own OpenCode config is touched: everything is under the session folder.
+    assert.deepEqual(readdirSync(path.join(oc, 'packs')).sort(), ['instructions.md', 'opencode']);
+    const pi = fresh();
+    const p = store.apply(['crew-core'], { target: 'pi', oneFolder: false }, pi);
+    assert.ok(existsSync(path.join(p.folders[0]!, 'skills', 'crew-core-skill', 'SKILL.md')));
+    assert.ok(existsSync(path.join(p.folders[0]!, 'prompts', 'crew-core-go.md')));
+    assert.ok(!existsSync(path.join(p.folders[0]!, 'agents')));
+    assert.ok(!existsSync(path.join(p.folders[0]!, 'package.json')));
+  });
+
+  it('replaces what an earlier run left, and refuses two packs writing one file', async () => {
+    const clash = path.join(root, 'dev-clash');
+    writeFixture(path.join(clash, 'crew-a'), fixturePack('crew-a', { extra: { 'skills/shared/SKILL.md': '---\nname: shared\ndescription: a\n---\n' } }));
+    writeFixture(path.join(clash, 'crew-b'), fixturePack('crew-b', { extra: { 'skills/shared/SKILL.md': '---\nname: shared\ndescription: b\n---\n' } }));
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: clash });
+    await store.load();
+    const session = fresh();
+    store.apply(['crew-a'], { target: 'claude', oneFolder: false }, session);
+    store.apply(['crew-b'], { target: 'claude', oneFolder: false }, session);
+    assert.deepEqual(readdirSync(path.join(session, 'packs')).sort(), ['crew-b', 'instructions.md']);
+    assert.throws(() => store.apply(['crew-a', 'crew-b'], { target: 'opencode', oneFolder: true }, session), (e: unknown) => e instanceof PackRefusedError && /another chosen pack/.test(e.message));
+  });
+
+  it('reads a development folder again on reload, and removes the copies no pack uses', async () => {
+    const live = path.join(root, 'dev-live');
+    writeFixture(path.join(live, 'crew-core'), fixturePack('crew-core'));
+    const state = fresh();
+    const store = new PackStore({ stateDir: state, developmentPacks: live });
+    await store.load();
+    const before = store.views()[0]!.contentHash;
+    writeFileSync(path.join(live, 'crew-core', 'AGENTS.md'), '# changed\n');
+    await store.reload();
+    assert.notEqual(store.views()[0]!.contentHash, before);
+    assert.equal(readdirSync(path.join(state, 'packs', 'source')).length, 1);
+  });
+
+  it('refuses an unknown pack, and a launch of packs when none can be used', async () => {
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: path.join(root, 'no-such-folder') });
+    await store.load();
+    assert.deepEqual(store.views(), []);
+    const r = store.resolve(['crew-core']);
+    assert.ok(!r.ok && /no pack named crew-core/.test(r.error));
+  });
+});

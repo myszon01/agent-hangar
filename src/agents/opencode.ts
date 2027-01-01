@@ -184,7 +184,13 @@ export function opencodeAdapter(options: { platform?: NodeJS.Platform } = {}): A
       const plugin = path.join(input.sessionDir, OPENCODE_PLUGIN_FILE);
       writeFileSync(plugin, opencodePluginSource(input.notifyCommand), { mode: 0o600 });
       // $schema is included because OpenCode rewrites an OPENCODE_CONFIG file that lacks it.
-      const config = { $schema: 'https://opencode.ai/config.json', plugin: [pathToFileURL(plugin).href] };
+      const config: Record<string, unknown> = { $schema: 'https://opencode.ai/config.json', plugin: [pathToFileURL(plugin).href] };
+      // Packs (section 9): one folder that OPENCODE_CONFIG_DIR adds to the person's own config folders (at 1.19.6 it
+      // adds, it doesn't replace: config/paths.ts), and their instructions through this config's `instructions`,
+      // which OpenCode merges with the person's. Nothing in the project or ~/.config/opencode changes.
+      const packFolder = input.packs?.folders[0];
+      if (packFolder !== undefined && env['OPENCODE_CONFIG_DIR']) throw new LaunchRefusedError(OPENCODE_PACKS_REFUSED);
+      if (input.packs?.instructionsFile !== undefined) config['instructions'] = [input.packs.instructionsFile];
       let added: Record<string, string>;
       if (env['OPENCODE_CONFIG']) {
         added = { OPENCODE_CONFIG_CONTENT: JSON.stringify(config) };
@@ -193,8 +199,12 @@ export function opencodeAdapter(options: { platform?: NodeJS.Platform } = {}): A
         writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
         added = { OPENCODE_CONFIG: file };
       }
+      if (packFolder !== undefined) added['OPENCODE_CONFIG_DIR'] = packFolder;
       return { argv: [input.install.executable, ...(input.install.prefixArgs ?? []), ...args], env: added };
     },
+    packs: (env) => (env['OPENCODE_CONFIG_DIR'] ? { none: OPENCODE_PACKS_REFUSED } : { layout: { target: 'opencode', oneFolder: true } }),
     parseHook: parseOpencodeHook,
   };
 }
+
+const OPENCODE_PACKS_REFUSED = 'OPENCODE_CONFIG_DIR is set in your environment, and Hangar would have to replace it to add a pack, so OpenCode sessions get none.';

@@ -9,6 +9,7 @@ describe('settings', () => {
       terminal: { writable: true },
       ringBufferBytes: 2 * 1024 * 1024,
       maxSessions: 50,
+      developmentPacks: null,
     });
     assert.ok(Object.isFrozen(DEFAULT_SETTINGS));
   });

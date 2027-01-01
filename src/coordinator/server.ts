@@ -337,6 +337,11 @@ export class CoordinatorServer {
       }
       throw notFound();
     }
+    if (parts[2] === 'packs' && parts.length === 3 && method === 'GET') {
+      this.#requireCredential(req);
+      const sessions = this.#options.sessions;
+      return sendJson(res, 200, { packs: sessions === undefined ? [] : await sessions.packs() });
+    }
     if (parts[2] === 'agents' && parts.length === 3 && method === 'GET') {
       this.#requireCredential(req);
       const sessions = this.#options.sessions;

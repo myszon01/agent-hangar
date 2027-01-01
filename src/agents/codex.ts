@@ -215,6 +215,9 @@ export function codexAdapter(options: { platform?: NodeJS.Platform } = {}): Agen
       refuseUnsafeBatch('codex', 'Codex', input.install, args, platform);
       return { argv: [input.install.executable, ...(input.install.prefixArgs ?? []), ...args], env: {} };
     },
+    // Codex 0.180.0 has no per-session way to add skills or commands: no flag or config key adds a skills folder,
+    // custom prompts live only in ~/.codex, and CODEX_HOME would replace ~/.codex, sign-in included (section 9).
+    packs: () => ({ none: 'Codex can\'t take a pack for one session without changing your ~/.codex, so Codex sessions get none in this version.' }),
     parseHook: parseCodexHook,
     account: (env) => ({ configDir: codexHome(env), defaultDir: !env['CODEX_HOME'], provider: { kind: 'plan' } }),
     readUsage: readCodexUsage,

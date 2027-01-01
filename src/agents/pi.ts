@@ -13,7 +13,7 @@
  *   item while the tool runs.
  * - Spend: each assistant message's `usage.cost.total` (USD, from pi's model prices), summed for this run.
  */
-import { closeSync, openSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { AttentionSignal } from '../protocol/inbox.ts';
@@ -160,10 +160,19 @@ export function piAdapter(options: { platform?: NodeJS.Platform } = {}): AgentAd
         args.push('--session', checkPiSessionFile(input.resume.value, input.env ?? process.env));
       }
       if (input.model !== undefined) args.push('--model', input.model);
+      // Packs (section 9): each pack's skills and prompt templates by path, and their instructions appended to the
+      // system prompt (pi reads a path that exists as a file); these apply to this process only. Verified at 0.73.1.
+      for (const folder of input.packs?.folders ?? []) {
+        if (existsSync(path.join(folder, 'skills'))) args.push('--skill', path.join(folder, 'skills'));
+        if (existsSync(path.join(folder, 'prompts'))) args.push('--prompt-template', path.join(folder, 'prompts'));
+      }
+      if (input.packs?.instructionsFile !== undefined) args.push('--append-system-prompt', input.packs.instructionsFile);
       refuseUnsafeBatch('pi', 'pi', input.install, args, platform);
       writeFileSync(extension, piExtensionSource(input.notifyCommand), { mode: 0o600 });
       return { argv: [input.install.executable, ...(input.install.prefixArgs ?? []), ...args], env: {} };
     },
+    // pi has no subagents: a pack's agents are left out (agentic-bundle says so when it renders).
+    packs: () => ({ layout: { target: 'pi', oneFolder: false } }),
     parseHook: parsePiHook,
     canResume(ref, env) {
       if (ref.kind !== 'pi') return false;

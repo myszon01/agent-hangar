@@ -8,6 +8,7 @@ import { isRecord } from './json.ts';
 import { isGroupId, isSessionId } from './ids.ts';
 import { checkSessionName, isBucketId } from './groups.ts';
 import { parseSpendCapUsd, type SpendFigure } from './spend.ts';
+import { PACK_LIMITS, PACK_NAME } from './packs.ts';
 import { SESSION_LIMITS, isAgentKind, isModelName, isSessionColour, type AgentKind, type SessionColour } from './session.ts';
 
 export const TERMINAL_SIZE = { minCols: 10, maxCols: 1000, minRows: 3, maxRows: 500, defaultCols: 120, defaultRows: 32 } as const;
@@ -25,6 +26,8 @@ export interface LaunchRequest {
   model?: string;
   /** The spend cap (`spendCapUsd` in the body, in dollars), in micro-dollars; only for agents that take one. */
   spendCapMicroUsd?: number;
+  /** Packs chosen in the launcher (section 9), by name; each brings the packs it requires. */
+  packs?: string[];
   cols: number;
   rows: number;
 }
@@ -44,6 +47,8 @@ export interface AgentInfo {
   spend: { figure: SpendFigure; cap: boolean; source: string };
   /** Why an ended session of this agent has no Resume, shown next to its controls. */
   noResumeReason: string;
+  /** Whether it takes packs for one session (section 9), and if not, why, for the launcher. */
+  packs: { supported: true } | { supported: false; reason: string };
 }
 
 export function isPlausiblePath(value: unknown): value is string {
@@ -68,8 +73,8 @@ export function isEmptyActionBody(body: unknown): boolean {
 }
 
 export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
-  if (!isRecord(body) || !onlyKeys(body, ['kind', 'cwd', 'name', 'groupId', 'newGroup', 'model', 'spendCapUsd', 'cols', 'rows'])) return undefined;
-  const { kind, cwd, name, groupId, newGroup, model, spendCapUsd, cols, rows } = body;
+  if (!isRecord(body) || !onlyKeys(body, ['kind', 'cwd', 'name', 'groupId', 'newGroup', 'model', 'spendCapUsd', 'packs', 'cols', 'rows'])) return undefined;
+  const { kind, cwd, name, groupId, newGroup, model, spendCapUsd, packs, cols, rows } = body;
   if (!isAgentKind(kind) || !isPlausiblePath(cwd)) return undefined;
   const request: LaunchRequest = { kind, cwd, cols: TERMINAL_SIZE.defaultCols, rows: TERMINAL_SIZE.defaultRows };
   if (name !== undefined) {
@@ -95,6 +100,11 @@ export function parseLaunchRequest(body: unknown): LaunchRequest | undefined {
     const cap = parseSpendCapUsd(spendCapUsd);
     if (cap === undefined) return undefined;
     request.spendCapMicroUsd = cap;
+  }
+  if (packs !== undefined) {
+    if (!Array.isArray(packs) || packs.length > PACK_LIMITS.maxRequires || !packs.every((p): p is string => typeof p === 'string' && PACK_NAME.test(p) && p.length <= PACK_LIMITS.maxNameChars)) return undefined;
+    if (new Set(packs).size !== packs.length) return undefined;
+    if (packs.length > 0) request.packs = [...packs];
   }
   if (cols !== undefined || rows !== undefined) {
     if (!intIn(cols, TERMINAL_SIZE.minCols, TERMINAL_SIZE.maxCols) || !intIn(rows, TERMINAL_SIZE.minRows, TERMINAL_SIZE.maxRows)) return undefined;

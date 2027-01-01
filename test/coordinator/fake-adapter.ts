@@ -13,6 +13,8 @@ export interface FakeAgentControl {
   installed: boolean;
   /** When true, the agent reports through `notify` like Claude Code (off by default). */
   hooks: boolean;
+  /** false: the fake agent takes no packs. */
+  packs?: boolean;
 }
 
 /** Kind `claude`, with Claude's hook parser: the fake agent reports through the real `notify`. */
@@ -27,7 +29,8 @@ export function fakeAdapters(): { adapters: AgentAdapters; control: FakeAgentCon
     startHook: true,
     noResumeReason: 'Nothing to resume: the fake agent hadn\'t started a conversation yet.',
     detect: async () => (control.installed ? { executable: process.execPath, version: 'fake' } : undefined),
-    buildLaunch: ({ install, sessionDir, resume, notifyCommand, model }) => ({
+    packs: () => (control.packs === false ? { none: 'fake: no packs' } : { layout: { target: 'claude', oneFolder: false } }),
+    buildLaunch: ({ install, sessionDir, resume, notifyCommand, model, packs }) => ({
       argv: [
         install.executable,
         FAKE_AGENT,
@@ -36,6 +39,7 @@ export function fakeAdapters(): { adapters: AgentAdapters; control: FakeAgentCon
         ...(control.hooks ? ['--notify', JSON.stringify(notifyCommand)] : []),
         ...(resume !== undefined ? ['--resume', resume.value] : []),
         ...(model !== undefined ? ['--model', model] : []),
+        ...(packs?.folders ?? []).flatMap((f) => ['--pack', f]),
         ...control.extra,
       ],
       env: { FAKE_AGENT: '1' },

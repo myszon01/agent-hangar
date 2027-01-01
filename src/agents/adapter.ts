@@ -6,6 +6,7 @@ import type { SpendFigure } from '../protocol/spend.ts';
 import type { AttentionSignal, ToolCall } from '../protocol/inbox.ts';
 import type { AgentKind, ConversationRef } from '../protocol/session.ts';
 import type { AccountProvider, UsageReport } from '../protocol/usage.ts';
+import type { PackLayout } from '../protocol/packs.ts';
 
 export interface AgentInstall {
   /** Absolute path of the executable, resolved on PATH (PATHEXT on Windows). */
@@ -33,6 +34,11 @@ export interface LaunchInput {
   model?: string;
   /** The environment the agent inherits (read-only), e.g. to find the agent's own config or session folders. */
   env?: NodeJS.ProcessEnv;
+  /**
+   * Packs rendered for this session (section 9), in `<sessionDir>/packs/`, for the agent's own flags: the
+   * folders in load order (as `packs(env)` laid them out), and one file with every pack's instructions.
+   */
+  packs?: { folders: string[]; instructionsFile?: string };
 }
 
 /** An argument array and environment additions: never a shell string. */
@@ -117,6 +123,11 @@ export interface AgentAdapter {
   buildLaunch(input: LaunchInput): LaunchSpec;
   /** Interprets one hook event (`event` as the hook config named it); the payload is untrusted. */
   parseHook?(event: string, payload: unknown): HookResult;
+  /**
+   * How the agent takes packs for one session (section 9): the agentic-bundle target and folder layout, or why it
+   * can't without touching the project or the person's own agent configuration (then it gets none).
+   */
+  packs(env: NodeJS.ProcessEnv): { layout: PackLayout } | { none: string };
   /** Things the launcher should say about launching this agent here (e.g. a user setting Hangar overrides). */
   notes?(env: NodeJS.ProcessEnv): string[];
   /**
