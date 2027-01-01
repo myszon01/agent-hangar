@@ -236,7 +236,11 @@ export type AttentionSignal =
   | { type: 'prompt-submitted' }
   | { type: 'tool-started'; agentRequestId?: string }
   | { type: 'tool-finished'; agentRequestId?: string }
-  | ({ type: 'permission' } & ItemSignalFields)
+  /**
+   * `forTool`: the tool the agent's prompt names, when its adapter can read it. A preview needs it to match the
+   * open call's tool (a lost start can't lend its preview to another call's prompt). Not stored on the item.
+   */
+  | ({ type: 'permission'; forTool?: string } & ItemSignalFields)
   | ({ type: 'question' } & ItemSignalFields)
   | { type: 'turn-finished'; title?: string; text?: string; fromHangar?: true }
   | { type: 'error'; title: string; text?: string; fromHangar?: true }

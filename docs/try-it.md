@@ -115,8 +115,10 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    - an item in the **Inbox** on the right: "Claude needs your permission…", with the file or command Claude Code
      is about to use (for a file, `Write · hello.txt · in <folder>`: relative to the folder when it is inside), and a **Why:** line saying how risky Hangar
      ranks it and why (from its own rules, never from what the agent says). A command is shown exactly, with any
-     hidden character as `<U+XXXX>`. If Claude Code made several tool calls at once, the item has only its
-     message and says the risk is unknown: Hangar doesn't guess which call it is.
+     hidden character as `<U+XXXX>`. A shell command is never ranked as only writing locally: unless it is a
+     plain read (`ls`, `cat`, `git status`, …) or matches a destructive or network rule, **Why:** says "Runs a shell
+     command; Hangar can't tell what it touches." If Claude Code made several tool calls at once, the item has only
+     its message and says the risk is unknown: Hangar doesn't guess which call it is.
 4. **Approve it in the terminal**: answer Claude Code's own prompt in the terminal pane, choosing yes. Claude
    Code carries on and creates the file. When its turn ends, the item leaves the Inbox and **Ready for review**
    shows "Claude Code finished its turn". Click **Review**, or click the running session in the sidebar.

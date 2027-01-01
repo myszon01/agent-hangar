@@ -4,7 +4,7 @@ import fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it, mock } from 'node:test';
-import { LOOKUP_DEADLINE_MS, MAX_OPEN_TOOL_CALLS, ToolCalls, commandOperands, isRemoteLooking, riskRequest } from '../../src/coordinator/tool-calls.ts';
+import { LOOKUP_DEADLINE_MS, MAX_OPEN_TOOL_CALLS, ToolCalls, isRemoteLooking, riskRequest } from '../../src/coordinator/tool-calls.ts';
 import { applySignal, isOpen, type AttentionSignal, type SessionInboxState } from '../../src/protocol/inbox.ts';
 import { makeId } from '../../src/protocol/ids.ts';
 import { classifyRisk } from '../../src/protocol/risk.ts';
@@ -19,12 +19,17 @@ writeFileSync(path.join(outside, 'existing'), '');
 writeFileSync(path.join(repo, 'a'), '');
 let symlinked = true;
 try {
-  symlinkSync(outside, path.join(repo, 'link'), 'dir');
+  symlinkSync(outside, path.join(repo, 'link'), 'dir'); // absolute target
+  symlinkSync(path.join('..', 'elsewhere'), path.join(repo, 'rel'), 'dir'); // relative, out
+  symlinkSync(path.join('..', 'elsewhere', 'new'), path.join(repo, 'dang'), 'file'); // dangling, out
+  symlinkSync('sub', path.join(repo, 'inner'), 'dir'); // relative, in
+  symlinkSync('loop', path.join(repo, 'loop'), 'file');
+  symlinkSync('//evil.example/s', path.join(repo, 'share'), 'dir');
 } catch {
   symlinked = false; // Windows without the symlink privilege
 }
 
-const permission: AttentionSignal = { type: 'permission', title: 'Claude needs your permission to use Bash', detail: { text: 'Claude needs your permission to use Bash' } };
+const permission: AttentionSignal = { type: 'permission', title: 'Claude needs your permission to use Bash', detail: { text: 'Claude needs your permission to use Bash' }, forTool: 'Bash' };
 const start = (id?: string): AttentionSignal => ({ type: 'tool-started', ...(id !== undefined && { agentRequestId: id }) });
 const end = (id?: string): AttentionSignal => ({ type: 'tool-finished', ...(id !== undefined && { agentRequestId: id }) });
 const settled = async (out: AttentionSignal[] | Promise<AttentionSignal[]>) => await out;
@@ -93,6 +98,18 @@ describe('ToolCalls', () => {
     assert.equal(next?.type === 'permission' && next.agentRequestId, 'x');
   });
 
+  it('a permission naming another tool than the open call gets no preview (a lost start)', async () => {
+    // The Bash call's start never arrived; the Read call is open. The prompt is for Bash: not the Read's.
+    const calls = new ToolCalls();
+    calls.track('s', repo, [start('r1')], { agentRequestId: 'r1', tool: 'Read', path: 'a' });
+    assert.deepEqual(await settled(calls.track('s', repo, [permission], undefined)), [permission]);
+    const unnamed: AttentionSignal = { ...permission };
+    delete (unnamed as { forTool?: string }).forTool;
+    calls.track('s', repo, [end('r1')], undefined);
+    calls.track('s', repo, [start('b1')], { agentRequestId: 'b1', tool: 'Bash', command: 'ls' });
+    assert.deepEqual(await settled(calls.track('s', repo, [unnamed], undefined)), [unnamed], 'no tool named: no preview');
+  });
+
   it("an end whose ID matches no open call is unmatched too, and a preview's item closes only on its own call's end", async () => {
     const calls = new ToolCalls();
     calls.track('s', repo, [start('a')], { agentRequestId: 'a', tool: 'Bash', command: 'ls' });
@@ -115,41 +132,45 @@ describe('ToolCalls', () => {
 });
 
 describe('riskRequest (paths resolved on disk)', () => {
-  const tier = async (call: Parameters<typeof riskRequest>[0]) => classifyRisk(await riskRequest(call, repo));
+  const tier = async (call: Parameters<typeof riskRequest>[0], cwd = repo) => classifyRisk(await riskRequest(call, cwd));
 
-  it('classifies a local write and a read as such', async () => {
+  it('rates a file tool inside the folder writes-local, and a plain read read-only', async () => {
     assert.equal(await tier({ tool: 'Write', path: 'sub/new.txt', cwd: repo }), 'writes-local');
-    assert.equal(await tier({ tool: 'Write', path: 'sub/deeper/new.txt' }), 'writes-local', 'nearest existing ancestor');
+    assert.equal(await tier({ tool: 'Write', path: 'sub/deeper/new.txt' }), 'writes-local', 'missing folders');
     assert.equal(await tier({ tool: 'Edit', path: path.join(repo, 'a') }), 'writes-local');
+    assert.equal(await tier({ tool: 'Write', path: 'sub/../a' }), 'writes-local');
     assert.equal(await tier({ tool: 'Bash', command: 'git status', cwd: path.join(repo, 'sub') }), 'read-only');
-    assert.equal(await tier({ tool: 'Bash', command: 'cp a sub/b && git status' }), 'writes-local');
-  });
-
-  it('accepts the folder named by another path to it (a Windows short name, a symlinked folder)', async () => {
     if (!symlinked) return;
-    const alias = path.join(root, 'alias');
-    symlinkSync(repo, alias, 'dir');
-    assert.equal(classifyRisk(await riskRequest({ tool: 'Bash', command: 'git status', cwd: alias }, alias)), 'read-only');
-    assert.equal(classifyRisk(await riskRequest({ tool: 'Write', path: path.join(alias, 'sub', 'n.txt') }, alias)), 'writes-local');
-    assert.equal(classifyRisk(await riskRequest({ tool: 'Write', path: path.join(alias, 'link', 'n.txt') }, alias)), 'unknown', 'still by real path');
+    const request = await riskRequest({ tool: 'Write', path: 'inner/x' }, repo);
+    assert.deepEqual(request.paths, [path.join(repo, 'sub', 'x')], 'a link inside the folder is followed');
+    assert.equal(classifyRisk(request), 'writes-local');
   });
 
-  it('is unknown outside the folder, through a symlink (existing or not, attached or quoted), or for syntax it cannot read', async () => {
+  it('never rates a shell command writes-local, whatever its paths', async () => {
+    for (const command of ['cp a sub/b', 'echo hi > out.txt', 'touch new', 'git commit -m x']) {
+      assert.equal(await tier({ tool: 'Bash', command }), 'unknown', command);
+    }
+    for (const command of ['cp a link/new', 'echo hi > link/new', 'echo hi >link/existing', 'tee link/new', 'cp -tlink a', 'touch "link/new"', 'echo hi > dang', 'touch dang', 'tee dang', 'cp -vtlink a', 'mv -ftlink a', 'ln -sftlink a', 'cp -atlink a', 'touch x\u00a0y/new', 'npm rm -g x', 'npm i -g x', 'pip install --user x']) {
+      assert.equal(await tier({ tool: 'Bash', command }), 'unknown', command);
+    }
+    assert.equal(await tier({ tool: 'Bash', command: 'rm -rf x' }), 'destructive');
+  });
+
+  it('is unknown outside the folder, through any link out of it, or when not settled', async () => {
     assert.equal(await tier({ tool: 'Write', path: path.join(outside, 'x') }), 'unknown');
+    assert.equal(await tier({ tool: 'Write', path: '../elsewhere/x' }), 'unknown');
     assert.equal(await tier({ tool: 'Bash', command: 'git status', cwd: outside }), 'unknown');
-    assert.equal(await tier({ tool: 'Bash', command: 'git status', inexact: true }), 'unknown');
+    assert.equal(await tier({ tool: 'Write', path: 'sub/x', inexact: true }), 'unknown');
     assert.equal(await tier({ command: 'ls' }), 'unknown', 'no tool name');
-    for (const command of ['echo $(rm -rf x)', 'echo `id`', 'eval ls', 'cat <<EOF', 'cp a *', 'cp a ~/x', 'cp "a b', 'cp a\\ b c', 'cp a ../x']) {
-      assert.equal(await tier({ tool: 'Bash', command }), 'unknown', command);
-    }
+    assert.equal(await tier({ tool: 'Write', path: 'a/x' }), 'unknown', 'a file is no folder');
     if (!symlinked) return;
-    assert.equal(await tier({ tool: 'Write', path: 'link/x.txt' }), 'unknown');
-    for (const command of ['cp a link/new', 'echo hi > link/new', 'echo hi >link/existing', 'tee link/new', 'cp -tlink a', 'touch "link/new"', 'cp --target-directory=link a', 'dd if=a of=link/x', 'git -C link status', 'ls; cp a link/new', 'echo hi 2>>link/log']) {
-      assert.equal(await tier({ tool: 'Bash', command }), 'unknown', command);
+    for (const file of ['link/x.txt', 'link/new', 'rel/x', 'dang', 'rel/../z', 'link/../z', 'inner/../rel/x', 'loop', 'share/x']) {
+      assert.equal(await tier({ tool: 'Write', path: file }), 'unknown', file);
     }
+    assert.equal(await tier({ tool: 'Bash', command: 'git status', cwd: path.join(repo, 'rel') }), 'unknown');
   });
 
-  it('never looks up a UNC, device or network path, and gives up at its deadline without blocking', async () => {
+  it('never calls realpath, and never looks up a UNC, device or network path, even behind a link', async () => {
     assert.equal(isRemoteLooking('\\\\evil.example\\s\\x', 'win32'), true);
     assert.equal(isRemoteLooking('//evil.example/s/x', 'linux'), true);
     assert.equal(isRemoteLooking('\\\\?\\C:\\x', 'win32'), true);
@@ -159,15 +180,16 @@ describe('riskRequest (paths resolved on disk)', () => {
     assert.equal(isRemoteLooking('sub/x', 'win32'), false);
 
     const seen: string[] = [];
-    const spy = mock.method(fsp, 'realpath', async (p: string) => {
-      seen.push(p);
+    const real = mock.method(fsp, 'realpath', async (p: string) => {
+      seen.push(`realpath ${p}`);
       return p;
     });
+    const lstat = mock.method(fsp, 'lstat');
+    const readlink = mock.method(fsp, 'readlink');
     try {
       for (const platform of ['win32', 'linux', 'darwin'] as const) {
         const cwd = platform === 'win32' ? 'C:\\repo' : '/repo';
         for (const call of [
-          { tool: 'Bash', command: 'cat //evil.example/s/x' },
           { tool: 'Write', path: '\\\\evil.example\\s\\x' },
           { tool: 'Write', path: '//evil.example/s/x' },
           { tool: 'Bash', command: 'ls', cwd: '//evil.example/s' },
@@ -175,18 +197,24 @@ describe('riskRequest (paths resolved on disk)', () => {
           assert.equal(classifyRisk(await riskRequest(call, cwd, platform)), 'unknown', `${platform} ${JSON.stringify(call)}`);
         }
       }
-      assert.deepEqual(seen.filter((p) => p.includes('evil')), [], 'no lookup of a remote path');
+      assert.equal(await tier({ tool: 'Write', path: 'sub/x' }), 'writes-local');
+      if (symlinked) assert.equal(await tier({ tool: 'Write', path: 'share/x' }), 'unknown', 'a link to a UNC path');
+      const looked = [...lstat.mock.calls, ...readlink.mock.calls].map((c) => String(c.arguments[0]));
+      assert.deepEqual(looked.filter((p) => p.includes('evil')), [], 'no lookup of a remote path');
+      assert.deepEqual(seen, [], 'no realpath at all');
     } finally {
-      spy.mock.restore();
+      real.mock.restore();
+      lstat.mock.restore();
+      readlink.mock.restore();
     }
 
     // A lookup that never answers (a hung mount): unknown at the deadline, and the event loop keeps running.
-    const hang = mock.method(fsp, 'realpath', () => new Promise(() => {}));
+    const hang = mock.method(fsp, 'lstat', () => new Promise(() => {}));
     try {
       let ticks = 0;
       const ticker = setInterval(() => ticks++, 10);
       const started = Date.now();
-      const request = await riskRequest({ tool: 'Bash', command: 'cp a b' }, repo);
+      const request = await riskRequest({ tool: 'Write', path: 'sub/x' }, repo);
       clearInterval(ticker);
       assert.equal(classifyRisk(request), 'unknown');
       assert.ok(Date.now() - started < LOOKUP_DEADLINE_MS + 150, `gave up at the deadline (${Date.now() - started} ms)`);
@@ -196,8 +224,12 @@ describe('riskRequest (paths resolved on disk)', () => {
     }
   });
 
-  it('extracts the words that could be paths', () => {
-    assert.deepEqual(commandOperands('cp -tdir "a b" >out --x=y'), ['cp', '-tdir', 'dir', 'a b', 'out', '--x=y', 'y']);
-    assert.equal(commandOperands('echo $HOME'), undefined);
+  it('accepts the folder named through a link to it (the folder itself is not resolved)', async () => {
+    if (!symlinked) return;
+    const alias = path.join(root, 'alias');
+    symlinkSync(repo, alias, 'dir');
+    assert.equal(await tier({ tool: 'Bash', command: 'git status', cwd: alias }, alias), 'read-only');
+    assert.equal(await tier({ tool: 'Write', path: path.join(alias, 'sub', 'n.txt') }, alias), 'writes-local');
+    assert.equal(await tier({ tool: 'Write', path: path.join(alias, 'link', 'n.txt') }, alias), 'unknown');
   });
 });

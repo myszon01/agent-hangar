@@ -320,7 +320,7 @@ function ToolPreview(props: { item: InboxItem }) {
       )}
       <span className={`item-why risk-${risk}`}>
         <span className="item-detail-label">Why: </span>
-        {RISK_LABEL[risk]}: {riskReason(risk, structured)}
+        {RISK_LABEL[risk]}: {riskReason(risk, structured, detail?.command !== undefined)}
       </span>
     </>
   );

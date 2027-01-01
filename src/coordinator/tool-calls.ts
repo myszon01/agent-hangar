@@ -5,15 +5,18 @@
  * permission prompt as a notification with only a message. The calls still open are kept here, in memory only,
  * per session, and dropped when they end, at a new prompt, at the end of the turn or when the session ends.
  *
- * A permission that follows while exactly one call is open, and every call's end so far was matched by its ID,
- * is that call's: it gets the call's tool, command or file, folder and ID (so that call's end, and only that one,
+ * A permission that follows while exactly one call is open, every call's end so far was matched by its ID, and the
+ * prompt names that call's tool, is that call's: it gets the call's tool, command or file, folder and ID (so that call's end, and only that one,
  * resolves it), and a risk from the classifier. Otherwise nothing is guessed: the item has only the notification's
  * message. An end with no ID (a payload notify couldn't read) could be any call's, so the session's calls are
  * ambiguous until every open call is accounted for or the turn ends.
  *
- * The risk check resolves paths on disk, asynchronously and bounded: only paths that are lexically inside the
- * session's folder are looked up (never a UNC, device or network path), at most MAX_LOOKUPS per call within
- * LOOKUP_DEADLINE_MS. Anything it can't settle is `unknown`.
+ * The risk check never claims a shell command stays in the folder (the classifier rates no command
+ * `writes-local`). A file tool's target is resolved on disk one component at a time, with lstat and readlink only
+ * (never realpath, which would follow a link before it is checked): a symlink whose target is absolute, remote or
+ * leaves the folder puts the target outside it, a missing link target counts as the target, and `..` applies
+ * after the links before it. At most MAX_LOOKUPS lookups within LOOKUP_DEADLINE_MS; anything unsettled is
+ * `unknown`.
  */
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -25,8 +28,6 @@ export const MAX_OPEN_TOOL_CALLS = 8;
 /** Filesystem lookups per call's risk check (cached: a folder is looked up once), and the time they may take. */
 export const MAX_LOOKUPS = 32;
 export const LOOKUP_DEADLINE_MS = 200;
-/** Words of a command checked; a longer command is `unknown`. */
-const MAX_WORDS = 256;
 
 interface SessionCalls {
   calls: ToolCall[];
@@ -58,7 +59,7 @@ export class ToolCalls {
         s.calls = [];
         s.unmatchedEnds = 0;
         s.lost = false;
-      } else if (signal.type === 'permission' && signal.request === undefined && signal.agentRequestId === undefined && s.calls.length === 1 && s.unmatchedEnds === 0 && !s.lost) {
+      } else if (signal.type === 'permission' && signal.request === undefined && signal.agentRequestId === undefined && s.calls.length === 1 && s.unmatchedEnds === 0 && !s.lost && signal.forTool !== undefined && signal.forTool === s.calls[0]!.tool) {
         out.push(withPreview(signal, s.calls[0]!, sessionCwd, platform));
         pending = true;
         continue;
@@ -100,169 +101,150 @@ async function withPreview(signal: PermissionSignal, call: ToolCall, sessionCwd:
 const UNKNOWN: RiskRequest = Object.freeze({});
 
 /**
- * The classifier's input for a call, with paths resolved on disk (section 6.10): the classifier sees only words,
- * so a relative path that is a symlink out of the folder would look local. A path outside the session's folder,
- * through a symlink or not, one that can't be checked, or shell syntax this can't read, gives `unknown`.
+ * The classifier's input for a call (section 6.10). The call's folder and a file tool's target must resolve
+ * inside the session's folder (see Walk); otherwise, or when not settled in time, `unknown`.
  */
 export async function riskRequest(call: ToolCall, sessionCwd: string, platform: NodeJS.Platform = process.platform): Promise<RiskRequest> {
   const tool = call.tool;
   if (call.inexact === true || tool === undefined) return UNKNOWN;
-  const lookups = new Lookups(platform);
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  if (isRemoteLooking(sessionCwd, platform) || !p.isAbsolute(sessionCwd)) return UNKNOWN;
+  const walk = new Walk(platform, p.resolve(sessionCwd));
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const timer = new Promise<'late'>((resolve) => {
     timeout = setTimeout(() => resolve('late'), LOOKUP_DEADLINE_MS);
   });
   const work = (async (): Promise<RiskRequest> => {
-    const root = await lookups.real(sessionCwd);
-    if (root === undefined) return UNKNOWN;
-    // A path may name the folder as given or by its real path (Windows short names, /var and /private/var): it
-    // must be lexically inside either, then its real path inside the real one.
-    lookups.roots = [...new Set([root, (platform === 'win32' ? path.win32 : path.posix).resolve(sessionCwd)])];
-    let base = root;
+    let base: string[] = [];
     if (call.cwd !== undefined) {
-      const inside = await lookups.inside(call.cwd, root, root);
+      const inside = await walk.resolve(call.cwd, []);
       if (inside === undefined) return UNKNOWN;
       base = inside;
     }
-    // The call's own folder, inside the session's: what is inside it is inside the session's folder too.
-    const request: RiskRequest = { tool, cwd: base };
+    const request: RiskRequest = { tool, cwd: walk.root };
     if (call.path !== undefined) {
-      const target = await lookups.inside(call.path, base, root);
+      const target = await walk.resolve(call.path, base);
       if (target === undefined) return UNKNOWN;
-      request.paths = [target];
+      request.paths = [p.join(walk.root, ...target)];
     }
-    if (call.command !== undefined) {
-      const operands = commandOperands(call.command);
-      if (operands === undefined) return UNKNOWN;
-      for (const operand of operands) {
-        if ((await lookups.inside(operand, base, root)) === undefined) return UNKNOWN;
-      }
-      request.command = call.command;
-    }
+    if (call.command !== undefined) request.command = call.command;
     return request;
   })();
   const result = await Promise.race([work, timer]);
   clearTimeout(timeout);
-  lookups.stop();
+  walk.stop();
   return result === 'late' ? UNKNOWN : result;
 }
 
-/**
- * Every word of a command that could name a path, after stripping quotes and an attached redirection or option
- * prefix (`>file`, `2>>file`, `-tdir`, `--target-directory=dir`, `of=file`), so each can be checked. Undefined for
- * shell syntax this doesn't read: substitutions (`$(`, backticks, `$`), `eval`, heredocs, globs, `~`, unbalanced
- * quotes, or more than MAX_WORDS words. `;`, `&&`, `||` and `|` separate words; every part is still checked.
- */
-export function commandOperands(command: string): string[] | undefined {
-  if (/[`$*?[\]{}~]|<<|\beval\b/.test(command)) return undefined;
-  const words: string[] = [];
-  let word = '';
-  let quote: '"' | "'" | undefined;
-  let quoted = false;
-  const flush = () => {
-    if (word !== '' || quoted) words.push(word);
-    word = '';
-    quoted = false;
-  };
-  for (const ch of command) {
-    if (quote !== undefined) {
-      if (ch === quote) quote = undefined;
-      else if (ch === '\\' && quote === '"') return undefined;
-      else word += ch;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-      quoted = true;
-    } else if (ch === '\\') {
-      return undefined;
-    } else if (/\s/.test(ch) || ch === ';' || ch === '&' || ch === '|' || ch === '(' || ch === ')') {
-      flush();
-    } else if (ch === '<' || ch === '>') {
-      // A redirection: what follows it is a path of its own.
-      flush();
-    } else {
-      word += ch;
-    }
-  }
-  if (quote !== undefined) return undefined;
-  flush();
-  if (words.length > MAX_WORDS) return undefined;
-  const operands = new Set<string>();
-  for (const w of words) {
-    if (w === '') continue;
-    operands.add(w);
-    // --opt=value, of=value: the value; -tdir, -ofile: what follows the letter.
-    const eq = w.indexOf('=');
-    if (eq >= 0 && eq < w.length - 1) operands.add(w.slice(eq + 1));
-    if (/^-[A-Za-z]./.test(w) && !w.startsWith('--')) operands.add(w.slice(2));
-  }
-  return [...operands].filter((o) => o !== '' && !/^-+$/.test(o) && !/^\d+$/.test(o));
-}
+/** Symlinks followed in one path at most. */
+const MAX_LINKS = 16;
 
-/** Bounded filesystem lookups for one call: at most MAX_LOOKUPS, none after stop(), never a UNC or device path. */
-class Lookups {
-  #left = MAX_LOOKUPS;
-  #stopped = false;
-  readonly #cache = new Map<string, string | undefined>();
-  /** The folder as given and by its real path: a lexical check accepts either. */
-  roots: string[] = [];
+/**
+ * Resolves paths inside one folder, one component at a time: lstat each, readlink a symlink and go on from its
+ * target, `..` after what came before it. At most MAX_LOOKUPS lookups (cached), none after stop(). A path is
+ * returned as its components under the folder, or undefined when it leaves the folder or isn't settled.
+ */
+class Walk {
+  readonly root: string;
   readonly #p: typeof path.posix;
   readonly #platform: NodeJS.Platform;
-  constructor(platform: NodeJS.Platform) {
+  readonly #rootParts: string[];
+  readonly #cache = new Map<string, Promise<Entry>>();
+  #left = MAX_LOOKUPS;
+  #stopped = false;
+  constructor(platform: NodeJS.Platform, root: string) {
     this.#platform = platform;
     this.#p = platform === 'win32' ? path.win32 : path.posix;
+    this.root = root;
+    this.#rootParts = this.#split(root.slice(this.#p.parse(root).root.length));
   }
 
   stop(): void {
     this.#stopped = true;
   }
 
-  async real(p: string): Promise<string | undefined> {
-    if (this.#cache.has(p)) return this.#cache.get(p);
-    if (this.#stopped || this.#left <= 0 || isRemoteLooking(p, this.#platform)) return undefined;
-    this.#left--;
-    let real: string | undefined;
-    try {
-      real = await fsp.realpath(p);
-    } catch {
-      real = undefined;
-    }
-    this.#cache.set(p, real);
-    return real;
+  #split(value: string): string[] {
+    return value.split(this.#platform === 'win32' ? /[\\/]/ : '/').filter((c) => c !== '' && c !== '.');
   }
 
-  /**
-   * `value` resolved against `base`, if it is inside `root` on disk: lexically first (outside is outside, with no
-   * lookup), then its nearest existing ancestor's real path. Undefined when outside or not settled.
-   */
-  async inside(value: string, base: string, root: string): Promise<string | undefined> {
+  #same(a: string, b: string): boolean {
+    return this.#platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  }
+
+  /** `value` (absolute, or relative to `base`, components under the folder) resolved, or undefined. */
+  async resolve(value: string, base: readonly string[]): Promise<string[] | undefined> {
     const p = this.#p;
-    if (isRemoteLooking(value, this.#platform)) return undefined;
-    const lexical = p.resolve(base, value);
-    const roots = this.roots.length > 0 ? this.roots : [root];
-    const lexicalRoot = roots.find((r) => within(p, lexical, r));
-    if (lexicalRoot === undefined) return undefined;
-    // The nearest existing ancestor, walking up towards the root; the rest is appended.
-    let probe = lexical;
-    const rest: string[] = [];
-    for (;;) {
-      const real = await this.real(probe);
-      if (real !== undefined) {
-        const full = rest.length === 0 ? real : p.join(real, ...rest.reverse());
-        return within(p, full, root) ? full : undefined;
+    if (value === '' || value.includes('\0') || isRemoteLooking(value, this.#platform)) return undefined;
+    let queue: string[];
+    let current: string[];
+    if (p.isAbsolute(value) || /^[A-Za-z]:/.test(value)) {
+      // Absolute: its own root and leading components must name the folder exactly, with no `..` among them.
+      const { root } = p.parse(value);
+      if (!this.#same(root, p.parse(this.root).root)) return undefined;
+      const parts = this.#split(value.slice(root.length));
+      if (parts.length < this.#rootParts.length || !this.#rootParts.every((c, i) => this.#same(c, parts[i]!))) return undefined;
+      queue = parts.slice(this.#rootParts.length);
+      current = [];
+    } else {
+      queue = this.#split(value);
+      current = [...base];
+    }
+    let links = 0;
+    let missing = false;
+    while (queue.length > 0) {
+      const name = queue.shift()!;
+      if (name === '..') {
+        if (current.length === 0) return undefined; // above the folder
+        current.pop();
+        continue;
       }
-      if (this.#stopped || this.#left <= 0 || probe === lexicalRoot) return undefined;
-      const parent = p.dirname(probe);
-      if (parent === probe || !within(p, parent, lexicalRoot)) return undefined;
-      rest.push(p.basename(probe));
-      probe = parent;
+      if (missing) {
+        current.push(name);
+        continue;
+      }
+      const entry = await this.#lookup([...current, name]);
+      if (entry.kind === 'missing') {
+        missing = true; // nothing further exists, so nothing further is a link
+        current.push(name);
+      } else if (entry.kind === 'link') {
+        const target = entry.target;
+        if (++links > MAX_LINKS || isRemoteLooking(target, this.#platform)) return undefined;
+        // An absolute (or drive-relative) target is treated as outside, even one that names the folder.
+        if (p.isAbsolute(target) || /^[A-Za-z]:/.test(target)) return undefined;
+        queue = [...this.#split(target), ...queue];
+      } else if (entry.kind === 'found') {
+        current.push(name);
+      } else return undefined;
+    }
+    return current;
+  }
+
+  #lookup(parts: readonly string[]): Promise<Entry> {
+    const full = this.#p.join(this.root, ...parts);
+    const key = this.#platform === 'win32' ? full.toLowerCase() : full;
+    const cached = this.#cache.get(key);
+    if (cached !== undefined) return cached;
+    const entry = this.#fetch(full);
+    this.#cache.set(key, entry);
+    return entry;
+  }
+
+  async #fetch(full: string): Promise<Entry> {
+    if (this.#stopped || this.#left <= 0) return { kind: 'unsettled' };
+    this.#left--;
+    try {
+      const stat = await fsp.lstat(full);
+      if (!stat.isSymbolicLink()) return { kind: 'found' };
+      if (this.#stopped || this.#left <= 0) return { kind: 'unsettled' };
+      this.#left--;
+      return { kind: 'link', target: await fsp.readlink(full) };
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'missing' } : { kind: 'unsettled' };
     }
   }
 }
 
-function within(p: typeof path.posix, target: string, root: string): boolean {
-  const rel = p.relative(root, target);
-  return rel === '' || (!rel.startsWith('..') && !p.isAbsolute(rel));
-}
+type Entry = { kind: 'found' } | { kind: 'missing' } | { kind: 'unsettled' } | { kind: 'link'; target: string };
 
 /** A UNC, device or network-mount path: never looked up (it could reach another machine, or block). */
 export function isRemoteLooking(value: string, platform: NodeJS.Platform): boolean {

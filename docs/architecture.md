@@ -970,14 +970,14 @@ nothing of them is stored except in the item they preview.
 - notify keeps the top-level `tool_use_id` of a payload too big to read (read before the cut, by a scan that
   ignores nested values and strings), so a large tool result still ends its call; nothing else of it is sent.
 - Shown exactly, with hidden characters as `<U+XXXX>`; any of them, or a cut, makes the risk `unknown`.
-- The risk comes from the classifier ([6.10](#610-risk-classifier)) after the paths are checked on disk. Every word
-  of a command that could be a path (quotes, attached redirections and option values such as `>file`, `-tdir`,
-  `--target-directory=dir` and `of=file` stripped) must lie inside the session's folder, lexically and then by the
-  real path of its nearest existing ancestor. Shell syntax this doesn't read (`$`, backticks, `eval`, heredocs,
-  globs, `~`, backslashes, unbalanced quotes) is `unknown`. A path lexically outside the folder is outside with no
-  lookup, and a UNC, device or network-mount path (`\\`, `//`, `/net`, `/Volumes`, `/mnt`, ...) is never looked up.
-  The lookups are asynchronous, at most 32 per call and 200 ms in all; past either, `unknown`. A hook's signals
-  are applied in order behind a preview's check.
+- The preview also needs the prompt to name the open call's tool (Claude Code's "… permission to use Bash"): a
+  call whose start was lost can't lend its preview to another call's prompt.
+- The risk comes from the classifier ([6.10](#610-risk-classifier)). A shell command is never `writes-local`, and
+  `read-only` only in a plain form. The call's folder must resolve inside the session's, and a file tool's target
+  is resolved component by component with `lstat`/`readlink` (never `realpath`). A UNC, device or network-mount
+  path (`\\`, `//`, `/net`, `/Volumes`, `/mnt`, ...), as given or as a link's target, is never looked up. The
+  lookups are asynchronous, at most 32 per call and 200 ms in all; past either, `unknown`. A hook's signals are
+  applied in order behind a preview's check.
 - Both hooks run `notify`, which never decides, prints or exits 2; each hook also has a 5 s `timeout` in the
   injected settings. Each tool call waits for one short `notify` run (at most 750 ms, usually far less), and the
   agent's own permission prompt is unchanged. A tool call that changes nothing writes nothing to `inbox.json`.
@@ -1218,8 +1218,8 @@ step 2 and used in v0.1 only to label inbox items.
 
 | Tier | Examples |
 |---|---|
-| `read-only` | reading files, `git status`, `ls`, searches |
-| `writes-local` | editing files in the session's cwd, `cp`/`mv`/`>` to relative paths inside it, local commits |
+| `read-only` | the read tools; a shell command only in the plain form below (`ls`, `cat`, `git status`, …) |
+| `writes-local` | a file tool (Write, Edit, …) whose target resolves inside the session's folder; never a shell command |
 | `touches-remote` | `git push`, `kubectl`, `terraform apply`, network writes, connector writes |
 | `destructive` | `rm -rf`, `git reset --hard`, force-push, deleting branches or worktrees |
 | `unknown` | anything not matched |
@@ -1236,11 +1236,20 @@ failure yields `unknown`. In particular `unknown` covers:
 - `rsync` to a local destination outside the cwd (a remote destination is `touches-remote`, `--delete`
   `destructive`).
 
-The classifier is pure and sees only words, so a relative path that is a symlink out of the cwd (`git -C sub`,
-`cp a sub/x`) looks local. Before classifying, the coordinator (step 4) resolves `-C`/`--git-dir`/`--work-tree`
-values and the write targets with `fs.realpath.native` against the session's cwd. Any path that resolves outside
-the cwd is passed to the classifier as that absolute path, which makes it `unknown`; so is any path that can't be
-resolved (except a not-yet-existing file whose parent resolves inside).
+**Shell commands are never `writes-local`** (step 8d security review). The shell can't be parsed well enough to
+prove where a command writes: symlinks (dangling ones too), characters the shell doesn't split on (NBSP), option
+bundles (`-vtdir`) and more each broke an earlier attempt. So a command is `destructive` or `touches-remote`
+when it matches those rules, `read-only` only in a plain form, and `unknown` otherwise, with the "Why:" line
+"Runs a shell command; Hangar can't tell what it touches." The plain form: printable ASCII split on spaces; one
+of `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `pwd`, or `git status|diff|log|show`; options with no value
+attached; operands that are relative paths with no `..` segment; no redirection, pipe, chain, quote or other
+shell syntax. `npm i -g`, `pip install --user` and other writes are `unknown` with it.
+
+A file tool's target is resolved by the coordinator one component at a time (`src/coordinator/tool-calls.ts`),
+with `lstat` and `readlink` only, never `realpath` (which follows a link before it is checked). A symlink whose
+target is absolute or remote-looking, or that leads out of the folder, puts the path outside it (`unknown`); a
+missing link target counts as the target; `..` applies after the links before it (`link/../z` follows `link`).
+The session's folder itself is taken as given. The walk is asynchronous and bounded (see 6.3).
 - anything that runs scripts or a configured program: `npm install`/`run`/`test` and the like, `make`, linters
   and formatters with JS configs, `git -c`, `git --config-env`, `git rebase -x`, `git bisect run`, `git grep -O`,
   `--output`, `--ext-diff`, `fd -x` and `rg --pre`.

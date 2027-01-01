@@ -171,9 +171,12 @@ export function parseClaudeHook(event: string, payload: unknown): HookResult {
       signals.push({ type: 'tool-finished', ...(id !== undefined && { agentRequestId: id }) });
       break;
     }
-    case 'permission':
-      signals.push({ type: 'permission', title: message ?? 'Claude Code needs your permission', ...(message !== undefined && { detail: { text: message } }) });
+    case 'permission': {
+      // Claude Code's prompt names the tool: "Claude needs your permission to use Bash".
+      const forTool = message !== undefined ? /needs your permission to use ([A-Za-z0-9_.:-]{1,128})$/.exec(message)?.[1] : undefined;
+      signals.push({ type: 'permission', title: message ?? 'Claude Code needs your permission', ...(message !== undefined && { detail: { text: message } }), ...(forTool !== undefined && { forTool }) });
       break;
+    }
     case 'idle':
       signals.push({ type: 'question', title: message ?? 'Claude Code is waiting for your input', ...(message !== undefined && { detail: { text: message } }) });
       break;

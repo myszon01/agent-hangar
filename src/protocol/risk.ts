@@ -48,7 +48,7 @@ export interface RiskRequest {
  * The "Why:" line of an item: the classifier's reason, in words, never text from the agent (section 6.10).
  * `structured` says whether the classifier saw the tool call (a `PreToolUse` preview) or only a notification.
  */
-export function riskReason(tier: RiskTier, structured: boolean): string {
+export function riskReason(tier: RiskTier, structured: boolean, shell = false): string {
   switch (tier) {
     case 'read-only':
       return 'it only reads.';
@@ -59,6 +59,7 @@ export function riskReason(tier: RiskTier, structured: boolean): string {
     case 'destructive':
       return 'it deletes files or rewrites history.';
     case 'unknown':
+      if (shell) return "Runs a shell command; Hangar can't tell what it touches.";
       return structured
         ? "Hangar can't tell what it does, so it is ranked as the riskiest kind."
         : "only the agent's notification reached Hangar, with no command, so it can't tell what it does and ranks it as the riskiest kind.";
@@ -132,7 +133,43 @@ function isInside(target: string, root: string): boolean {
 /** Constructs whose effect we can't see statically: substitutions, process substitution, here-docs. */
 const OPAQUE = /`|\$\(|\$\{|<\(|>\(|<<|\beval\b|\bexec\b|\bsource\b/;
 
+/**
+ * A shell command's tier. The shell can't be parsed well enough to prove where a command writes (symlinks,
+ * characters the shell doesn't split on, option bundles), so a command is never `writes-local`: it is
+ * `destructive` or `touches-remote` when it matches those rules, `read-only` only in the plain form below, and
+ * otherwise `unknown`.
+ */
 export function classifyCommand(command: string): RiskTier {
+  const tier = classifyCommandWords(command);
+  if (tier === 'destructive' || tier === 'touches-remote') return tier;
+  return tier === 'read-only' && isPlainRead(command) ? 'read-only' : 'unknown';
+}
+
+const PLAIN_PROGRAMS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'pwd']);
+const PLAIN_GIT = new Set(['status', 'diff', 'log', 'show']);
+const PLAIN_OPTION = /^--?[A-Za-z0-9][A-Za-z0-9-]*$/;
+/** A relative word: no quotes, expansions, globs, separators or `:` (drives, hosts); `~` and `^` only inside. */
+const PLAIN_OPERAND = /^[A-Za-z0-9_.,+%@][A-Za-z0-9_.,+%@/~^-]*$/;
+
+/**
+ * The only form a shell command is `read-only` in: printable ASCII split on plain spaces, one allowlisted program
+ * (or `git status|diff|log|show`), options with no values attached, and operands that are plain relative paths
+ * with no `..` segment. No redirection, pipe, chain, quote or other shell syntax.
+ */
+function isPlainRead(command: string): boolean {
+  if (!/^[ -~]+$/.test(command)) return false;
+  const words = command.split(' ').filter((w) => w !== '');
+  if (words.length === 0 || words.length > 64) return false;
+  const [program, ...args] = words as [string, ...string[]];
+  let rest = args;
+  if (program === 'git') {
+    if (!PLAIN_GIT.has(args[0] ?? '')) return false;
+    rest = args.slice(1);
+  } else if (!PLAIN_PROGRAMS.has(program)) return false;
+  return rest.every((w) => (w.startsWith('-') ? PLAIN_OPTION.test(w) : PLAIN_OPERAND.test(w) && !w.split('/').includes('..')));
+}
+
+function classifyCommandWords(command: string): RiskTier {
   if (command.length === 0 || command.length > RISK_LIMITS.maxCommandChars) return 'unknown';
   if (command.includes('\0') || OPAQUE.test(command)) return 'unknown';
   const segments = splitSegments(command);

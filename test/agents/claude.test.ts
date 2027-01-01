@@ -158,6 +158,10 @@ describe('Claude hooks', () => {
   it('makes permission and idle items from a bounded, cleaned message; a stop finishes the turn', () => {
     const permission = parseClaudeHook('permission', { message: 'Claude needs your permission to use Bash\u0007\u001b[31m', session_id: UUID });
     assert.deepEqual(permission.signals, [{ type: 'permission', title: 'Claude needs your permission to use Bash[31m', detail: { text: 'Claude needs your permission to use Bash[31m' } }]);
+    // The tool the prompt names, only from an exact tail: a preview must be for that tool's call.
+    assert.deepEqual(parseClaudeHook('permission', { message: 'Claude needs your permission to use Bash' }).signals[0], { type: 'permission', title: 'Claude needs your permission to use Bash', detail: { text: 'Claude needs your permission to use Bash' }, forTool: 'Bash' });
+    assert.equal((parseClaudeHook('permission', { message: 'Claude needs your permission to use mcp__gh__create_pr' }).signals[0] as { forTool?: string }).forTool, 'mcp__gh__create_pr');
+    assert.equal((parseClaudeHook('permission', { message: 'Claude needs your permission to use Bash now' }).signals[0] as { forTool?: string }).forTool, undefined);
     assert.equal((parseClaudeHook('permission', { message: 'x'.repeat(5000) }).signals[0] as { title: string }).title.length, 300);
     assert.deepEqual(parseClaudeHook('permission', {}).signals, [{ type: 'permission', title: 'Claude Code needs your permission' }]);
     assert.equal(parseClaudeHook('idle', { message: 'Claude is waiting for your input' }).signals[0]!.type, 'question');
