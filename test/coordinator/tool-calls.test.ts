@@ -125,6 +125,15 @@ describe('riskRequest (paths resolved on disk)', () => {
     assert.equal(await tier({ tool: 'Bash', command: 'cp a sub/b && git status' }), 'writes-local');
   });
 
+  it('accepts the folder named by another path to it (a Windows short name, a symlinked folder)', async () => {
+    if (!symlinked) return;
+    const alias = path.join(root, 'alias');
+    symlinkSync(repo, alias, 'dir');
+    assert.equal(classifyRisk(await riskRequest({ tool: 'Bash', command: 'git status', cwd: alias }, alias)), 'read-only');
+    assert.equal(classifyRisk(await riskRequest({ tool: 'Write', path: path.join(alias, 'sub', 'n.txt') }, alias)), 'writes-local');
+    assert.equal(classifyRisk(await riskRequest({ tool: 'Write', path: path.join(alias, 'link', 'n.txt') }, alias)), 'unknown', 'still by real path');
+  });
+
   it('is unknown outside the folder, through a symlink (existing or not, attached or quoted), or for syntax it cannot read', async () => {
     assert.equal(await tier({ tool: 'Write', path: path.join(outside, 'x') }), 'unknown');
     assert.equal(await tier({ tool: 'Bash', command: 'git status', cwd: outside }), 'unknown');

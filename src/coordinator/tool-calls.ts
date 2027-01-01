@@ -115,6 +115,9 @@ export async function riskRequest(call: ToolCall, sessionCwd: string, platform: 
   const work = (async (): Promise<RiskRequest> => {
     const root = await lookups.real(sessionCwd);
     if (root === undefined) return UNKNOWN;
+    // A path may name the folder as given or by its real path (Windows short names, /var and /private/var): it
+    // must be lexically inside either, then its real path inside the real one.
+    lookups.roots = [...new Set([root, (platform === 'win32' ? path.win32 : path.posix).resolve(sessionCwd)])];
     let base = root;
     if (call.cwd !== undefined) {
       const inside = await lookups.inside(call.cwd, root, root);
@@ -200,6 +203,8 @@ class Lookups {
   #left = MAX_LOOKUPS;
   #stopped = false;
   readonly #cache = new Map<string, string | undefined>();
+  /** The folder as given and by its real path: a lexical check accepts either. */
+  roots: string[] = [];
   readonly #p: typeof path.posix;
   readonly #platform: NodeJS.Platform;
   constructor(platform: NodeJS.Platform) {
@@ -233,7 +238,9 @@ class Lookups {
     const p = this.#p;
     if (isRemoteLooking(value, this.#platform)) return undefined;
     const lexical = p.resolve(base, value);
-    if (!within(p, lexical, root)) return undefined;
+    const roots = this.roots.length > 0 ? this.roots : [root];
+    const lexicalRoot = roots.find((r) => within(p, lexical, r));
+    if (lexicalRoot === undefined) return undefined;
     // The nearest existing ancestor, walking up towards the root; the rest is appended.
     let probe = lexical;
     const rest: string[] = [];
@@ -243,9 +250,9 @@ class Lookups {
         const full = rest.length === 0 ? real : p.join(real, ...rest.reverse());
         return within(p, full, root) ? full : undefined;
       }
-      if (this.#stopped || this.#left <= 0 || probe === root) return undefined;
+      if (this.#stopped || this.#left <= 0 || probe === lexicalRoot) return undefined;
       const parent = p.dirname(probe);
-      if (parent === probe || !within(p, parent, root)) return undefined;
+      if (parent === probe || !within(p, parent, lexicalRoot)) return undefined;
       rest.push(p.basename(probe));
       probe = parent;
     }
