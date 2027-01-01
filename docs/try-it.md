@@ -113,7 +113,7 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
    see within a second or two:
    - the session shows **◆ Needs you** (amber) in the sidebar, and the top bar **◆ 1 needs you**;
    - an item in the **Inbox** on the right: "Claude needs your permission…", with the file or command Claude Code
-     is about to use (for a file, `Write · <path> · in <folder>`), and a **Why:** line saying how risky Hangar
+     is about to use (for a file, `Write · hello.txt · in <folder>`: relative to the folder when it is inside), and a **Why:** line saying how risky Hangar
      ranks it and why (from its own rules, never from what the agent says). A command is shown exactly, with any
      hidden character as `<U+XXXX>`. If Claude Code made several tool calls at once, the item has only its
      message and says the risk is unknown: Hangar doesn't guess which call it is.

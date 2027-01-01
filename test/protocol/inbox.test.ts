@@ -6,6 +6,7 @@ import {
   acknowledgeReview,
   applySignal,
   deriveSessionAttention,
+  displayPath,
   isSnoozed,
   needsYou,
   needsYouText,
@@ -471,5 +472,18 @@ describe('reopen (the undo toast)', () => {
     h.advance(1000);
     h.apply({ type: 'turn-finished' });
     assert.deepEqual(reopenItem(h.state, first.id, LOCAL_OWNER, h.now), { ok: false, error: 'replaced' });
+  });
+});
+
+describe('displayPath (a preview\'s file)', () => {
+  it('is relative inside the folder, as reported outside it', () => {
+    assert.equal(displayPath('/work/repo/src/a.ts', '/work/repo'), 'src/a.ts');
+    assert.equal(displayPath('/work/repo/src/a.ts', '/work/repo/'), 'src/a.ts');
+    assert.equal(displayPath('/work/repo2/a.ts', '/work/repo'), '/work/repo2/a.ts');
+    assert.equal(displayPath('/etc/passwd', '/work/repo'), '/etc/passwd');
+    assert.equal(displayPath('/work/repo/../x', '/work/repo'), '/work/repo/../x');
+    assert.equal(displayPath('C:\\Work\\repo\\a.ts', 'c:\\work\\repo'), 'a.ts');
+    assert.equal(displayPath('a.ts', '/work/repo'), 'a.ts');
+    assert.equal(displayPath('/work/repo/a.ts', undefined), '/work/repo/a.ts');
   });
 });

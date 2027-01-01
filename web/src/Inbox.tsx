@@ -5,7 +5,7 @@
  * `Esc` back to the terminal).
  */
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { INBOX_LIMITS, isSnoozed, type InboxItem } from '../../src/protocol/inbox.ts';
+import { INBOX_LIMITS, displayPath, isSnoozed, type InboxItem } from '../../src/protocol/inbox.ts';
 import { riskReason } from '../../src/protocol/risk.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
 import { ApiError, api } from './api.ts';
@@ -314,7 +314,7 @@ function ToolPreview(props: { item: InboxItem }) {
       {structured && (
         <span className="item-context">
           {detail.tool}
-          {detail.path !== undefined && <> · {detail.path}</>}
+          {detail.path !== undefined && <> · {displayPath(detail.path, detail.cwd)}</>}
           {detail.cwd !== undefined && <> · in {detail.cwd}</>}
         </span>
       )}

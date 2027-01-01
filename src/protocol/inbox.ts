@@ -96,6 +96,21 @@ export interface InboxItem {
   resolution?: InboxResolution;
 }
 
+/**
+ * A preview's file as shown: relative to the folder when it lies inside it (lexically; `/` or `\\` separators),
+ * as reported otherwise. Display only: the risk check resolves paths on disk.
+ */
+export function displayPath(file: string, folder: string | undefined): string {
+  if (folder === undefined || folder === '') return file;
+  const sep = folder.includes('\\') && !folder.includes('/') ? '\\' : '/';
+  const base = folder.endsWith(sep) ? folder : folder + sep;
+  const windows = sep === '\\';
+  const starts = windows ? file.toLowerCase().startsWith(base.toLowerCase()) : file.startsWith(base);
+  if (!starts) return file;
+  const rest = file.slice(base.length);
+  return rest === '' || rest.split(/[\\/]/).includes('..') ? file : rest;
+}
+
 export type InboxSnooze = { until: string } | { nextTurn: true };
 
 export const INBOX_LIMITS = {
