@@ -584,7 +584,7 @@ export function snoozeItem(
   return { ok: true, result: { state: { lifecycle: state.lifecycle, items }, created: [], updated: [next], removed: [] } };
 }
 
-export type ReopenError = 'not_found' | 'not_resolved' | 'not_undoable' | 'undo_expired' | 'replaced' | 'too_many';
+export type ReopenError = 'not_found' | 'not_resolved' | 'not_undoable' | 'undo_expired' | 'replaced' | 'too_many' | 'moved_on';
 
 /**
  * Undo of a Dismiss or Review from the dashboard (the undo toast): within `INBOX_LIMITS.undoMs` of it, by the

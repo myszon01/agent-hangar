@@ -63,6 +63,64 @@ export function cleanText(value: string, maxChars: number, options: { multiline?
 }
 
 /**
+ * The string value of `key` in the top-level object of JSON text that may be cut short or invalid (notify's
+ * payload over its limit): a scan that tracks strings and nesting, so a key inside a nested value or inside a
+ * string never matches. The first occurrence counts; a value with an escape, or longer than `maxChars`, gives
+ * undefined.
+ */
+export function topLevelStringField(text: string, key: string, maxChars = 256): string | undefined {
+  const n = text.length;
+  let i = 0;
+  while (i < n && /\s/.test(text[i]!)) i++;
+  if (text[i] !== '{') return undefined;
+  let depth = 0;
+  let expectKey = false;
+  const skipSpace = (k: number) => {
+    while (k < n && /\s/.test(text[k]!)) k++;
+    return k;
+  };
+  for (; i < n; i++) {
+    const c = text[i]!;
+    if (c === '"') {
+      let j = i + 1;
+      let raw = '';
+      for (; j < n; j++) {
+        const d = text[j]!;
+        if (d === '\\') {
+          raw += text.slice(j, j + 2);
+          j++;
+          continue;
+        }
+        if (d === '"') break;
+        raw += d;
+      }
+      if (j >= n) return undefined; // cut inside a string
+      if (depth === 1 && expectKey && raw === key) {
+        let k = skipSpace(j + 1);
+        if (text[k] !== ':') return undefined;
+        k = skipSpace(k + 1);
+        if (text[k] !== '"') return undefined;
+        const end = text.indexOf('"', k + 1);
+        if (end < 0) return undefined;
+        const value = text.slice(k + 1, end);
+        return value.includes('\\') || value.length > maxChars ? undefined : value;
+      }
+      expectKey = false;
+      i = j;
+    } else if (c === '{' || c === '[') {
+      depth++;
+      expectKey = depth === 1;
+    } else if (c === '}' || c === ']') {
+      depth--;
+      expectKey = false;
+    } else if (c === ',') {
+      expectKey = depth === 1;
+    }
+  }
+  return undefined;
+}
+
+/**
  * Untrusted text shown as it is, for a command preview: what `cleanText` would remove (controls, lone surrogates,
  * bidi controls and marks, zero-width characters) is shown as `<U+XXXX>` instead, so nothing hides in it and two
  * different commands never look the same. Capped at `maxChars` without splitting a pair or a marker.

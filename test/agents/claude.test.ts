@@ -42,6 +42,7 @@ describe('Claude settings and launch', () => {
     // Every tool call, so no matcher.
     assert.equal(settings.hooks['PreToolUse']![0]!.matcher, undefined);
     assert.equal(settings.hooks['PreToolUse']![0]!.hooks[0]!.command, `'/n' '/notify.js' 'claude:tool-start'`);
+    for (const entries of Object.values(settings.hooks)) for (const e of entries) assert.equal((e.hooks[0] as { timeout?: number }).timeout, 5);
     assert.deepEqual(settings.hooks['Notification']!.map((h) => h.matcher), ['permission_prompt', 'idle_prompt']);
     assert.equal(settings.hooks['Stop']![0]!.hooks[0]!.command, `'/n' '/notify.js' 'claude:stop'`);
     assert.equal(CLAUDE_HOOKS.length, 8);

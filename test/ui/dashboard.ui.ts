@@ -234,10 +234,15 @@ describe('dashboard (browser)', () => {
     assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('item-open')), true, '] stays on an item (it wraps)');
     await page.keyboard.press('Escape');
     assert.equal(await page.evaluate(() => document.activeElement?.closest('[data-testid="terminal"]') !== null), true, 'Esc goes back to the terminal');
-    // The call ends (it was answered in the terminal): its item goes.
+    // Dismissed, then the call ends (answered in the terminal): Undo is refused, the agent has moved on.
+    await inbox.getByRole('button', { name: 'Dismiss' }).click();
+    await inbox.getByRole('status').getByRole('button', { name: 'Undo' }).waitFor();
     await page.locator('[data-testid="terminal"]').click();
     await page.keyboard.type('tool-done');
     await page.keyboard.press('Enter');
+    await page.locator('.session-head .badge', { hasText: 'Running' }).waitFor();
+    await inbox.getByRole('status').getByRole('button', { name: 'Undo' }).click();
+    await inbox.getByRole('status').getByText("Can't undo: the agent has moved on.").waitFor();
     await inbox.getByText('Nothing needs you.').waitFor();
     // Items arriving out of view: "N new ↓" takes you to them. A short window, several waits.
     const size = page.viewportSize()!;
@@ -326,7 +331,11 @@ describe('dashboard (browser)', () => {
     await page.getByRole('button', { name: /^ui-test/ }).waitFor();
 
     assert.deepEqual([...firstViolations, ...(await watched.violations())], [], 'no CSP violations');
-    assert.deepEqual([...errors, ...watched.errors], [], 'no page errors');
+    // One 409 is expected: the refused Undo once the agent had moved on. The browser logs any error response.
+    const conflict = 'Failed to load resource: the server responded with a status of 409 (Conflict)';
+    const all = [...errors, ...watched.errors];
+    assert.equal(all.filter((e) => e === conflict).length, 1, 'the refused Undo, once');
+    assert.deepEqual(all.filter((e) => e !== conflict), [], 'no page errors');
     await context.close();
   });
 

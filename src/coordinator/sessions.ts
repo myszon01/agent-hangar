@@ -222,6 +222,8 @@ export class SessionManager {
   readonly #live = new Map<string, Live>();
   /** Tool calls still open per running session, in memory only, for permission previews (tool-calls.ts). */
   readonly #toolCalls = new ToolCalls();
+  /** Per session, the hook signals still waiting for a preview's risk check, so later ones apply after them. */
+  readonly #inboxChains = new Map<string, Promise<void>>();
   /** hostId → session id, for the sessions the current host runs. */
   readonly #byHostId = new Map<string, string>();
   /**
@@ -595,10 +597,31 @@ export class SessionManager {
     // Only Hangar's own items are marked as Hangar's: an adapter's signal never carries the mark.
     // A usage warning is Hangar's alone (section 6.13): one from an adapter is dropped.
     const signals = result.signals.filter((signal) => signal.type !== 'usage-warning').map(withoutHangarMark);
-    // A permission right after the one tool call still open is that call's: its preview (section 6.3).
-    this.#o.inbox.apply(id, this.#toolCalls.track(id, record.cwd, signals, result.toolCall));
+    // A permission right after the one tool call still open is that call's: its preview (section 6.3). Its risk
+    // check is asynchronous, so the session's signals are applied in order behind it.
+    this.#applyInOrder(id, this.#toolCalls.track(id, record.cwd, signals, result.toolCall));
     this.#checkCap(record, adapter);
     return true;
+  }
+
+  /** Applies a session's hook signals in the order their hooks came, waiting for any preview's risk check. */
+  #applyInOrder(id: string, signals: AttentionSignal[] | Promise<AttentionSignal[]>): void {
+    const before = this.#inboxChains.get(id);
+    if (before === undefined && Array.isArray(signals)) {
+      this.#o.inbox.apply(id, signals);
+      return;
+    }
+    const next = (before ?? Promise.resolve())
+      .then(() => signals)
+      .then((ready) => {
+        // A session removed meanwhile keeps no items.
+        if (this.#records.has(id)) this.#o.inbox.apply(id, ready);
+      })
+      .catch((error: unknown) => this.#o.log(`could not apply a hook for ${id}: ${error instanceof Error ? error.message : String(error)}`))
+      .finally(() => {
+        if (this.#inboxChains.get(id) === next) this.#inboxChains.delete(id);
+      });
+    this.#inboxChains.set(id, next);
   }
 
   /**

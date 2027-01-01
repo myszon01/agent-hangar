@@ -198,6 +198,16 @@ describe('notify', () => {
     assert.equal(notifyTarget({ ...env(), AGENT_HANGAR_HOOK_TOKEN: 'short' }), undefined);
   });
 
+  it('keeps the tool_use_id of a payload too big to read, and nothing else of it', () => {
+    const big = JSON.stringify({ session_id: 'x', tool_use_id: 'toolu_9', tool_response: { stdout: 'z'.repeat(200_000) } });
+    assert.deepEqual(parsePayload(big), { tool_use_id: 'toolu_9', hangar_cut: true });
+    // The ID after the cut, a nested one, or one with other characters: none.
+    assert.equal(parsePayload(JSON.stringify({ tool_response: { stdout: 'z'.repeat(200_000) }, tool_use_id: 'late' })), null);
+    assert.equal(parsePayload(`{"tool_input":{"tool_use_id":"forged"},"x":"${'z'.repeat(200_000)}"}`), null);
+    assert.equal(parsePayload('{"tool_use_id":"a b","x":'), null);
+    assert.deepEqual(parsePayload('{"tool_use_id":"t1","x":'), { tool_use_id: 't1', hangar_cut: true }, 'invalid JSON keeps it too');
+  });
+
   it('parses its arguments and payload strictly', () => {
     assert.deepEqual(parseEventArg('claude:permission'), { agent: 'claude', event: 'permission' });
     for (const bad of [undefined, 'claude', 'shell:stop', 'claude:Stop', 'claude:', 'claude:a b']) assert.equal(parseEventArg(bad), undefined, String(bad));

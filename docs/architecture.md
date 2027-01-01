@@ -890,7 +890,9 @@ Rules:
   paused. Review items aren't snoozed; they have their own list.
 - **Undo** (step 8d): a Dismiss or Review from the dashboard can be undone for 8 s by the server's clock
   (`reopenItem`): the item is open again as it was. Nothing the agent or the terminal resolved can be undone, nor
-  a review a newer finished turn replaced, and the open-item limit still holds.
+  a review a newer finished turn replaced, and the open-item limit still holds. Once the session reported anything
+  after the Dismiss or Review (the call ended, a new turn), Undo is refused (`moved_on`, 409) and the toast says
+  "Can't undo: the agent has moved on."
 - Reserved kinds (`decide`, `connector-write`) can't be resolved through `POST /api/inbox/:id/resolve`.
   `expiresAt` is set only by the v0.2 remote flows; an expired item can't be resolved.
 - Attention priority: `needs-you` (open `permission`, `question` or the reserved kinds) → `review` → `error`
@@ -957,13 +959,28 @@ call a permission is for. From `PreToolUse` the adapter reads `tool_use_id`, `to
 `tool_input`, only the shell `command` or the file (`file_path`, `notebook_path`); never a file's new contents or
 an edit's text. The coordinator keeps the calls still open per session in memory only (`src/coordinator/tool-calls.ts`,
 at most 8), and drops them when they end, at a new prompt, at the end of the turn and when the session ends;
-nothing of them is stored except in the item they preview. A permission that follows while exactly one call is
-open gets its tool, command or file, folder and `tool_use_id` as `agentRequestId`, and its risk from the
-classifier, with paths resolved on disk first ([6.10](#610-risk-classifier)). With none or several open (parallel
-tool calls, a subagent's), or a call notify couldn't read (over 64 KiB), nothing is guessed: the item has only the
-message and `unknown` risk. A field cut or changed by cleaning shows, but its risk is `unknown`. Both hooks run
-`notify`, which never decides, prints or exits 2, so each tool call waits for one short `notify` run (at most
-750 ms, usually far less) and the agent's own permission prompt is unchanged.
+nothing of them is stored except in the item they preview.
+
+- A permission gets a preview only while exactly one call is open **and every call's end so far matched an open
+  call by its ID**. Then it gets that call's tool, command or file, folder and `tool_use_id` as `agentRequestId`,
+  so that call's end, and no other, resolves it. An end with no ID, or an ID no open call has, could be any call's:
+  the session's calls are ambiguous, with no preview, until nothing is open or the turn ends. Parallel tool calls,
+  a subagent's, and a lost count (over 8) give no preview either. An item without an ID is never resolved by a
+  call's end, only marked stale.
+- notify keeps the top-level `tool_use_id` of a payload too big to read (read before the cut, by a scan that
+  ignores nested values and strings), so a large tool result still ends its call; nothing else of it is sent.
+- Shown exactly, with hidden characters as `<U+XXXX>`; any of them, or a cut, makes the risk `unknown`.
+- The risk comes from the classifier ([6.10](#610-risk-classifier)) after the paths are checked on disk. Every word
+  of a command that could be a path (quotes, attached redirections and option values such as `>file`, `-tdir`,
+  `--target-directory=dir` and `of=file` stripped) must lie inside the session's folder, lexically and then by the
+  real path of its nearest existing ancestor. Shell syntax this doesn't read (`$`, backticks, `eval`, heredocs,
+  globs, `~`, backslashes, unbalanced quotes) is `unknown`. A path lexically outside the folder is outside with no
+  lookup, and a UNC, device or network-mount path (`\\`, `//`, `/net`, `/Volumes`, `/mnt`, ...) is never looked up.
+  The lookups are asynchronous, at most 32 per call and 200 ms in all; past either, `unknown`. A hook's signals
+  are applied in order behind a preview's check.
+- Both hooks run `notify`, which never decides, prints or exits 2; each hook also has a 5 s `timeout` in the
+  injected settings. Each tool call waits for one short `notify` run (at most 750 ms, usually far less), and the
+  agent's own permission prompt is unchanged. A tool call that changes nothing writes nothing to `inbox.json`.
 
 Model: `--model=<alias or ID>` (aliases such as `sonnet`, `opus`, `sonnet[1m]`); it works with `--resume` too.
 Spend: none from hooks, verified at 2.1.358 ([6.12](#612-spend-as-reported-by-the-agent)).

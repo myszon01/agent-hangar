@@ -8,7 +8,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type 
 import { INBOX_LIMITS, isSnoozed, type InboxItem } from '../../src/protocol/inbox.ts';
 import { riskReason } from '../../src/protocol/risk.ts';
 import type { SessionView } from '../../src/protocol/session.ts';
-import { api } from './api.ts';
+import { ApiError, api } from './api.ts';
 
 const RISK_LABEL: Record<InboxItem['risk'], string> = {
   'read-only': 'Read-only',
@@ -41,7 +41,7 @@ export interface InboxProps {
   listRef: RefObject<HTMLElement | null>;
 }
 
-type Toast = { item: InboxItem; verb: 'Dismissed' | 'Reviewed' };
+type Toast = { item: InboxItem; verb: 'Dismissed' | 'Reviewed' } | { message: string };
 
 export function Inbox(props: InboxProps) {
   const { inbox, review, sessions, now } = props;
@@ -71,10 +71,22 @@ export function Inbox(props: InboxProps) {
     // The server allows the undo for INBOX_LIMITS.undoMs; the toast goes a little before, so Undo still works.
     toastTimer.current = setTimeout(() => setToast(undefined), INBOX_LIMITS.undoMs - 500);
   };
-  const undo = async (t: Toast) => {
+  const undo = async (t: Extract<Toast, { item: InboxItem }>) => {
     clearTimeout(toastTimer.current);
     setToast(undefined);
-    await call(`/api/inbox/${t.item.id}/reopen`, {});
+    try {
+      await api('POST', `/api/inbox/${t.item.id}/reopen`, {});
+    } catch (e) {
+      // The server refuses once the agent reported anything since, or the window is over: say so where Undo was.
+      const moved = e instanceof ApiError && e.code === 'moved_on';
+      const expired = e instanceof ApiError && e.code === 'undo_expired';
+      if (moved || expired) {
+        setToast({ message: moved ? "Can't undo: the agent has moved on." : "Can't undo any more." });
+        toastTimer.current = setTimeout(() => setToast(undefined), 5000);
+      } else props.onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      await props.onChanged();
+    }
   };
 
   // "N new": items that arrived since the last render and aren't in view in the inbox's scroll area.
@@ -210,7 +222,8 @@ export function Inbox(props: InboxProps) {
         </ul>
       )}
       <div className="toast-slot" role="status" aria-live="polite">
-        {toast !== undefined && (
+        {toast !== undefined && 'message' in toast && <div className="toast">{toast.message}</div>}
+        {toast !== undefined && 'item' in toast && (
           <div className="toast">
             {toast.verb}: {toast.item.title}{' '}
             <button type="button" onClick={() => void undo(toast)}>

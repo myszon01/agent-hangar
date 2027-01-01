@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { cleanLabel, cleanText, isIsoTime, parseJsonStrict, showText } from '../../src/protocol/json.ts';
+import { cleanLabel, cleanText, isIsoTime, parseJsonStrict, showText, topLevelStringField } from '../../src/protocol/json.ts';
 
 describe('parseJsonStrict', () => {
   it('parses JSON and refuses prototype keys at any depth', () => {
@@ -8,6 +8,22 @@ describe('parseJsonStrict', () => {
     assert.deepEqual(parseJsonStrict('{"a":{"__proto__":{}}}'), { ok: false, reason: 'forbidden_key' });
     assert.deepEqual(parseJsonStrict('[{"constructor":1}]'), { ok: false, reason: 'forbidden_key' });
     assert.deepEqual(parseJsonStrict('{'), { ok: false, reason: 'not_json' });
+  });
+});
+
+describe('topLevelStringField (an ID from a cut payload)', () => {
+  it('reads the top-level key only, from cut or invalid text', () => {
+    assert.equal(topLevelStringField('{"a":1,"tool_use_id":"toolu_1","tool_response":{"x":"' + 'y'.repeat(100), 'tool_use_id'), 'toolu_1');
+    assert.equal(topLevelStringField('{"tool_use_id" : "t2"', 'tool_use_id'), 't2');
+    // Inside a nested value, or inside a string: never.
+    assert.equal(topLevelStringField('{"tool_input":{"tool_use_id":"forged"},"x":1', 'tool_use_id'), undefined);
+    assert.equal(topLevelStringField('{"content":"\\"tool_use_id\\":\\"forged\\"","x', 'tool_use_id'), undefined);
+    assert.equal(topLevelStringField('{"list":["tool_use_id","x"]', 'tool_use_id'), undefined);
+    assert.equal(topLevelStringField('["tool_use_id"]', 'tool_use_id'), undefined);
+    // After the cut, or an escaped or oversized value: unknown.
+    assert.equal(topLevelStringField('{"tool_response":"' + 'y'.repeat(50), 'tool_use_id'), undefined);
+    assert.equal(topLevelStringField('{"tool_use_id":"a\\"b"}', 'tool_use_id'), undefined);
+    assert.equal(topLevelStringField(`{"tool_use_id":"${'a'.repeat(300)}"}`, 'tool_use_id', 128), undefined);
   });
 });
 

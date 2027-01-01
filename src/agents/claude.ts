@@ -35,6 +35,8 @@ export const CLAUDE_HOOKS = [
 ] as const;
 
 const MAX_MESSAGE_CHARS = 300;
+/** The `timeout` of each hook Hangar injects, in seconds (Claude Code's unit). */
+export const CLAUDE_HOOK_TIMEOUT_S = 5;
 const MAX_TOOL_CHARS = 64;
 const MAX_COMMAND_CHARS = 4096;
 const MAX_PATH_CHARS = 4096;
@@ -57,6 +59,11 @@ export function claudeToolCall(payload: unknown): ToolCall {
   const id = toolUseId(payload);
   if (id !== undefined) call.agentRequestId = id;
   if (!isRecord(payload)) return call;
+  // notify kept only the ID of a payload too big to read: the call is known, what it does isn't.
+  if (payload.hangar_cut === true) {
+    call.inexact = true;
+    return call;
+  }
   // Shown as it is, with hidden characters as <U+XXXX>: a preview never hides part of a command.
   const field = (value: unknown, max: number, multiline = false): string | undefined => {
     if (typeof value !== 'string' || value === '') return undefined;
@@ -107,9 +114,10 @@ export function statusLineScript(notifyCommand: readonly string[]): string | und
  * padding, refresh interval and vim-indicator choice.
  */
 export function claudeSettings(notifyCommand: readonly string[], platform: NodeJS.Platform = process.platform, statusLine?: { script: string; cacheFile: string; own?: UserStatusLine | undefined }): unknown {
-  const hooks: Record<string, { matcher?: string; hooks: { type: 'command'; command: string }[] }[]> = {};
+  const hooks: Record<string, { matcher?: string; hooks: { type: 'command'; command: string; timeout: number }[] }[]> = {};
   for (const h of CLAUDE_HOOKS) {
-    const entry = { ...('matcher' in h && { matcher: h.matcher }), hooks: [{ type: 'command' as const, command: claudeHookCommand(notifyCommand, h.event, platform) }] };
+    // A timeout (seconds) as well as notify's own 750 ms: Claude Code is never held up long by a hook of ours.
+    const entry = { ...('matcher' in h && { matcher: h.matcher }), hooks: [{ type: 'command' as const, command: claudeHookCommand(notifyCommand, h.event, platform), timeout: CLAUDE_HOOK_TIMEOUT_S }] };
     (hooks[h.hook] ??= []).push(entry);
   }
   if (statusLine === undefined) return { hooks };

@@ -90,6 +90,19 @@ describe('InboxManager', () => {
     assert.equal(existsSync(file), true, 'a change is written');
   });
 
+  it('undo is refused once the agent has moved on since the Dismiss', () => {
+    const { inbox } = manager(temp('ah-inbox-'));
+    inbox.apply(S1, [{ type: 'session-started' }, { type: 'permission', title: 'Run it?', agentRequestId: 't1' }]);
+    const id = inbox.inbox()[0]!.id;
+    inbox.resolve(id, { outcome: 'dismissed' });
+    inbox.reopen(id);
+    assert.equal(inbox.attention(S1), 'needs-you', 'nothing happened meanwhile: undone');
+    inbox.resolve(id, { outcome: 'dismissed' });
+    inbox.apply(S1, [{ type: 'tool-finished', agentRequestId: 't1' }]); // the call's end, after the Dismiss
+    assert.throws(() => inbox.reopen(id), (e: unknown) => e instanceof InboxError && e.code === 'moved_on');
+    assert.equal(inbox.attention(S1), 'running');
+  });
+
   it('a damaged inbox.json is reported and the inbox starts empty', () => {
     const state = temp('ah-inbox-');
     writeFileSync(path.join(state, 'inbox.json'), '{not json');
