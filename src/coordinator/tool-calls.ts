@@ -106,8 +106,8 @@ async function withPreview(signal: PermissionSignal, call: ToolCall, sessionCwd:
 const UNKNOWN: RiskRequest = Object.freeze({});
 /** `unknown` because the file is tool configuration (git's, an agent's): it can make later commands run programs. */
 const TOOL_CONFIG: RiskRequest = Object.freeze({});
-/** Folders whose files configure git or an agent: a write there is `unknown`. */
-const CONFIG_DIRS = new Set(['.git', '.claude', '.codex', '.opencode', '.pi']);
+/** Folders whose files configure git or an agent, and agent config files, at the top: a write there is `unknown`. */
+const CONFIG_DIRS = new Set(['.git', '.claude', '.codex', '.opencode', '.pi', 'opencode.json', 'opencode.jsonc', '.mcp.json']);
 
 /**
  * The classifier's input for a call (section 6.10). The call's folder and a file tool's target must resolve

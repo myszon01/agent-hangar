@@ -1262,7 +1262,8 @@ missing link target counts as the target; `..` applies after the links before it
 The session's folder itself is taken as given. The walk is asynchronous and bounded (see 6.3). A file tool's
 path with a `..` component is `unknown` before any lookup (a link's target may have one: after a missing
 component the walk climbs back and looks things up again). A write under `.git/` (at any depth) or to an agent's
-own folder at the top (`.claude/`, `.codex/`, `.opencode/`, `.pi/`) is `unknown` with "it changes tool
+own folder or config file at the top (`.claude/`, `.codex/`, `.opencode/`, `.pi/`, `opencode.json`,
+`opencode.jsonc`, `.mcp.json`) is `unknown` with "it changes tool
 configuration": it can make later commands run programs. So is a file with another hard link, and on Windows
 any 8.3 short name or `:` stream; names are compared case-folded, with Windows' trailing dots and spaces dropped.
 - anything that runs scripts or a configured program: `npm install`/`run`/`test` and the like, `make`, linters

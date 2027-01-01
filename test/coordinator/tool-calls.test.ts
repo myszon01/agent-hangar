@@ -273,10 +273,11 @@ describe('riskRequest (paths resolved on disk)', () => {
   it('rates a write to git or agent configuration unknown, with its own note', async () => {
     mkdirSync(path.join(repo, '.git'), { recursive: true });
     mkdirSync(path.join(repo, 'sub', 'nested', '.git'), { recursive: true });
-    for (const file of ['.git/config', '.git/hooks/pre-commit', 'sub/nested/.git/config', '.claude/settings.json', '.codex/config.toml', '.opencode/plugin/x.js', '.pi/extensions/x.ts', '.GIT/config']) {
+    for (const file of ['.git/config', '.git/hooks/pre-commit', 'sub/nested/.git/config', '.claude/settings.json', '.codex/config.toml', '.opencode/plugin/x.js', '.pi/extensions/x.ts', '.GIT/config', 'opencode.json', 'opencode.jsonc', '.mcp.json', 'OpenCode.JSON', '.MCP.json']) {
       assert.equal(await tier({ tool: 'Write', path: file }), 'unknown', file);
     }
     assert.equal(await tier({ tool: 'Write', path: 'sub/.claude-notes.md' }), 'writes-local', 'only the folders themselves');
+    assert.equal(await tier({ tool: 'Write', path: 'sub/opencode.json' }), 'writes-local', 'config files at the top only');
     const calls = new ToolCalls();
     calls.track('s', repo, [start('w1')], { agentRequestId: 'w1', tool: 'Write', path: '.git/config' });
     const [signal] = await settled(calls.track('s', repo, [{ ...permission, forTool: 'Write' } as AttentionSignal], undefined));
