@@ -324,7 +324,7 @@ POST /api/sessions {kind, cwd, name?, groupId? | newGroup?, model?, spendCapUsd?
 ```
 
 **The git check** (`POST /api/git-check {cwd}`, `src/coordinator/git-check.ts`): as the person types a folder,
-the launcher says whether it has uncommitted work ("Git: 2 changed files and 1 untracked file not committed yet"),
+the launcher says whether it has uncommitted work ("Git: 2 changed files and 1 untracked file are not committed yet"),
 isn't a repository, or isn't there. It is a note, never a gate. It runs `git status --porcelain=v1 -z` in the
 canonical folder, read-only and without running anything the repository configures:
 - argument arrays, no shell; git's absolute path from PATH's absolute entries (`.exe` only on Windows), so never

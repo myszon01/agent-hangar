@@ -171,7 +171,7 @@ export function projectSessionView(record: SessionRecord, attention: SessionAtte
     createdAt: record.createdAt,
     recreatedFromId: record.recreatedFromId ?? null,
     spend: record.spend !== undefined && spendBy !== undefined && spendBy.figure !== 'none' ? { microUsd: record.spend.microUsd, figure: spendBy.figure, agent: spendBy.agent } : null,
-    spendCap: record.spendCap !== undefined ? { microUsd: record.spendCap.microUsd, usedMicroUsd: capUsed(record.spendCap, spent), reached: record.spendCap.reached === true } : null,
+    spendCap: record.spendCap !== undefined ? { microUsd: record.spendCap.microUsd, usedMicroUsd: capUsed(record.spendCap, spent), reached: record.spendCap.reached === true, totalMicroUsd: record.spendCap.basisMicroUsd > 0 ? spent : null } : null,
   };
 }
 

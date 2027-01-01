@@ -163,5 +163,9 @@ export async function checkGit(cwd: string, options: { env?: NodeJS.ProcessEnv; 
 function statusError(r: Run): GitCheck {
   if (/not a git repository/i.test(r.stderr)) return { state: 'not_repo' };
   if (/dubious ownership/i.test(r.stderr)) return { state: 'unknown', reason: 'git doesn\'t trust this folder (it belongs to another user; see git\'s safe.directory)' };
+  // A partial clone missing an object: the fetch it would need is exactly what the guards refuse.
+  if (/could not fetch .* from promisor remote|lazy fetching disabled|transport '[^']*' not allowed/i.test(r.stderr)) {
+    return { state: 'unknown', reason: "this repository needs data git would have to fetch, and Hangar doesn't fetch" };
+  }
   return { state: 'unknown', reason: `git stopped with exit code ${r.code ?? 'unknown'}` };
 }

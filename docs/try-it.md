@@ -157,7 +157,7 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
      **Hide from sidebar** (it keeps running; **Show 1 hidden session** at the bottom lists it dimmed, with
      **Show in sidebar**), and **Close & remove…**, which asks first with **Keep it** as the first choice.
    - in **New session**, type a folder: below it, a line says whether git has uncommitted work there ("Git: 1
-     untracked file not committed yet…"), that it isn't a repository, or that the folder isn't there. It only reads:
+     untracked file is not committed yet…"), that it isn't a repository, or that the folder isn't there. It only reads:
      nothing the repository configures (hooks, filters, fsmonitor) runs.
 9. **Restart Hangar under a running session** (reconnect): start a new session, click its terminal and type a
    few characters. In the first terminal press Ctrl+C (or run `agent-hangar stop` in another). You should see:

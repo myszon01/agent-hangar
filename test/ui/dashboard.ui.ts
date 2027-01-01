@@ -749,7 +749,7 @@ describe('dashboard (browser)', () => {
       await page.getByRole('button', { name: 'New session' }).click();
       const gitNote = page.locator('#git-note');
       await page.getByLabel(/^Folder/).fill(repo);
-      await gitNote.filter({ hasText: 'Git: 1 untracked file not committed yet. The agent will work on top of them.' }).waitFor();
+      await gitNote.filter({ hasText: 'Git: 1 untracked file is not committed yet. The agent will work on top of it.' }).waitFor();
       await page.getByLabel(/^Folder/).fill(path.join(repo, 'missing'));
       await gitNote.filter({ hasText: 'does not exist' }).waitFor();
       await page.getByLabel(/^Folder/).fill(work);

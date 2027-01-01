@@ -1724,7 +1724,7 @@ describe('sessions: the spend cap', () => {
         assert.equal(res.status, 400, String(bad));
       }
       const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, spendCapUsd: 1 }));
-      assert.deepEqual(s.spendCap, { microUsd: 1_000_000, usedMicroUsd: 0, reached: false });
+      assert.deepEqual(s.spendCap, { microUsd: 1_000_000, usedMicroUsd: 0, reached: false, totalMicroUsd: null });
       await eventually(() => startedFiles(h.paths, s.id).length === 1);
       const used = new Set<string>();
       const nextToken = () => {
@@ -1758,15 +1758,16 @@ describe('sessions: the spend cap', () => {
 
       // Resume after the cap: a new budget from $1.02.
       await resume();
-      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 0, reached: false });
+      // Counted since the resume, with the session's total beside it.
+      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 0, reached: false, totalMicroUsd: 1_020_000 });
       report(0.5);
-      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 500_000, reached: false });
+      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 500_000, reached: false, totalMicroUsd: 1_520_000 });
       assert.equal(view().status, 'running');
       // A Stop of the person's own and a Resume keep counting against the same budget.
       assert.equal((await h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 200);
       await eventually(() => view().status === 'exited');
       await resume();
-      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 500_000, reached: false }, 'not refilled');
+      assert.deepEqual(view().spendCap, { microUsd: 1_000_000, usedMicroUsd: 500_000, reached: false, totalMicroUsd: 1_520_000 }, 'not refilled');
       report(0.5);
       assert.equal(view().spendCap?.reached, true, '$0.50 + $0.50 reaches the same $1.00 budget');
       await eventually(() => view().status === 'exited');
@@ -1863,13 +1864,13 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
       assert.equal(h.coordinator.sessions.view(s.id).spend?.agent, 'pi');
       turn();
       await eventually(async () => (await statusOf(h, s.id)) === 'exited');
-      assert.deepEqual(h.coordinator.sessions.view(s.id).spendCap, { microUsd: 20_000, usedMicroUsd: 25_000, reached: true });
+      assert.deepEqual(h.coordinator.sessions.view(s.id).spendCap, { microUsd: 20_000, usedMicroUsd: 25_000, reached: true, totalMicroUsd: null });
       assert.equal(h.coordinator.sessions.view(s.id).resumable, true, 'stopped at the cap, resumable');
       const review = (await h.api('GET', '/api/inbox')).body['review'] as { sessionId: string; title: string }[];
-      assert.deepEqual(review.filter((i) => i.sessionId === s.id).map((i) => i.title), ['Stopped at its spend cap: $0.03 of $0.02, as reported by pi']);
+      assert.deepEqual(review.filter((i) => i.sessionId === s.id).map((i) => i.title), ['Stopped at its spend cap: $0.025 of $0.02, as reported by pi']);
       assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, {})).status, 200);
       await eventually(() => h.coordinator.sessions.view(s.id).status === 'running');
-      assert.deepEqual(h.coordinator.sessions.view(s.id).spendCap, { microUsd: 20_000, usedMicroUsd: 0, reached: false });
+      assert.deepEqual(h.coordinator.sessions.view(s.id).spendCap, { microUsd: 20_000, usedMicroUsd: 0, reached: false, totalMicroUsd: 25_000 });
       assert.equal(((await h.api('GET', '/api/inbox')).body['review'] as { sessionId: string }[]).filter((i) => i.sessionId === s.id).length, 0, 'the Resume accepted the item');
     } finally {
       await h.close();
