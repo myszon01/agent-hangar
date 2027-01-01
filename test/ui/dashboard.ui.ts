@@ -129,6 +129,18 @@ async function ownCoordinator(dir: { state: string; runtime: string; config: str
 
 const terminalText = (page: Page) => page.locator('[data-testid="terminal"] .xterm-rows').innerText();
 
+/** Runs axe-core in the page (through the debugger, so the page's CSP needn't allow it): no serious or critical findings. */
+const AXE = readFileSync(fileURLToPath(new URL('../../node_modules/axe-core/axe.min.js', import.meta.url)), 'utf8');
+async function axeCheck(page: Page, what: string): Promise<void> {
+  const found = await page.evaluate(async (source) => {
+    const w = window as unknown as { axe?: { run: (ctx: Document, opts: object) => Promise<{ violations: { id: string; impact: string | null; nodes: { target: string[] }[] }[] }> } };
+    if (w.axe === undefined) (0, eval)(source);
+    const result = await w.axe!.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'] } });
+    return result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(' ')).slice(0, 5).join(', ')}`);
+  }, AXE);
+  assert.deepEqual(found, [], `axe on ${what}`);
+}
+
 describe('dashboard (browser)', () => {
   it('signs in with a launch code, runs a session end to end and stays inside its CSP', async () => {
     const found = await findCoordinator(paths);
@@ -1387,6 +1399,163 @@ describe('dashboard (browser)', () => {
       squatter.close();
       await second.close();
     }
+  });
+
+  it('keyboard only: the terminal keeps its keys, the palette and the shortcuts work elsewhere, and axe finds nothing serious', async () => {
+    const link = await openDashboard(paths, (await findCoordinator(paths))!, { print: true });
+    const context = await browser.newContext({ reducedMotion: 'reduce' });
+    const page = await context.newPage();
+    const { errors } = await watch(page);
+    await page.goto(link.codeUrl!);
+    await page.getByRole('button', { name: 'New session' }).waitFor();
+    // Everything from the keyboard: Alt+N opens the launcher, Esc closes it and focus goes back where it was.
+    await page.locator('body').focus();
+    await page.keyboard.press('Alt+KeyN');
+    await page.getByRole('form', { name: 'New session' }).waitFor();
+    await axeCheck(page, 'the launcher');
+    await page.keyboard.press('Escape');
+    await page.getByRole('form', { name: 'New session' }).waitFor({ state: 'detached' });
+    // Ctrl+N as well, where the browser passes it on (it does here; a normal Chrome tab keeps it for a new window).
+    await page.keyboard.press('Control+KeyN');
+    await page.getByRole('form', { name: 'New session' }).waitFor();
+    // A name written like markup stays text, in the sidebar and in the palette.
+    const markup = '<img src=x onerror="window.__owned=1">a11y';
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByLabel('Name (optional)').fill(markup);
+    await page.keyboard.press('Enter');
+    await page.getByRole('status').filter({ hasText: 'Connected' }).waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-testid="terminal"] .xterm-rows')?.textContent?.includes('fake agent ready'));
+
+    // In the terminal every key goes to the agent: Ctrl+K, Alt+N, Alt+Z and ? open nothing.
+    await page.locator('[data-testid="terminal"]').click();
+    for (const key of ['Control+KeyK', 'Alt+KeyN', 'Alt+KeyZ', 'Shift+Slash', 'Control+KeyN']) await page.keyboard.press(key);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await page.locator('dialog[open]').count(), 0, 'no shortcut acts in the terminal');
+    assert.equal(await page.locator('.app.focus-mode').count(), 0);
+    // (They went to the agent: end that line.) A permission request reaches the inbox; the live region says so.
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('permission');
+    await page.keyboard.press('Enter');
+    await page.getByRole('button', { name: '◆ 1 needs you' }).waitFor();
+    await page.waitForFunction(() => /1 needs you\..*New in the inbox/.test(document.querySelector('[data-testid="announcer"]')?.textContent ?? ''), undefined, { timeout: 10_000 });
+    // F6 leaves the terminal, to the session's buttons; then the shortcuts work.
+    await page.keyboard.press('F6');
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Stop');
+    await page.keyboard.press('Control+KeyK');
+    const palette = page.getByRole('dialog', { name: 'Command palette' });
+    await palette.waitFor();
+    await axeCheck(page, 'the palette');
+    await page.keyboard.type('a11y');
+    const option = palette.getByRole('option').first();
+    assert.equal(await option.locator('.palette-label').textContent(), markup, 'the name is text');
+    assert.equal(await page.evaluate(() => (window as unknown as { __owned?: number }).__owned), undefined);
+    // Tab lists its actions; Stop never runs from here: it goes to the session's own Stop button.
+    await page.keyboard.press('Tab');
+    await palette.getByRole('listbox', { name: `Actions for ${markup}` }).waitFor();
+    assert.deepEqual(
+      (await palette.getByRole('option').locator('.palette-label').allTextContents()).map((t) => t.replace(markup, 'S')),
+      ['Open S', 'Stop S… (goes to its Stop button)', 'More for S: rename, colour, hide… (its ⋯ menu)'],
+    );
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await palette.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-action') === 'stop');
+    const id = coordinator.sessions.views().find((v) => v.name === markup)!.id;
+    assert.equal(coordinator.sessions.views().find((v) => v.id === id)?.status, 'running', 'the palette did not stop it');
+    // Esc closes the palette and focus goes back where it was.
+    await page.keyboard.press('Control+KeyK');
+    await palette.waitFor();
+    await page.keyboard.press('Escape');
+    await palette.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-action') === 'stop');
+    // `>` lists the commands, each with its shortcut; focus mode hides the sidebar and the inbox.
+    await page.keyboard.press('Control+KeyK');
+    await page.keyboard.type('>');
+    const commands = await palette.getByRole('option').allTextContents();
+    assert.ok(commands.some((c) => c.startsWith('New session') && c.includes('Alt+N')), JSON.stringify(commands));
+    assert.ok(commands.some((c) => c.startsWith('Keyboard shortcuts') && c.endsWith('?')), JSON.stringify(commands));
+    await page.keyboard.type('focus');
+    await page.keyboard.press('Enter');
+    await page.locator('.app.focus-mode').waitFor();
+    assert.equal(await page.getByRole('complementary', { name: 'Sessions' }).count(), 0, 'the sidebar is hidden');
+    assert.equal(await page.getByRole('complementary', { name: 'Inbox' }).count(), 0, 'the inbox is hidden');
+    await page.locator('.focus-bar').getByText('◆ 1 needs you', { exact: false }).waitFor();
+    await axeCheck(page, 'focus mode');
+    await page.keyboard.press('Alt+KeyZ');
+    await page.getByRole('complementary', { name: 'Inbox' }).waitFor();
+    // ? lists every shortcut; Esc closes it and focus goes back.
+    await page.locator('.session-head [data-action="stop"]').focus();
+    await page.keyboard.press('Shift+Slash');
+    const help = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
+    await help.waitFor();
+    assert.ok((await help.locator('dt').count()) >= 13);
+    await axeCheck(page, 'the shortcuts');
+    await page.keyboard.press('Escape');
+    await help.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-action') === 'stop');
+
+    // Tab through the whole page from its start: every stop has a name and a visible focus ring.
+    await page.getByRole('button', { name: 'New session' }).focus();
+    const stops: string[] = ['New session'];
+    for (let i = 0; i < 80; i++) {
+      await page.keyboard.press('Tab');
+      const stop = await page.evaluate(() => {
+        const el = document.activeElement as HTMLElement | null;
+        if (el === null || el === document.body) return { name: 'body', ring: true, terminal: false };
+        const terminal = el.closest('[data-testid="terminal"]') !== null;
+        const style = getComputedStyle(el);
+        const ring = (style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0) || style.boxShadow !== 'none';
+        const labelledBy = el.getAttribute('aria-labelledby');
+        const labels = (el as HTMLInputElement).labels;
+        const name = el.getAttribute('aria-label') ?? (labelledBy !== null ? document.getElementById(labelledBy)?.textContent : undefined) ?? (labels !== null && labels !== undefined && labels.length > 0 ? labels[0]!.textContent : el.textContent);
+        return { name: (name ?? '').trim(), ring, terminal };
+      });
+      if (stop.terminal) {
+        // The terminal takes Tab as a key for the agent: F6 is the way on.
+        stops.push('terminal');
+        await page.keyboard.press('F6');
+        break;
+      }
+      assert.ok(stop.name !== '', `stop ${i} has a name`);
+      assert.ok(stop.ring, `stop ${i} (${stop.name}) shows focus`);
+      stops.push(stop.name);
+    }
+    for (const name of ['New session', 'Commands Ctrl+K', 'Shortcuts ?', 'Focus mode', '◆ 1 needs you', 'terminal']) assert.ok(stops.includes(name), `${name} in ${JSON.stringify(stops)}`);
+    // F6 left the terminal for its buttons; F6 again moves to the next pane, the inbox, then the sessions, and Tab
+    // goes on from there. Shift+F6 goes back.
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-action')), 'stop');
+    await page.keyboard.press('F6');
+    assert.ok(await page.evaluate(() => document.activeElement?.classList.contains('item-open')), 'F6: the inbox\'s first item');
+    await page.keyboard.press('Tab');
+    assert.ok(await page.evaluate(() => document.activeElement?.closest('.inbox') !== null), 'Tab stays in the inbox');
+    await page.keyboard.press('F6');
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-current')), 'true', 'F6: the shown session\'s row');
+    await page.keyboard.press('Shift+F6');
+    assert.ok(await page.evaluate(() => document.activeElement?.closest('.inbox') !== null), 'Shift+F6: back to the inbox');
+    await page.keyboard.press('Shift+F6');
+    assert.ok(await page.evaluate(() => document.activeElement?.closest('[data-testid="terminal"]') !== null), 'Shift+F6: the terminal');
+    await page.keyboard.press('F6');
+    await axeCheck(page, 'the dashboard');
+
+    // Reduced motion: no transitions, and the cursor doesn't blink.
+    assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('button')!).transitionDuration), '1e-06s');
+    assert.deepEqual(errors, []);
+    await page.getByRole('button', { name: 'Stop' }).click();
+    await eventually(() => coordinator.sessions.views().find((v) => v.id === id)?.status !== 'running');
+    // Close & remove from the palette only opens the session's own confirmation; Esc there keeps the session.
+    await page.getByRole('button', { name: 'Close & remove' }).waitFor();
+    await page.getByRole('button', { name: 'Close & remove' }).focus();
+    await page.keyboard.press('Control+KeyK');
+    await page.keyboard.type('a11y');
+    await page.keyboard.press('Tab');
+    await palette.getByRole('option', { name: /^Close & remove .*\(asks first\)$/ }).click();
+    await page.getByRole('group', { name: 'Confirm removal' }).waitFor();
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Remove');
+    assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'nothing removed yet');
+    await page.keyboard.press('Escape');
+    await page.getByRole('group', { name: 'Confirm removal' }).waitFor({ state: 'detached' });
+    assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'kept');
+    await context.close();
   });
 
   it('is usable at 390x844: panes stack, nothing scrolls sideways, and the PTY keeps a usable size', async () => {

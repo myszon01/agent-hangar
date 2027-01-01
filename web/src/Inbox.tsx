@@ -25,6 +25,8 @@ const SNOOZE_CHOICES: { label: string; body: { minutes: number } | { nextTurn: t
 ];
 
 export interface InboxProps {
+  /** Focus mode hides it (it keeps its state). */
+  hidden?: boolean;
   inbox: InboxItem[];
   /** The inbox has loaded: only items that arrive after this count as new. */
   loaded: boolean;
@@ -159,7 +161,7 @@ export function Inbox(props: InboxProps) {
   };
 
   return (
-    <aside className="inbox" aria-label="Inbox" ref={props.listRef} onKeyDown={onKeyDown}>
+    <aside className="inbox" aria-label="Inbox" tabIndex={-1} ref={props.listRef} onKeyDown={onKeyDown} hidden={props.hidden}>
       <h2 id="inbox-heading">Inbox</h2>
       <p className="note keys" id="inbox-keys">
         Keys: <kbd>]</kbd> next, <kbd>[</kbd> previous, <kbd>⏎</kbd> open, <kbd>d</kbd> dismiss, <kbd>Esc</kbd> back to the terminal.

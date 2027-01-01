@@ -218,6 +218,7 @@ the session's private directory (`<state>/sessions/<id>/`) before spawn and remo
 React + Vite, served by the coordinator from `dist/web` as static files. xterm.js with the fit, web-links,
 unicode11 and (optionally) WebGL addons; screen-reader mode available. Views in v0.1: session sidebar with
 project groups, terminal surface, launcher dialog, attention inbox, command palette (Ctrl/Cmd+K), settings.
+Keys and accessibility: [6.14](#614-keyboard-and-accessibility).
 UX rules from the 2026-12-30 mock review apply (status never colour-only, amber only for "blocked on you", no
 list shifting under the pointer, visible focus, correct ARIA roles).
 
@@ -1479,6 +1480,53 @@ provider that reports usage Hangar can't read itself, LiteLLM being the referenc
   read-only routes (`read_only` or `get_spend_routes` permissions), which is what the extension asks for. Fields:
   `spend`, `max_budget`, `budget_reset_at`, and `rpm_limit`/`tpm_limit`.
 
+### 6.14 Keyboard and accessibility
+
+Attention is only useful if it reaches people who don't use a mouse or a screen, so the dashboard's keys and
+its announcements follow one set of rules (step 8e). Every shortcut is listed in one place, `web/src/shortcuts.ts`:
+the help dialog (**?**), the command palette and try-it show that list, and a test checks try-it names every one.
+
+**The key rule.** While the terminal has focus, every key goes to the agent, except **F6** (leave the terminal for
+the session's buttons) and **Shift+F6** (leave it for the session's row). Readline, shells and the agents use
+Ctrl+N, Ctrl+K, Ctrl+P, Ctrl+R and the rest, and Tab and Esc, so no Hangar shortcut takes one there; F6 is
+the escape because terminals and the agents don't use it. Outside the terminal the global shortcuts work
+unless focus is in a text field (the field gets the key; only F6 still moves on) or a dialog is open (it keeps
+its keys):
+
+| Keys | Action |
+|---|---|
+| Ctrl+K (⌘K) | Command palette |
+| Alt+N, and Ctrl+N where the browser passes it on | New session |
+| Alt+Z | Focus mode: hide or show the sidebar and the inbox |
+| ? | The keyboard shortcuts |
+| F6 / Shift+F6 | Next or previous pane: the sessions, the terminal, the inbox |
+
+Browsers keep Ctrl+N, Ctrl+T and Ctrl+W for themselves in a normal tab (Chrome never passes them to a page), so
+New session is **Alt+N**; Ctrl+N works as well where the browser does pass it on (an installed app window,
+some other browsers), and the palette's New session always works. The Alt shortcuts are matched by key
+position (`KeyboardEvent.code`), since on a Mac Alt+N types a character. Ctrl+Alt combinations are never taken
+(AltGr is Ctrl+Alt on Windows). The inbox keys (`]`, `[`, `d`, `Esc`, [6.1](#61-model)) and the sidebar's
+Alt+↑/↓ act only with focus there.
+
+**The palette** (Ctrl+K) finds a session by name, group, folder or agent and opens it. **Tab** lists the
+selected session's actions, and **`>`** lists the commands, each with its shortcut. An action that ends or
+removes a session never runs from the palette: Stop takes you to the session's Stop button, and Close & remove
+opens the same confirmation as the button. Names and groups come from sessions, so the palette renders them as
+text, as everywhere else.
+
+**Focus mode** (Alt+Z, or the palette) hides the sidebar and the inbox, leaving the terminal; a bar says so,
+with "N need you" while something waits, and a button that brings them back. It is a view setting of the tab,
+not saved.
+
+**Accessibility.** Every control has a name and a role; focus is always visible (`:focus-visible`); dialogs (the
+launcher, the palette, the shortcuts, the full log) are modal, Esc closes them and focus goes back where it
+was. Status is never shown by colour alone (a shape and a word, [6.1](#61-model)). A polite live region says
+"N need you" and the inbox's arrivals, at most every 4 seconds, with the latest summary rather than one message
+per event. With `prefers-reduced-motion`, transitions and animations are off and the terminal cursor doesn't
+blink. test:ui runs axe-core (a dev dependency only, never shipped: it is MPL-2.0, outside L12's list for what
+the package ships) on the dashboard, the launcher, the palette, the shortcuts and focus mode, with no serious
+or critical finding allowed, and walks the dashboard by keyboard alone.
+
 ## 7. Reconnect and resync
 
 The rule: **never replay human keystrokes**. Output can be replayed; input cannot.
@@ -1924,7 +1972,7 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Top-bar "N need you" pill | Done in 8d: sessions whose attention is Needs you, hidden ones included (the pill says how many are hidden); it opens the session of the oldest such item |
 | Command preview and context line on permission items. Needs the `PreToolUse` hook (the `Notification` hook has only a message), which also gives `agentRequestId` for matching ([6.1](#61-model)). | Done in 8d ([6.3](#63-claude-code)): `PreToolUse` and `PostToolUse`, read-only, no decision |
 | The "Why:" rationale on items | Done in 8d, on permission items: the classifier's tier and its reason in words (`riskReason`, [6.10](#610-risk-classifier)); text from the agent itself is never shown as a reason |
-| Inbox keymap (`]` next, `⏎` open, `d` dismiss, `Esc`) | Done in 8d, with `[` previous; keys act only with focus in the inbox, never in the terminal or a field (the full accessibility pass: 8e) |
+| Inbox keymap (`]` next, `⏎` open, `d` dismiss, `Esc`) | Done in 8d, with `[` previous; keys act only with focus in the inbox, never in the terminal or a field. The full accessibility pass: done in 8e ([6.14](#614-keyboard-and-accessibility)) |
 | Undo toast after Dismiss / Review | Done in 8d: `POST /api/inbox/:id/reopen`, 8 s by the server's clock ([6.1](#61-model)) |
 | `cols×rows` readout in the terminal header | Done in 8a |
 | Model choice in the launcher | 7a (per adapter: each agent's own flag, in `src/agents/<kind>.ts`) |
@@ -1935,14 +1983,14 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | "Install hooks" for unknown sessions | Not in v0.1: Hangar never edits the user's `~/.claude` or project settings ([6.3](#63-claude-code)); sessions it starts get hooks through `--settings`. An unknown session gets a "start it from Hangar to get its status" hint: done in 8d, on the "Status unknown" note |
 | Last output and **Open full log** for a crashed session | Last output: done in 6 (the last 64 KiB, kept by the coordinator at exit, so it survives a reload and a coordinator restart; not when the host itself died). Full log: done in 8a (the last 256 KiB as plain text, [4.3](#43-close-stop-resume)) |
 | The crash tip | Done in 8a, only from the exit code or signal (the mock's "tests in watch mode" tip would need the agent's output read as fact, which Hangar doesn't do) |
-| Focus toggle (hide the sidebar and inbox) | 8e |
+| Focus toggle (hide the sidebar and inbox) | Done in 8e: Alt+Z or the palette; a bar says so, with "N need you" ([6.14](#614-keyboard-and-accessibility)) |
 | Terminal footer: "Typing on" (who has the size) and `cols×rows` | Done in 8a |
 | The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | The row's ⋯ menu: move to group done in 8b; rename, colour, hide and Close & remove done in 8b2. The header keeps its Stop and Close & remove buttons |
 | The launcher's Group field | Done in 8b (automatic, a custom group, or a new one named there) |
 | Custom groups: create, rename, colour, collapse, reorder, delete, and moving sessions by menu, keyboard and drag | Done in 8b ([2.2](#22-coordinator)). Selecting several sessions at once: not in v0.1 |
 | The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | Done in 8a as state cards: crashed, exited and lost sessions, and first run. The first-run card's "an agent is detected, and Hangar offers to install its hooks" is not in 8a: detection comes with `doctor` (10), and Hangar never installs hooks into the user's settings ([6.3](#63-claude-code)); sessions it starts get them. "Plan coordinator stopped" comes with the plan board (v0.3); "Hangar isn't running" is the existing banner |
-| Command palette Tab actions and the `>` command prefix | 8e, with the palette |
-| Ctrl+N for New session | 8e (accessibility pass: every shortcut is listed and avoids keys the terminal needs) |
+| Command palette Tab actions and the `>` command prefix | Done in 8e: Ctrl+K; Tab lists a session's actions, `>` the commands, each with its shortcut; Stop and Close & remove go through the session's own controls ([6.14](#614-keyboard-and-accessibility)) |
+| Ctrl+N for New session | Done in 8e as **Alt+N**, with Ctrl+N where the browser passes it on (Chrome keeps it for a new window in a normal tab), and in the palette. No shortcut takes a key in the terminal; F6 leaves it ([6.14](#614-keyboard-and-accessibility)) |
 | "1 new ↑" in the inbox when items arrive above the fold | Done in 8d: "N new ↑" or "↓", whichever way the new items are out of view (the inbox is oldest first, so usually ↓) |
 | Install from a git URL (`npm install -g git+https://…#<sha>`) fails in npm's git-dependency prepare step (ENOTDIR), leaving a dangling global link (client acceptance B). Unsupported until then; try-it says so. Look at `prepack` and `files` first | 10 (packaging) |
 | A "Lost connection to Hangar" banner | Done in 5; reconnecting with resync (backoff, `Last-Event-ID`, terminals reattach at their offset, input dropped while disconnected) done in 6 |
