@@ -56,7 +56,7 @@ const resolved = new Map<string, string | undefined>();
 /** git's absolute path from PATH (cached per PATH), never from the folder being checked. */
 export function resolveGit(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string | undefined {
   const key = `${platform}\0${env['PATH'] ?? ''}\0${env['Path'] ?? ''}`;
-  if (!resolved.has(key)) resolved.set(key, resolveExecutable('git', platform === 'win32' ? { ...env, PATHEXT: '.EXE' } : env, platform));
+  if (!resolved.has(key)) resolved.set(key, resolveExecutable('git', platform === 'win32' ? { ...env, PATHEXT: '.exe' } : env, platform));
   return resolved.get(key);
 }
 
