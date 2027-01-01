@@ -18,6 +18,8 @@ export interface SpendView {
   figure: Exclude<SpendFigure, 'none'>;
   /** The agent's name, for "as reported by <agent>". */
   agent: string;
+  /** An estimate by an agent that goes to a cloud provider or router: at list price, not that bill. */
+  listPrice?: true;
 }
 
 /** The cap on a session, for the browser. `usedMicroUsd` counts from the cap's basis (see capUsed). */
@@ -26,6 +28,8 @@ export interface SpendCapView {
   usedMicroUsd: number;
   /** The session was stopped at it; a Resume allows another cap's worth. */
   reached: boolean;
+  /** The session's whole spend, when the cap counts from a resume after a stop at it (else null). */
+  totalMicroUsd: number | null;
 }
 
 /**
@@ -55,21 +59,32 @@ export function parseSpendCapUsd(value: unknown): number | undefined {
   return Math.round(value * 100) * 10_000;
 }
 
-/** `$1.23`; under a cent shows as `<$0.01`, never as `$0.00` for spend that happened. */
+/**
+ * `$1.23`; below a dollar to a tenth of a cent where it matters (`$0.025`, but `$0.02`), so small turns don't round
+ * into a misleading "$0.03 of $0.02". Under a tenth of a cent shows as `<$0.001`, never `$0.00` for spend that
+ * happened.
+ */
 export function formatUsd(microUsd: number): string {
-  if (microUsd > 0 && microUsd < 10_000) return '<$0.01';
+  if (microUsd > 0 && microUsd < 1_000) return '<$0.001';
+  if (microUsd < 1_000_000) {
+    const mills = Math.round(microUsd / 1_000);
+    if (mills < 1_000) return `$${(mills / 1_000).toFixed(mills % 10 === 0 ? 2 : 3)}`;
+  }
   return `$${(Math.round(microUsd / 10_000) / 100).toFixed(2)}`;
 }
 
 export function spendText(spend: SpendView): string {
   const amount = formatUsd(spend.microUsd);
-  return spend.figure === 'estimate'
-    ? `${amount} as reported by ${spend.agent}: its estimate at API list prices, not what you are billed`
-    : `${amount} as reported by ${spend.agent}`;
+  if (spend.figure !== 'estimate') return `${amount} as reported by ${spend.agent}`;
+  // Claude Code's own figure (maintainer decision): display only, and it starts again at /clear.
+  return spend.listPrice === true
+    ? `${amount}: estimate by ${spend.agent} at list price; may differ from your cloud bill`
+    : `${amount}: estimate by ${spend.agent}, since the last /clear`;
 }
 
 export function capText(cap: SpendCapView): string {
   if (cap.reached) return `Stopped at its spend cap of ${formatUsd(cap.microUsd)}. Resume allows another ${formatUsd(cap.microUsd)}.`;
+  if (cap.totalMicroUsd !== null) return `Spend cap ${formatUsd(cap.microUsd)}: ${formatUsd(cap.usedMicroUsd)} used since the resume (${formatUsd(cap.totalMicroUsd)} in total)`;
   return `Spend cap ${formatUsd(cap.microUsd)}: ${formatUsd(cap.usedMicroUsd)} used`;
 }
 

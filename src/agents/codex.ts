@@ -20,13 +20,15 @@
  *   Codex's rollout files, not read in v0.1, and dollars only in the server-side account usage. Hangar never
  *   estimates (maintainer decision 2026-12-31), so the spend cap is unavailable for Codex.
  */
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { isUuid } from '../protocol/argv.ts';
 import type { AttentionSignal } from '../protocol/inbox.ts';
 import { isRecord } from '../protocol/json.ts';
-import { LaunchRefusedError, type AgentAdapter, type HookResult, type LaunchInput, type LaunchSpec } from './adapter.ts';
+import { LaunchRefusedError, type AgentAdapter, type AgentInstall, type HookResult, type LaunchInput, type LaunchSpec, type UsageReadInput } from './adapter.ts';
+import { codexRateLimitsFromTail, type UsageReport } from '../protocol/usage.ts';
 import { payloadText } from './script.ts';
 import { detectAgent, refuseUnsafeBatch } from './shim.ts';
 import { tomlStringArray } from './toml.ts';
@@ -38,7 +40,7 @@ export const CODEX_WAIT_NOTIFICATIONS = ['approval-requested', 'plan-mode-prompt
 
 /** The user's config.toml: $CODEX_HOME/config.toml, else ~/.codex/config.toml. */
 export function codexConfigPath(env: NodeJS.ProcessEnv): string {
-  return path.join(env['CODEX_HOME'] || path.join(homedir(), '.codex'), 'config.toml');
+  return path.join(codexHome(env), 'config.toml');
 }
 
 /** Whether a config.toml sets a top-level `notify` (before its first table). */
@@ -48,6 +50,103 @@ export function setsOwnNotify(toml: string): boolean {
     if (/^\s*notify\s*=/.test(line)) return true;
   }
   return false;
+}
+
+/** $CODEX_HOME, else ~/.codex. */
+export function codexHome(env: NodeJS.ProcessEnv): string {
+  return env['CODEX_HOME'] || path.join(homedir(), '.codex');
+}
+
+/** The Codex versions the session-log reader was verified against (the format is defined only in Codex's source). */
+export const CODEX_LOG_TESTED = /^0\.180\.\d+$/;
+
+export const CODEX_LOG_LIMITS = { tailBytes: 256 * 1024, daysBack: 31, maxDirEntries: 5000 } as const;
+
+/**
+ * The session log of thread `thread` (a UUID): `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<thread>.jsonl`
+ * (codex-rs rollout_file_name.rs), dated by the session's start in local time, so the last 31 days are looked in.
+ * The newest match wins (a reverted thread adds `-<thread>_<rollout>.jsonl`). Compressed cold logs are skipped.
+ */
+export function findCodexLog(home: string, thread: string, now: number): string | undefined {
+  if (!isUuid(thread)) return undefined;
+  const id = thread.toLowerCase();
+  let best: { file: string; mtime: number } | undefined;
+  for (let day = 0; day < CODEX_LOG_LIMITS.daysBack; day++) {
+    const d = new Date(now - day * 86_400_000);
+    const dir = path.join(home, 'sessions', String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'));
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names.slice(0, CODEX_LOG_LIMITS.maxDirEntries)) {
+      if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) continue;
+      if (!name.endsWith(`-${id}.jsonl`) && !new RegExp(`-${id}_[0-9a-f-]{36}\\.jsonl$`).test(name)) continue;
+      const file = path.join(dir, name);
+      try {
+        const stat = lstatSync(file);
+        if (!stat.isFile()) continue;
+        if (best === undefined || stat.mtimeMs > best.mtime) best = { file, mtime: stat.mtimeMs };
+      } catch {
+        // Gone meanwhile.
+      }
+    }
+    if (best !== undefined) break;
+  }
+  return best?.file;
+}
+
+/** The last 256 KiB of a file, and whether that cut its start. */
+function readTail(file: string): { text: string; cut: boolean } | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, 'r');
+    const size = fstatSync(fd).size;
+    const length = Math.min(size, CODEX_LOG_LIMITS.tailBytes);
+    const buffer = Buffer.alloc(length);
+    readSync(fd, buffer, 0, length, size - length);
+    return { text: buffer.toString('utf8'), cut: size > length };
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * Codex plan limits from its session log (opt-in, maintainer decision): the newest `rate_limits` of the thread's
+ * log, and nothing else from it (codexRateLimitsFromTail). Only for the tested versions.
+ */
+export function readCodexUsage(input: UsageReadInput): UsageReport | 'untested' | undefined {
+  if (input.conversation.kind !== 'codex') return undefined;
+  if (input.version === undefined || !CODEX_LOG_TESTED.test(input.version)) return 'untested';
+  const file = findCodexLog(codexHome(input.env), input.conversation.value, input.now);
+  if (file === undefined) return undefined;
+  const tail = readTail(file);
+  return tail === undefined ? undefined : codexRateLimitsFromTail(tail.text, tail.cut, input.now);
+}
+
+/**
+ * Codex's version, without running anything when it is an npm install (the package.json next to its script);
+ * otherwise `codex --version` once (an argument array, 2 s). Undefined if neither says.
+ */
+export function codexVersion(install: AgentInstall): string | undefined {
+  const script = install.prefixArgs?.[install.prefixArgs.length - 1];
+  if (script !== undefined && path.isAbsolute(script)) {
+    try {
+      const pkg = JSON.parse(readFileSync(path.join(path.dirname(script), '..', 'package.json'), 'utf8')) as { name?: unknown; version?: unknown };
+      if (pkg.name === '@openai/codex' && typeof pkg.version === 'string' && /^\d+\.\d+\.\d+$/.test(pkg.version)) return pkg.version;
+    } catch {
+      // Not an npm install, or not readable: ask Codex.
+    }
+  }
+  try {
+    const out = execFileSync(install.executable, [...(install.prefixArgs ?? []), '--version'], { timeout: 2000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    return /(\d+\.\d+\.\d+)/.exec(out.slice(0, 200))?.[1];
+  } catch {
+    return undefined;
+  }
 }
 
 export function parseCodexHook(event: string, payload: unknown): HookResult {
@@ -99,5 +198,8 @@ export function codexAdapter(options: { platform?: NodeJS.Platform } = {}): Agen
       return { argv: [input.install.executable, ...(input.install.prefixArgs ?? []), ...args], env: {} };
     },
     parseHook: parseCodexHook,
+    account: (env) => ({ configDir: codexHome(env), defaultDir: !env['CODEX_HOME'], provider: { kind: 'plan' } }),
+    readUsage: readCodexUsage,
+    version: codexVersion,
   };
 }

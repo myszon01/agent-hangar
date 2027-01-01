@@ -93,7 +93,8 @@ function walk(dir: string, prefix: string, keep: (relative: string) => boolean, 
 /**
  * What a copy of this package holds, found from this module's own location (`dist/platform/versions.js` in the
  * package; `src/platform/versions.ts` in a checkout, where the copy can't be made because `dist` is the build).
- * - `host/`, `platform/` and `protocol/` from `dist` (the host entry and everything it imports);
+ * - `host/`, `platform/` and `protocol/` from `dist` (the host entry and everything it imports), and `notify` and
+ *   Claude Code's status line script, which sessions run from the copy;
  * - the PTY module's `package.json`, `lib/` and the prebuilt binary for this platform and architecture only, or
  *   its `build/Release` if it was compiled here.
  */
@@ -108,6 +109,10 @@ export function packageCopyFiles(options: { distRoot?: string; platform?: NodeJS
   // notify runs from the copy, so a cache clean or an upgrade can't break a running session's hooks (section 6.2).
   for (const name of ['notify.js', 'notify.ts']) {
     if (existsSync(path.join(distRoot, 'cli', name))) files.push({ relative: `cli/${name}`, source: path.join(distRoot, 'cli', name) });
+  }
+  // Claude Code's status line too (claude-statusline.ts): it imports only notify and protocol, both copied.
+  for (const name of ['claude-statusline.js', 'claude-statusline.ts']) {
+    if (existsSync(path.join(distRoot, 'agents', name))) files.push({ relative: `agents/${name}`, source: path.join(distRoot, 'agents', name) });
   }
 
   const require = createRequire(path.join(distRoot, 'host', 'entry'));

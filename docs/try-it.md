@@ -157,7 +157,7 @@ Remember its full path, for example `/Users/you/hangar-trial` or `C:\Users\you\h
      **Hide from sidebar** (it keeps running; **Show 1 hidden session** at the bottom lists it dimmed, with
      **Show in sidebar**), and **Close & remove…**, which asks first with **Keep it** as the first choice.
    - in **New session**, type a folder: below it, a line says whether git has uncommitted work there ("Git: 1
-     untracked file not committed yet…"), that it isn't a repository, or that the folder isn't there. It only reads:
+     untracked file is not committed yet…"), that it isn't a repository, or that the folder isn't there. It only reads:
      nothing the repository configures (hooks, filters, fsmonitor) runs.
 9. **Restart Hangar under a running session** (reconnect): start a new session, click its terminal and type a
    few characters. In the first terminal press Ctrl+C (or run `agent-hangar stop` in another). You should see:
@@ -242,7 +242,25 @@ its spend cap: … as reported by pi" saying it may have gone over by up to one 
 another $0.02; a **Stop** and **Resume** of your own doesn't refill it. The cap is a convenience, not a security
 control: the figure is the agent's own. For Claude Code and Codex the field is disabled and says why; Codex's
 spend is never shown in dollars. With the stand-ins (4c), each `stop` adds $0.0125, so a $0.02 cap stops the
-session at the second turn.
+session at the second turn. Claude Code's own figure shows once its status line has updated, as "$0.42: estimate
+by Claude Code, since the last /clear": display only, never capped, and it goes down after `/clear`.
+
+**Account usage** (the section under the groups in the sidebar): one card per agent sign-in.
+
+1. **Claude Code on a Pro, Max or Ultra plan**: after the first answer the card shows the 5-hour and weekly
+   limits, with "resets … (in …)" and "Updated just now". If you have a status line of your own in
+   `~/.claude/settings.json`, it still shows in the session, unchanged. One in the project's `.claude/settings.json`
+   is not run by Hangar.
+2. **At the threshold** (90% by default; change it under **Warn at** in the panel): the window says **near limit**,
+   and **Ready for review** gets one item, e.g. "Claude Code: 5-hour limit at 92%". Nothing is paused. A finished
+   turn doesn't replace it; **Done** does.
+3. **Codex**: the card says "Not reported by Codex" until you tick **Read Codex plan limits from its local session
+   log (unofficial)**. Then, after Codex's next answer, it shows its limits "as of" that time (Codex 0.180.x only;
+   with an API key, "No plan window (API key)").
+4. **Bedrock, Vertex AI, Foundry, or a router** (`CLAUDE_CODE_USE_BEDROCK=1` etc., or `ANTHROPIC_BASE_URL`, set
+   when you start Hangar): the card says where the usage is instead, e.g. "Bedrock: no plan window, see your AWS
+   console", and a router shows its host only.
+5. On a phone-width window the section starts as one line.
 
 ## 4c. Without the real agents: stand-ins
 
@@ -363,8 +381,10 @@ collect this for you, comes in step 10.)
 - A session launched with no dashboard tab open (from the API, or a tab closed right away) gets no answer to a
   terminal query other than DA1 until a tab is attached. An agent that waits at startup for its cursor position
   keeps waiting: opening its terminal later doesn't answer the query it already sent.
-- The spend cap is checked when a turn ends, so it can go over by up to one turn. Claude Code and Codex report
-  no spend Hangar can read (so no cap for them), and Codex no token counts.
+- The spend cap is checked when a turn ends, so it can go over by up to one turn. Claude Code's figure is its own
+  estimate (shown, never capped), and Codex reports none in dollars, so neither takes a cap.
+- Account usage shows only what an agent reports: nothing for OpenCode and pi, and Codex's only if you turn the
+  unofficial log reader on. Claude Code reports plan limits only for Pro, Max and Ultra.
 - Codex, OpenCode and pi were checked against their sources at the versions in section 1 and tested with
   stand-ins, not yet with live logins; please report anything that differs.
 - You answer permission prompts in the terminal, not in the Inbox (deciding from Hangar is planned for v0.2).

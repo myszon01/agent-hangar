@@ -55,7 +55,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/cli/notify.ts'],
+    files: ['src/cli/notify.ts', 'src/agents/claude-statusline.ts'],
     rules: {
       'no-restricted-imports': [
         'error',

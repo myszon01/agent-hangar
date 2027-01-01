@@ -324,7 +324,7 @@ POST /api/sessions {kind, cwd, name?, groupId? | newGroup?, model?, spendCapUsd?
 ```
 
 **The git check** (`POST /api/git-check {cwd}`, `src/coordinator/git-check.ts`): as the person types a folder,
-the launcher says whether it has uncommitted work ("Git: 2 changed files and 1 untracked file not committed yet"),
+the launcher says whether it has uncommitted work ("Git: 2 changed files and 1 untracked file are not committed yet"),
 isn't a repository, or isn't there. It is a note, never a gate. It runs `git status --porcelain=v1 -z` in the
 canonical folder, read-only and without running anything the repository configures:
 - argument arrays, no shell; git's absolute path from PATH's absolute entries (`.exe` only on Windows), so never
@@ -1255,7 +1255,7 @@ agent with none gets a disabled field with the reason. Sources verified at the p
 
 | Agent | Source | When it arrives |
 |---|---|---|
-| Claude Code 2.1.358 | **None from hooks.** No hook payload carries cost (Stop and SessionEnd included). The status line's input has `cost.total_cost_usd`, but Claude keeps one `statusLine`, so a `--settings` status line would replace the user's. OpenTelemetry has cost too, but would redirect the user's own telemetry setup. | — |
+| Claude Code 2.1.358 | **An estimate, display only.** No hook payload carries cost. The status line's input has `cost.total_cost_usd`, Claude Code's own estimate at list price, which starts again at `/clear`; Hangar's status line wrapper passes it on ([6.13](#613-account-usage)). Never capped. | whenever the status line updates |
 | Codex 0.180.0 | **None.** `notify` carries no tokens and no cost (`legacy_notify.rs:16-30`). Token counts are only in Codex's rollout files, not read in v0.1; dollars only in the server-side account usage. | — |
 | OpenCode 1.19.6 | Each assistant message's `cost` | at `session.idle` (end of turn) |
 | pi 0.73.1 | Each assistant message's `usage.cost.total` | at `agent_end` (end of turn) |
@@ -1269,9 +1269,11 @@ convenience against runaway sessions, not a security control: an agent or projec
 
 **Shown** on the session's header (`spend` in the session view, `src/protocol/spend.ts`), always with the agent's
 name: "$1.25 as reported by pi". Each adapter says what its figure is (`spend.figure`): `reported` (OpenCode, pi);
-`estimate` for Claude Code, shown only, never capped, as "as reported by Claude Code: its estimate at API list
-prices, not what you are billed" (no hook carries it at the pinned version, so nothing shows today; the wording is
-ready for when one does); `none` for Codex, which is never shown in dollars: a figure in a Codex hook is dropped.
+`estimate` for Claude Code, shown only, never capped (maintainer decision 2027-01-01), as "$0.42: estimate by
+Claude Code, since the last /clear", or, for a session on Bedrock, Vertex AI, Foundry or a router, "$0.42: estimate
+by Claude Code at list price; may differ from your cloud bill". Because it goes down at `/clear`, the session shows
+the latest figure, not a running maximum, and a new run starts without one. `none` for Codex, which is never shown
+in dollars: a figure in a Codex hook is dropped, and its token counts are never turned into dollars.
 
 **The cap** (`spendCapUsd` at launch, $0.01 to $10,000, kept to the cent): only for an agent whose adapter says
 `spend.cap` (OpenCode and pi). For Claude Code and Codex the launcher's field is disabled and gives the adapter's
@@ -1290,6 +1292,100 @@ Restart fresh) *after a stop at the cap* is the person allowing another cap's wo
 so far. Any other stop and resume keeps the basis, so stopping and resuming never refills the budget. Tested in
 `test/coordinator/sessions.test.ts` ("the spend cap"): $1 cap, stopped at $1.02; resumed, $0.50 is used; stopped
 by the person and resumed, still $0.50 used; $0.50 more reaches it again.
+
+### 6.13 Account usage
+
+maintainer decisions 2027-01-01. The sidebar's **Account usage** section (under the groups, collapsible; in the
+stacked phone layout it starts collapsed to one line) has one card per agent sign-in: the agent kind and its config
+folder (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or the default). A card shows each plan window the agent reported, with
+its percentage, its reset time and "updated N min ago" (Codex: "as of <time>"), or why there is none. Past the
+warning threshold a window says **near limit** in words; the bar is only a second cue, with no amber and never
+colour alone. Hard rules: Hangar never reads an agent's credentials, never calls a provider or an undocumented
+endpoint, stores no provider credentials, and shows a plan only if the agent reports it.
+
+| Sign-in | Source | The card without data |
+|---|---|---|
+| Claude Code (Pro, Max, Ultra) | the status line's `rate_limits.five_hour` and `.seven_day` (below) | "No data yet: it arrives once a session of this account has had an answer." |
+| Claude Code on Bedrock, Vertex AI or Foundry | none: from the launch environment (`CLAUDE_CODE_USE_BEDROCK=1`, `_VERTEX`, `_FOUNDRY`), never from credential files | "Bedrock: no plan window, see your AWS console" (Google Cloud console, Azure portal) |
+| Claude Code via a router (`ANTHROPIC_BASE_URL`) | only a gateway's `rate_limits.spend_limit`, labelled "Spend limit set by your gateway" | "Via router <host>: usage and limits are in your router." Only the host is kept, never the URL's path, query or credentials |
+| Codex with a ChatGPT plan | its session log, opt-in (below) | "Not reported by Codex", with the switch |
+| Codex with an API key | a `token_count` without `rate_limits` | "No plan window (API key)" |
+| OpenCode, pi | none (their cost still feeds the spend cap, [6.12](#612-spend-as-reported-by-the-agent)) | "Not reported by OpenCode." / "Not reported by pi." |
+
+**Claude Code's status line** (`src/agents/claude-statusline.ts`). Claude keeps one `statusLine`, so the
+per-session `--settings` file sets Hangar's wrapper there, run from the same installed copy as `notify` (it
+imports only `notify` and `src/protocol`, with the same ESLint fast-start rule). Per update the wrapper:
+
+1. **Passes through** the person's own status line: the `statusLine` of their *user* settings only
+   (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`, read bounded and read-only; never a
+   project's or local settings file, so no command a repository ships runs). It gets the same stdin; its output
+   goes to ours unchanged and its exit code is kept. Its `padding`, `refreshInterval` and `hideVimModeIndicator`
+   are copied into ours. Claude Code runs a status line command through a shell, so the wrapper does too (POSIX
+   `sh -c`; on Windows Git Bash, else PowerShell): the one documented exception to argument arrays
+   ([4.2](#42-launch)), for the person's own string only, with Hangar's variables (the hook token)
+   removed from its environment. It is stopped after 10 s, and when Claude Code cancels the update.
+2. **Reports** only `rate_limits` and `cost.total_cost_usd`, nothing else of the input, as a `claude:statusline`
+   hook with the session's existing hook token and the same challenge first ([5.5](#55-hook-ingress)); no new
+   endpoint. Only when they changed or 2 min have passed (so "updated N min ago" stays true), within 500 ms;
+   any failure is silent. The coordinator validates and clamps again (`parseClaudeStatusline`,
+   `src/protocol/usage.ts`): percentages 0 to 1000 (a spend limit can pass 100), resets as integer epoch seconds
+   no further than 40 days ahead, and a window whose reset has passed is dropped.
+
+`rate_limits` arrives only for Pro, Max and Ultra, or behind a gateway with a spend limit, and only after the
+first answer (code.claude.com/docs/en/statusline). `cost.total_cost_usd` is shown as an estimate
+([6.12](#612-spend-as-reported-by-the-agent)).
+
+**Codex plan limits** (`readCodexUsage`, `src/agents/codex.ts`): off by default, behind the panel's switch "Read
+Codex plan limits from its local session log (unofficial)", whose note says the file also holds the conversation.
+When it's on, after each Codex hook naming the thread, the coordinator finds that thread's newest session log
+(`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<thread>.jsonl`, the last 31 days, not the compressed cold ones) and
+reads its last 256 KiB only. Of those lines it looks only at `token_count` events; every other line is dropped at
+once, and of the newest `rate_limits` only `primary`/`secondary` (`used_percent`, `window_minutes`, `resets_at`) and
+`plan_type` are kept. Nothing from the file is logged, stored or forwarded (a test with a marker in every other
+line proves it). The format is defined only in Codex's source, so the reader is gated on the tested versions
+(0.180.x); for any other or an unknown version the card says Hangar doesn't read it. Off, or any doubt: "Not
+reported by Codex". Codex token counts are never turned into dollars. The upstream request for a documented
+source is drafted in [docs/upstream/codex-rate-limits.md](upstream/codex-rate-limits.md), not sent.
+
+**The warning** (no pause): when a reported window reaches the threshold (default 90%, 50 to 100 in the panel),
+the session that reported it gets one inbox item per window and reset period, in **Ready for review**: "Claude
+Code: 5-hour limit at 92%", with the text "A warning only: Hangar doesn't pause or stop anything." It is Hangar's
+notice (`fromHangar`, `notice` on the item; an adapter's signal of that type is dropped): a finished turn doesn't
+replace it and a prompt doesn't accept it; Done or selecting the session does. The windows: Claude `five_hour`,
+`seven_day`; Codex `primary`, `secondary` when enabled; a gateway's `spend_limit`. Off for cloud accounts, and for
+a router except its spend limit.
+
+**Stored** in `state/usage.json` (at most 50 accounts, the warned windows per account, the two prefs), rebuilt
+from checked parts when read back (`sanitizeUsageFile`). `GET /api/usage` gives the cards and prefs (also in
+`/api/state`), `PATCH /api/usage/prefs` takes `{codexPlanLimits?, warnPercent?}`, and SSE `usage.updated` says
+they changed.
+
+**Later**, each needing a maintainer decision: an AWS usage view; router adapters through documented APIs with a
+key in the keychain; pi's `after_provider_response` rate-limit headers for API keys; the Console's organisation
+usage (an Admin API key in the keychain).
+
+**Usage-provider extensions** (`usage-provider/1`, planned for step 9, [14](#14-delivery-plan)). A pack can add a
+provider that reports usage Hangar can't read itself, LiteLLM being the reference extension in a separate pack.
+
+- **Delivery mode: Hangar runs the extension's command on an interval** (argv array, no shell; at most every
+  60 s, a 10 s timeout, output capped at 64 KiB, nothing on stdin but a version line), rather than the extension
+  pushing to a local endpoint. Chosen because it adds no listener: nothing new to authenticate on the loopback
+  port, no token for another local program to steal or replay, and Hangar alone sets the rate, the size and when
+  it stops. The cost is a process per poll, which is small at that interval. The extension keeps its own
+  credentials (its config or the OS keychain); Hangar never sees them.
+- **Tokens and revocation**: in this mode the extension never calls Hangar, so a token would authenticate
+  nothing. Each enabled extension has its own enablement, revoked by turning it off: Hangar stops running it at
+  once and forgets its cards. If push is ever added, each extension gets its own revocable token, stored as a
+  hash like the hook tokens (and this section changes with a maintainer decision).
+- **Never auto-installed or enabled**: a pack's provider is listed, and runs only after the person turns it on.
+- **Untrusted output**: validated against the `usage-provider/1` shape, clamped as above, size-capped, and
+  rate-limited; a malformed or oversized answer is dropped and said on the card.
+- **Cards** are labelled "reported by <extension>, third-party"; the warning applies; the spend cap does not by
+  default.
+- **LiteLLM** (the reference): `GET /key/info` on the proxy the person configures, with a key they put in the
+  keychain. Its docs distinguish the master key (full admin: not to be used here) from a virtual key with
+  read-only routes (`read_only` or `get_spend_routes` permissions), which is what the extension asks for. Fields:
+  `spend`, `max_budget`, `budget_reset_at`, and `rpm_limit`/`tpm_limit`.
 
 ## 7. Reconnect and resync
 
@@ -1701,8 +1797,14 @@ Small PRs, each green on all three OSes, each merged by the maintainer:
   - **7b**: the fallback detector in the coordinator (BEL, OSC 9, OSC 777, moved out of the host), which also
     gives Codex its approval waits through `tui.notifications`; DA1 answered by the host while no tab owns the
     terminal, in order with the owner's replies otherwise; queries in flight at replay-start ([5.4](#54-terminal-websocket-apisessionsidterminaloffsetn)).
-- **8. Dashboard**: launcher, groups, inbox and Ready for review, command palette, accessibility pass.
-- **9. Packs**: crew-core loader and per-session apply (depends on hangar-crew PR #1).
+- **8. Dashboard**: launcher, groups, inbox and Ready for review, command palette, accessibility pass. In parts:
+  8a (terminal states), 8b (groups), 8b2 (git check, spend and the spend cap, the row menu), and
+  - **8c**: account usage ([6.13](#613-account-usage)): Claude Code's status line wrapper, Codex plan limits
+    (opt-in, unofficial), cloud and router cards, the warning at a threshold, and Claude's cost as a display-only
+    estimate. The usage-provider extensions it leaves a seam for are planned in step 9.
+- **9. Packs**: crew-core loader and per-session apply (depends on hangar-crew PR #1). Also **usage-provider
+  extensions** (`usage-provider/1`, [6.13](#613-account-usage)), with LiteLLM as the reference extension in a
+  separate pack; each needs the maintainer's go-ahead, as the later items of 6.13 do.
 - **10. `doctor`**, packaging smoke test from a packed tarball.
 
 ### Mock elements and their step (client acceptance of the step 5 PR, 2026-12-31)

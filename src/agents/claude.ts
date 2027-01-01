@@ -5,13 +5,16 @@
  * user's own settings. Each hook runs `notify` from the installed copy. Resume is `--resume=<uuid>`, and the
  * UUID is validated again here, since sessions.json could have been edited.
  */
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { isUuid, posixQuote } from '../protocol/argv.ts';
 import type { AttentionSignal } from '../protocol/inbox.ts';
 import { cleanText, isRecord } from '../protocol/json.ts';
+import { readUserStatusLine, type UserStatusLine } from './claude-statusline.ts';
 import { detectAgent, refuseUnsafeBatch } from './shim.ts';
-import { LaunchRefusedError, type AgentAdapter, type HookResult, type LaunchInput, type LaunchSpec } from './adapter.ts';
+import { LaunchRefusedError, type AccountInfo, type AgentAdapter, type HookResult, type LaunchInput, type LaunchSpec } from './adapter.ts';
+import { parseClaudeStatusline, routerHost } from '../protocol/usage.ts';
 
 export { resolveNpmShim } from './shim.ts';
 
@@ -41,14 +44,43 @@ export function claudeHookCommand(notifyCommand: readonly string[], event: strin
   return argv.map(posixQuote).join(' ');
 }
 
-/** The settings file that adds our hooks. Claude merges it with the user's own settings, so theirs keep running. */
-export function claudeSettings(notifyCommand: readonly string[], platform: NodeJS.Platform = process.platform): unknown {
+/**
+ * The status line script of the same copy as `notify` (`<copy>/agents/claude-statusline.js` beside
+ * `<copy>/cli/notify.js`), or undefined if the copy has none: then the person's own status line shows as before.
+ */
+export function statusLineScript(notifyCommand: readonly string[]): string | undefined {
+  const notify = notifyCommand[notifyCommand.length - 1];
+  if (notify === undefined || !path.isAbsolute(notify)) return undefined;
+  const script = path.join(path.dirname(path.dirname(notify)), 'agents', `claude-statusline${path.extname(notify)}`);
+  return existsSync(script) ? script : undefined;
+}
+
+/**
+ * The settings file that adds our hooks and status line. Claude merges it with the user's own settings, so their
+ * hooks keep running; a status line is one setting, so ours runs theirs (claude-statusline.ts) and keeps its
+ * padding, refresh interval and vim-indicator choice.
+ */
+export function claudeSettings(notifyCommand: readonly string[], platform: NodeJS.Platform = process.platform, statusLine?: { script: string; cacheFile: string; own?: UserStatusLine | undefined }): unknown {
   const hooks: Record<string, { matcher?: string; hooks: { type: 'command'; command: string }[] }[]> = {};
   for (const h of CLAUDE_HOOKS) {
     const entry = { ...('matcher' in h && { matcher: h.matcher }), hooks: [{ type: 'command' as const, command: claudeHookCommand(notifyCommand, h.event, platform) }] };
     (hooks[h.hook] ??= []).push(entry);
   }
-  return { hooks };
+  if (statusLine === undefined) return { hooks };
+  const argv = [notifyCommand[0]!, statusLine.script, statusLine.cacheFile];
+  // The same quoting rules as the hooks (Claude runs both through its shell).
+  claudeHookCommand(argv, 'x', platform);
+  const own = statusLine.own;
+  return {
+    hooks,
+    statusLine: {
+      type: 'command',
+      command: argv.map(posixQuote).join(' '),
+      padding: own?.padding ?? 0,
+      ...(own?.refreshInterval !== undefined && { refreshInterval: own.refreshInterval }),
+      ...(own?.hideVimModeIndicator !== undefined && { hideVimModeIndicator: own.hideVimModeIndicator }),
+    },
+  };
 }
 
 function boundedMessage(payload: unknown): string | undefined {
@@ -82,10 +114,36 @@ export function parseClaudeHook(event: string, payload: unknown): HookResult {
       break;
     case 'session-end':
       break;
+    case 'statusline': {
+      // The status line's usage fields (claude-statusline.ts): plan windows, and Claude Code's own estimate.
+      const parsed = parseClaudeStatusline(payload, Date.now());
+      if (parsed.usage !== undefined) result.usage = parsed.usage;
+      if (parsed.costUsd !== undefined) result.spendUsd = parsed.costUsd;
+      break;
+    }
     default:
       break;
   }
   return result;
+}
+
+const TRUTHY = /^(1|true|yes|on)$/i;
+
+/**
+ * The account a launch with `env` uses: the config folder, and whether it goes to a cloud provider (Bedrock,
+ * Vertex AI, Foundry: no plan window) or a router (a custom ANTHROPIC_BASE_URL; only its host is kept). From the
+ * environment Hangar passes, never from credential files.
+ */
+export function claudeAccount(env: NodeJS.ProcessEnv): AccountInfo {
+  const configured = env['CLAUDE_CONFIG_DIR'];
+  const configDir = configured || path.join(homedir(), '.claude');
+  const base = { configDir, defaultDir: !configured };
+  if (TRUTHY.test(env['CLAUDE_CODE_USE_BEDROCK'] ?? '')) return { ...base, provider: { kind: 'cloud', cloud: 'Bedrock' } };
+  if (TRUTHY.test(env['CLAUDE_CODE_USE_VERTEX'] ?? '')) return { ...base, provider: { kind: 'cloud', cloud: 'Vertex AI' } };
+  if (TRUTHY.test(env['CLAUDE_CODE_USE_FOUNDRY'] ?? '')) return { ...base, provider: { kind: 'cloud', cloud: 'Foundry' } };
+  const url = env['ANTHROPIC_BASE_URL'];
+  if (url !== undefined && url.trim() !== '') return { ...base, provider: { kind: 'router', host: routerHost(url.trim()) ?? 'a custom address' } };
+  return { ...base, provider: { kind: 'plan' } };
 }
 
 export function claudeAdapter(options: { platform?: NodeJS.Platform } = {}): AgentAdapter {
@@ -95,11 +153,9 @@ export function claudeAdapter(options: { platform?: NodeJS.Platform } = {}): Age
     label: 'Claude Code',
     startHook: true,
     noResumeReason: 'Nothing to resume: Claude Code hadn\'t started a conversation yet.',
-    // Verified at 2.1.358: no hook payload carries cost; the status line's input does, but Claude keeps one
-    // status line, so adding Hangar's would replace the user's (section 6.3).
-    // Display only: Claude Code's own figure is an estimate at API list prices, so it is never capped. No hook
-    // carries it at the pinned version; a figure that does arrive is shown with that wording.
-    spend: { figure: 'estimate', cap: false, source: 'Claude Code\'s hooks don\'t report spend, and its own figure is an estimate at API list prices, not what you are billed, so there is no cap for it.' },
+    // Display only (maintainer decision): the status line's `cost.total_cost_usd` is Claude Code's own estimate at
+    // list price, which starts again at /clear, so it is never capped (section 6.12).
+    spend: { figure: 'estimate', cap: false, source: 'Claude Code\'s figure is its own estimate at list price, which starts again at /clear, so Hangar can\'t enforce a cap on it.' },
     model: { placeholder: 'sonnet, opus, or a model ID', note: 'Passed as --model; empty uses your Claude Code default.', supported: true },
     async detect(env) {
       return detectAgent('claude', env, platform);
@@ -114,9 +170,12 @@ export function claudeAdapter(options: { platform?: NodeJS.Platform } = {}): Age
       }
       if (input.model !== undefined) args.push(`--model=${input.model}`);
       refuseUnsafeBatch('claude', 'Claude Code', input.install, args, platform);
-      writeFileSync(settingsFile, `${JSON.stringify(claudeSettings(input.notifyCommand, platform), null, 2)}\n`, { mode: 0o600 });
+      const script = statusLineScript(input.notifyCommand);
+      const statusLine = script === undefined ? undefined : { script, cacheFile: path.join(input.sessionDir, 'statusline-last.json'), ...(input.env !== undefined && { own: readUserStatusLine(input.env) }) };
+      writeFileSync(settingsFile, `${JSON.stringify(claudeSettings(input.notifyCommand, platform, statusLine), null, 2)}\n`, { mode: 0o600 });
       return { argv: [input.install.executable, ...args], env: {} };
     },
     parseHook: parseClaudeHook,
+    account: claudeAccount,
   };
 }

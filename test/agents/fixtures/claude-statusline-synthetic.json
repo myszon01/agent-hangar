@@ -1,0 +1,19 @@
+{
+  "_note": "SYNTHETIC: written from the fields documented at code.claude.com/docs/en/statusline, not captured from a real session. Values are made up; tests replace each resets_at with a time relative to now.",
+  "payload": {
+    "hook_event_name": "Status",
+    "session_id": "00000000-0000-4000-8000-000000000000",
+    "transcript_path": "/home/someone/.claude/projects/example/00000000-0000-4000-8000-000000000000.jsonl",
+    "cwd": "/home/someone/project",
+    "model": { "id": "example-model", "display_name": "Example" },
+    "workspace": { "current_dir": "/home/someone/project", "project_dir": "/home/someone/project" },
+    "version": "2.1.358",
+    "output_style": { "name": "default" },
+    "cost": { "total_cost_usd": 0.4213, "total_duration_ms": 45000, "total_api_duration_ms": 2300, "total_lines_added": 156, "total_lines_removed": 23 },
+    "context_window": { "total_input_tokens": 15234, "total_output_tokens": 4521, "context_window_size": 200000, "used_percentage": 10 },
+    "rate_limits": {
+      "five_hour": { "used_percentage": 92.4, "resets_at": 0 },
+      "seven_day": { "used_percentage": 41.2, "resets_at": 0 }
+    }
+  }
+}

@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  accountKey,
+  codexRateLimitsFromTail,
+  parseClaudeStatusline,
+  parseUsagePrefsPatch,
+  routerHost,
+  sanitizeUsageFile,
+  usageCard,
+  windowsToWarn,
+  DEFAULT_USAGE_PREFS,
+  type AccountProvider,
+  type AccountRef,
+} from '../../src/protocol/usage.ts';
+
+const NOW = Date.UTC(2027, 0, 1, 12, 0, 0);
+const inH = (h: number) => Math.floor((NOW + h * 3600_000) / 1000);
+const acct = (agent: AccountRef['agent'], provider: AccountProvider = { kind: 'plan' }): AccountRef => ({ key: accountKey(agent, '/home/u/.x', provider), agent, configDir: '/home/u/.x', defaultDir: true, provider });
+
+describe('Claude Code status line input', () => {
+  it('reads the two plan windows and the estimate, nothing else', () => {
+    const parsed = parseClaudeStatusline({
+      session_id: 'x', transcript_path: '/secret/path', cost: { total_cost_usd: 0.42, total_lines_added: 3 },
+      rate_limits: { five_hour: { used_percentage: 92.345, resets_at: inH(2) }, seven_day: { used_percentage: 40, resets_at: inH(100) } },
+    }, NOW);
+    assert.deepEqual(parsed, {
+      costUsd: 0.42,
+      usage: { windows: [{ key: 'five_hour', usedPercent: 92.3, resetsAtMs: inH(2) * 1000 }, { key: 'seven_day', usedPercent: 40, resetsAtMs: inH(100) * 1000 }] },
+    });
+    assert.ok(!JSON.stringify(parsed).includes('secret'));
+  });
+
+  it('drops a window past its reset, or with an implausible one, and clamps the percentage', () => {
+    const parsed = parseClaudeStatusline({ rate_limits: {
+      five_hour: { used_percentage: 50, resets_at: inH(-1) },
+      seven_day: { used_percentage: 20, resets_at: inH(24 * 90) },
+      spend_limit: { used_percentage: 1e9, resets_at: inH(5), used_usd: 'x', limit_usd: 100, period: 'monthly' },
+    } }, NOW);
+    assert.deepEqual(parsed.usage?.windows, [{ key: 'spend_limit', usedPercent: 1000, resetsAtMs: inH(5) * 1000, limitMicroUsd: 100_000_000, period: 'monthly' }]);
+    assert.deepEqual(parseClaudeStatusline({ rate_limits: { five_hour: { used_percentage: -1, resets_at: inH(1) } }, cost: { total_cost_usd: -5 } }, NOW), { usage: { windows: [] } });
+    assert.deepEqual(parseClaudeStatusline('nope', NOW), {});
+  });
+});
+
+describe('Codex session log tail', () => {
+  const tokenCount = (limits: unknown) => JSON.stringify({ timestamp: 't', type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 9 } }, rate_limits: limits } });
+  const limits = (used: number) => ({ limit_id: 'codex', primary: { used_percent: used, window_minutes: 300, resets_at: inH(3) }, secondary: { used_percent: 10, window_minutes: 10_080, resets_at: inH(120) }, credits: { balance: '12' }, plan_type: 'plus' });
+
+  it('keeps only the newest rate_limits numbers: every other line, and every other field, is dropped', () => {
+    const SECRET = 'MY-PRIVATE-PROMPT-7f3a';
+    const lines = [
+      '{"cut line',
+      JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `${SECRET} "token_count" "rate_limits"` }] } }),
+      tokenCount(limits(30)),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: `${SECRET} {"type":"token_count","rate_limits":{}}` } }),
+      tokenCount(limits(91.27)),
+      JSON.stringify({ type: 'response_item', payload: { type: 'function_call', arguments: SECRET } }),
+    ];
+    const report = codexRateLimitsFromTail(lines.join('\n'), true, NOW);
+    assert.deepEqual(report, { plan: 'plus', windows: [
+      { key: 'primary', usedPercent: 91.3, resetsAtMs: inH(3) * 1000, windowMinutes: 300 },
+      { key: 'secondary', usedPercent: 10, resetsAtMs: inH(120) * 1000, windowMinutes: 10_080 },
+    ] });
+    assert.ok(!JSON.stringify(report).includes(SECRET));
+    assert.ok(!JSON.stringify(report).includes('credits'));
+  });
+
+  it('a token count without rate_limits is an API-key sign-in; no token count at all is nothing', () => {
+    assert.deepEqual(codexRateLimitsFromTail(tokenCount(null), false, NOW), { windows: [], apiKey: true });
+    assert.equal(codexRateLimitsFromTail('{"type":"response_item"}\n', false, NOW), undefined);
+    // A cut first line is never parsed, even if it looks complete.
+    assert.equal(codexRateLimitsFromTail(tokenCount(limits(50)), true, NOW), undefined);
+  });
+});
+
+describe('routers: only the host', () => {
+  it('never keeps a path, a query or credentials', () => {
+    assert.equal(routerHost('https://user:sk-abc@Gateway.Example.com:8443/v1/key=sk-123?token=x'), 'gateway.example.com');
+    assert.equal(routerHost('ftp://example.com'), undefined);
+    assert.equal(routerHost('not a url'), undefined);
+  });
+});
+
+describe('usage cards', () => {
+  const card = (account: AccountRef, report?: Parameters<typeof usageCard>[1]['report'], prefs = DEFAULT_USAGE_PREFS) => usageCard(account, { report, asOfMs: report === undefined ? null : NOW - 60_000, prefs, now: NOW });
+
+  it('says why there is nothing to show, per case', () => {
+    assert.equal(card(acct('claude')).state, 'no_data');
+    assert.match(card(acct('claude')).note, /^No data yet/);
+    assert.equal(card(acct('claude', { kind: 'cloud', cloud: 'Bedrock' })).note, 'Bedrock: no plan window, see your AWS console.');
+    assert.equal(card(acct('claude', { kind: 'router', host: 'gw.example' })).note, 'Via router gw.example: usage and limits are in your router.');
+    assert.equal(card(acct('opencode')).note, 'Not reported by OpenCode.');
+    assert.equal(card(acct('pi')).note, 'Not reported by pi.');
+    assert.equal(card(acct('codex'), { windows: [{ key: 'primary', usedPercent: 50, resetsAtMs: null }] }).state, 'off');
+    const on = { ...DEFAULT_USAGE_PREFS, codexPlanLimits: true };
+    assert.equal(card(acct('codex'), { windows: [], apiKey: true }, on).note, 'No plan window (API key): Codex answered without reporting one.');
+    assert.match(card(acct('codex'), { windows: [], untestedVersion: '0.200.1' }, on).note, /tested with, not 0\.200\.1/);
+  });
+
+  it('marks a window near the limit in words, drops one past its reset, and a router shows only the gateway spend limit', () => {
+    const c = card(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 90, resetsAtMs: NOW + 3600_000 }, { key: 'seven_day', usedPercent: 50, resetsAtMs: NOW - 1 }] });
+    assert.equal(c.state, 'windows');
+    assert.deepEqual(c.windows.map((w) => [w.key, w.near]), [['five_hour', true]]);
+    const r = card(acct('claude', { kind: 'router', host: 'gw.example' }), { windows: [{ key: 'five_hour', usedPercent: 99, resetsAtMs: null }, { key: 'spend_limit', usedPercent: 20, resetsAtMs: null }] });
+    assert.deepEqual(r.windows.map((w) => w.label), ['Spend limit set by your gateway']);
+  });
+});
+
+describe('warning guard', () => {
+  it('once per window and reset period; none for a cloud account; only the spend limit behind a router', () => {
+    const report = { windows: [{ key: 'five_hour' as const, usedPercent: 91, resetsAtMs: NOW + 3600_000 }, { key: 'seven_day' as const, usedPercent: 89.9, resetsAtMs: NOW + 86_400_000 }] };
+    const first = windowsToWarn(acct('claude'), report, 90, new Set());
+    assert.deepEqual(first.map((w) => w.window.key), ['five_hour']);
+    // The same period reported a few seconds differently: no second warning.
+    const again = { windows: [{ ...report.windows[0]!, resetsAtMs: NOW + 3600_000 + 4000 }] };
+    assert.deepEqual(windowsToWarn(acct('claude'), again, 90, new Set(first.map((w) => w.key))), []);
+    // The next period warns again.
+    assert.equal(windowsToWarn(acct('claude'), { windows: [{ ...report.windows[0]!, resetsAtMs: NOW + 6 * 3600_000 }] }, 90, new Set(first.map((w) => w.key))).length, 1);
+    assert.deepEqual(windowsToWarn(acct('claude', { kind: 'cloud', cloud: 'Vertex AI' }), report, 50, new Set()), []);
+    assert.deepEqual(windowsToWarn(acct('claude', { kind: 'router', host: 'gw' }), report, 50, new Set()), []);
+  });
+});
+
+describe('prefs and the stored file', () => {
+  it('a prefs patch takes only known keys with valid values', () => {
+    assert.deepEqual(parseUsagePrefsPatch({ codexPlanLimits: true }), { codexPlanLimits: true });
+    assert.deepEqual(parseUsagePrefsPatch({ warnPercent: 80 }), { warnPercent: 80 });
+    assert.equal(parseUsagePrefsPatch({ warnPercent: 20 }), undefined);
+    assert.equal(parseUsagePrefsPatch({ codexPlanLimits: 'yes' }), undefined);
+    assert.equal(parseUsagePrefsPatch({ other: 1 }), undefined);
+    assert.equal(parseUsagePrefsPatch({}), undefined);
+  });
+
+  it('usage.json read back: broken parts dropped, values clamped, keys recomputed', () => {
+    const file = sanitizeUsageFile({ prefs: { codexPlanLimits: true, warnPercent: 7 }, accounts: [
+      { account: { key: 'forged', agent: 'claude', configDir: '/c', defaultDir: false, provider: { kind: 'router', host: 'gw.example' } }, report: { windows: [{ key: 'five_hour', usedPercent: 5000, resetsAtMs: 1 }, { key: 'bogus' }] }, warned: ['five_hour@123', 'x'.repeat(99)] },
+      { account: { agent: 'codex', configDir: '/d', defaultDir: true, provider: { kind: 'router', host: 'https://x/y' } } },
+      'junk',
+    ] });
+    assert.deepEqual(file.prefs, { codexPlanLimits: true, warnPercent: 90 });
+    assert.equal(file.accounts.length, 1);
+    assert.equal(file.accounts[0]!.account.key, accountKey('claude', '/c', { kind: 'router', host: 'gw.example' }));
+    assert.deepEqual(file.accounts[0]!.report, { windows: [{ key: 'five_hour', usedPercent: 1000, resetsAtMs: 1 }] });
+    assert.deepEqual(file.accounts[0]!.warned, ['five_hour@123']);
+  });
+});

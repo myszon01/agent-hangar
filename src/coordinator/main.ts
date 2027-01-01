@@ -24,6 +24,7 @@ import { DISCOVERY_SCHEMA_VERSION, HTTP_API_VERSION, HTTP_CAPABILITIES } from '.
 import { resolveSettings, type Settings, type SettingsLayer } from '../protocol/settings.ts';
 import { STORAGE_LIMITS, loadSettingsFile } from '../protocol/storage.ts';
 import { CredentialStore, HookTokens, LaunchCodes } from './auth.ts';
+import { UsageManager } from './usage.ts';
 import { InboxManager } from './inbox.ts';
 import { removeDiscovery, writeDiscovery } from './discovery.ts';
 import { EventLog } from './events.ts';
@@ -75,6 +76,7 @@ export interface RunningCoordinator {
   port: number;
   settings: Settings;
   sessions: SessionManager;
+  usage: UsageManager;
   hosts: HostLink;
   /** Resolves when `agent-hangar stop` asked this coordinator to stop. */
   stopRequested: Promise<{ logout: boolean }>;
@@ -147,6 +149,8 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
   inbox.load();
   const hookTokens = new HookTokens(path.join(paths.state, 'tokens', 'hooks.json'));
   hookTokens.load();
+  const usage = new UsageManager({ state: paths.state, events, log, warn: (id, signal) => inbox.apply(id, [signal]) });
+  usage.load();
   // Known once the server listens; agents launched after that get it in AGENT_HANGAR_URL.
   const hook: { url?: string } = {};
   const sessions = new SessionManager({
@@ -154,6 +158,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
     events,
     hosts,
     inbox,
+    usage,
     hookTokens,
     hookUrl: () => hook.url,
     ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),
@@ -169,6 +174,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
   const server = new CoordinatorServer({
     sessions,
     inbox,
+    usage,
     hookTokens,
     onStop: (value) => requestStop(value),
     version: options.version,
@@ -187,6 +193,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
       sidebar: sessions.sidebar(),
       inbox: inbox.inbox(),
       review: inbox.review(),
+      usage: usage.view(),
       unknownSessions: sessions.unknownSessions.length,
       // Files that could not be restored, so the dashboard can say "sessions could not be restored; see <backup>".
       warnings: sessions.warnings.map((w) => ({ ...w })),
@@ -239,6 +246,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
     port,
     settings,
     sessions,
+    usage,
     hosts,
     stopRequested,
     async close() {
@@ -249,6 +257,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
       hosts.close();
       await sessions.flush();
       await inbox.flush();
+      await usage.flushed();
       await hookTokens.flush();
       await credentials.flush();
       removeDiscovery(paths, instanceId);

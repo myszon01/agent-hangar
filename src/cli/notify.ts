@@ -143,7 +143,7 @@ export function parsePayload(text: string): unknown {
 }
 
 /** Reads stdin up to the payload limit, for at most `ms`; a terminal or a closed stdin gives ''. */
-function readStdin(stdin: NodeJS.ReadStream, ms: number): Promise<string> {
+export function readStdin(stdin: NodeJS.ReadStream, ms: number): Promise<string> {
   if (stdin.isTTY === true) return Promise.resolve('');
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
@@ -191,14 +191,27 @@ export async function runNotify(argv: readonly string[], io: NotifyIo): Promise<
       return 0;
     }
     const text = argv.length > 1 ? argv[argv.length - 1]! : await readStdin(io.stdin, NOTIFY_LIMITS.stdinMs);
-    const body = encodeHookIngress(event.agent, event.event, parsePayload(text));
-    const signal = AbortSignal.timeout(Math.max(50, NOTIFY_LIMITS.totalMs - (Date.now() - started)));
+    await sendHook(target, encodeHookIngress(event.agent, event.event, parsePayload(text)), NOTIFY_LIMITS.totalMs - (Date.now() - started), io.debug);
+  } catch (error) {
+    io.debug(`notify: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return 0;
+}
+
+/**
+ * Sends one hook body to the first listener that proves it is this session's coordinator, within `budgetMs`.
+ * True if a coordinator took it. Never throws.
+ */
+export async function sendHook(target: NotifyTarget, body: string, budgetMs: number, debug: (line: string) => void): Promise<boolean> {
+  const started = Date.now();
+  try {
+    const signal = AbortSignal.timeout(Math.max(50, budgetMs));
     for (const [index, origin] of target.origins.entries()) {
       // Each candidate gets its share of what is left for its challenge, so one that stalls can't use it all.
-      const share = Math.max(50, Math.floor((NOTIFY_LIMITS.totalMs - (Date.now() - started)) / (target.origins.length - index)));
+      const share = Math.max(50, Math.floor((budgetMs - (Date.now() - started)) / (target.origins.length - index)));
       const proven = await verify(origin, target, AbortSignal.any([signal, AbortSignal.timeout(share)])).catch(() => false);
       if (!proven) {
-        io.debug(`notify: ${origin} is not this session's coordinator; nothing sent`);
+        debug(`notify: ${origin} is not this session's coordinator; nothing sent`);
         continue;
       }
       const res = await fetch(`${origin}/api/hooks/${target.sessionId}`, {
@@ -208,14 +221,14 @@ export async function runNotify(argv: readonly string[], io: NotifyIo): Promise<
         redirect: 'error',
         signal,
       });
-      if (!res.ok) io.debug(`notify: the coordinator answered ${res.status}`);
+      if (!res.ok) debug(`notify: the coordinator answered ${res.status}`);
       await res.body?.cancel();
-      return 0;
+      return res.ok;
     }
   } catch (error) {
-    io.debug(`notify: ${error instanceof Error ? error.message : String(error)}`);
+    debug(`notify: ${error instanceof Error ? error.message : String(error)}`);
   }
-  return 0;
+  return false;
 }
 
 function isMain(): boolean {

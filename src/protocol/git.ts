@@ -83,7 +83,9 @@ export function gitCheckText(check: GitCheck): string {
       if (check.changed > 0) parts.push(`${check.changed}${plus} changed file${check.changed === 1 && !check.more ? '' : 's'}`);
       if (check.untracked > 0) parts.push(`${check.untracked}${check.changed > 0 ? '' : plus} untracked file${check.untracked === 1 && !check.more ? '' : 's'}`);
       if (parts.length === 0) parts.push('changes');
-      return `Git: ${parts.join(' and ')} not committed yet. The agent will work on top of them.`;
+      // "1 untracked file is" / "3 changed files and 1 untracked file are": the verb agrees with the whole.
+      const one = parts.length === 1 && !check.more && check.changed + check.untracked === 1;
+      return `Git: ${parts.join(' and ')} ${one ? 'is' : 'are'} not committed yet. The agent will work on top of ${one ? 'it' : 'them'}.`;
     }
     case 'not_repo':
       return 'Not a git repository: nothing to check.';

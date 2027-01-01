@@ -10,7 +10,7 @@
 // OpenCode's plugin from OPENCODE_CONFIG / OPENCODE_CONFIG_CONTENT, pi's --extension. Words typed in its
 // terminal: `prompt`, `permission`, `allow` (OpenCode: the permission was answered), `idle`, `question`,
 // `answer` (pi: the question was answered), `stop` (the turn ends; OpenCode and pi add $0.0125 of reported
-// spend each turn), `spend N` (Claude mode: reports $N as this run's spend), `error`, `size`, `fullscreen`, `flood N`, `quit`.
+// spend each turn), `spend N` (Claude mode: reports $N as this run's spend), `usage N` (Claude mode: a status line report, 5-hour window at N%), `error`, `size`, `fullscreen`, `flood N`, `quit`.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -73,6 +73,8 @@ process.stdin.on('data', (data) => {
     else if (word === 'prompt' || word === 'stop') notify(word, {});
     // A spend report of this run's total (the fake adapter reads it as OpenCode and pi report theirs).
     else if (/^spend \d+(\.\d+)?$/.test(word)) notify('spend', { spendUsd: Number(word.slice(6)) });
+    // A status line report as Claude Code's wrapper sends it: the 5-hour window at N%, resetting in 2 h.
+    else if (/^usage \d+(\.\d+)?$/.test(word)) notify('statusline', { rate_limits: { five_hour: { used_percentage: Number(word.slice(6)), resets_at: Math.floor(Date.now() / 1000) + 7200 } } });
     // Ignores the polite signals, so only the host's SIGKILL (seconds later) ends it.
     else if (word === 'stubborn') {
       process.on('SIGHUP', () => {});

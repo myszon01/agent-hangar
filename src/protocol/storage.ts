@@ -18,6 +18,7 @@ import {
   type SessionRecord,
 } from './session.ts';
 import { utf8ByteLength } from './terminal.ts';
+import { sanitizeAccountRef } from './usage.ts';
 
 export const STORAGE_LIMITS = {
   /** Files above this are refused on read. */
@@ -103,6 +104,9 @@ export function sanitizeSessionRecord(raw: unknown): SessionRecord | undefined {
   if (raw.hidden === true) record.hidden = true;
   if (raw.startupQueriesPending === true) record.startupQueriesPending = true;
   if (isModelName(raw.model)) record.model = raw.model;
+  const account = sanitizeAccountRef(raw.account, record.kind);
+  if (account !== undefined) record.account = account;
+  if (typeof raw.agentVersion === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(raw.agentVersion)) record.agentVersion = raw.agentVersion;
   const micro = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
   if (isRecord(raw.spend) && micro(raw.spend.microUsd) && micro(raw.spend.earlierRunsMicroUsd) && raw.spend.earlierRunsMicroUsd <= raw.spend.microUsd) {
     record.spend = { microUsd: raw.spend.microUsd, earlierRunsMicroUsd: raw.spend.earlierRunsMicroUsd };
