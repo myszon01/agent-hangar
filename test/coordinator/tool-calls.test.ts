@@ -244,6 +244,19 @@ describe('riskRequest (paths resolved on disk)', () => {
     }
   });
 
+  it("treats a path through a file as no path, also where lstat says ENOENT there (Windows)", async () => {
+    const original = fsp.lstat.bind(fsp);
+    const lstat = mock.method(fsp, 'lstat', async (p: string) => {
+      if (p === path.join(repo, 'a', 'x')) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return original(p);
+    });
+    try {
+      assert.equal(await tier({ tool: 'Write', path: 'a/x' }), 'unknown');
+    } finally {
+      lstat.mock.restore();
+    }
+  });
+
   it('accepts the folder named through a link to it (the folder itself is not resolved)', async () => {
     if (!symlinked) return;
     const alias = path.join(root, 'alias');

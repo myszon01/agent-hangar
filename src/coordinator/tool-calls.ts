@@ -215,6 +215,8 @@ class Walk {
         if (p.isAbsolute(target) || /^[A-Za-z]:/.test(target)) return undefined;
         queue = [...this.#split(target), ...queue];
       } else if (entry.kind === 'found') {
+        // A file with more path after it: no such path (Windows says ENOENT there, not ENOTDIR).
+        if (!entry.dir && queue.length > 0) return undefined;
         current.push(name);
       } else return undefined;
     }
@@ -236,7 +238,7 @@ class Walk {
     this.#left--;
     try {
       const stat = await fsp.lstat(full);
-      if (!stat.isSymbolicLink()) return { kind: 'found' };
+      if (!stat.isSymbolicLink()) return { kind: 'found', dir: stat.isDirectory() };
       if (this.#stopped || this.#left <= 0) return { kind: 'unsettled' };
       this.#left--;
       return { kind: 'link', target: await fsp.readlink(full) };
@@ -246,7 +248,7 @@ class Walk {
   }
 }
 
-type Entry = { kind: 'found' } | { kind: 'missing' } | { kind: 'unsettled' } | { kind: 'link'; target: string };
+type Entry = { kind: 'found'; dir: boolean } | { kind: 'missing' } | { kind: 'unsettled' } | { kind: 'link'; target: string };
 
 /** A UNC, device or network-mount path: never looked up (it could reach another machine, or block). */
 export function isRemoteLooking(value: string, platform: NodeJS.Platform): boolean {
