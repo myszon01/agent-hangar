@@ -1313,7 +1313,7 @@ endpoint, stores no provider credentials, and shows a plan only if the agent rep
 |---|---|---|
 | Claude Code (Pro, Max, Ultra) | the status line's `rate_limits.five_hour` and `.seven_day` (below) | "No data yet: it arrives once a session of this account has had an answer." |
 | Claude Code on Bedrock, Vertex AI or Foundry | none: from the launch environment (`CLAUDE_CODE_USE_BEDROCK=1`, `_VERTEX`, `_FOUNDRY`), never from credential files | "Bedrock: no plan window, see your AWS console" (Google Cloud console, Azure portal) |
-| Claude Code via a router (`ANTHROPIC_BASE_URL` other than `https://api.anthropic.com`, which is direct, with or without `/` or `/v1`) | only a gateway's `rate_limits.spend_limit`, labelled "Spend limit set by your gateway" | "Via router <host>: usage and limits are in your router." Only the host is kept, never the URL's path, query or credentials |
+| Claude Code via a router (`ANTHROPIC_BASE_URL` other than `https://api.anthropic.com`, which is direct, with or without `/` or `/v1`) | only a gateway's `rate_limits.spend_limit`, labelled "Spend limit set by your gateway" | Titled "Claude Code · Via router: <host>", noting "Via router <host>: usage and limits are in your router." Only the host is kept, never the URL's path, query or credentials |
 | Codex with a ChatGPT plan | its session log, opt-in (below) | "Not reported by Codex", with the switch |
 | Codex with an API key | a `token_count` without `rate_limits` | "No plan window (API key)" |
 | OpenCode, pi | none (their cost still feeds the spend cap, [6.12](#612-spend-as-reported-by-the-agent)) | "Not reported by OpenCode." / "Not reported by pi." |

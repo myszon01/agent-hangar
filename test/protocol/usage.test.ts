@@ -89,6 +89,7 @@ describe('usage cards', () => {
     assert.equal(card(acct('claude')).state, 'no_data');
     assert.match(card(acct('claude')).note, /^No data yet/);
     assert.equal(card(acct('claude', { kind: 'cloud', cloud: 'Bedrock' })).note, 'Bedrock: no plan window, see your AWS console.');
+    assert.equal(card(acct('claude', { kind: 'router', host: 'gw.example' })).title, 'Claude Code · Via router: gw.example');
     assert.equal(card(acct('claude', { kind: 'router', host: 'gw.example' })).note, 'Via router gw.example: usage and limits are in your router.');
     assert.equal(card(acct('opencode')).note, 'Not reported by OpenCode.');
     assert.equal(card(acct('pi')).note, 'Not reported by pi.');

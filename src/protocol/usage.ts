@@ -314,7 +314,7 @@ export function usageCard(account: AccountRef, input: { report: UsageReport | un
   if (p.kind === 'router') {
     // Only a gateway's own spend limit is worth showing; usage and limits are the router's.
     const spend = windows.filter((w) => w.key === 'spend_limit');
-    return { ...base, title: `${agent} via router ${p.host}`, state: spend.length > 0 ? 'windows' : 'router', note: `Via router ${p.host}: usage and limits are in your router.`, windows: spend, asOfMs: spend.length > 0 ? input.asOfMs : null };
+    return { ...base, title: `${agent} · Via router: ${p.host}`, state: spend.length > 0 ? 'windows' : 'router', note: `Via router ${p.host}: usage and limits are in your router.`, windows: spend, asOfMs: spend.length > 0 ? input.asOfMs : null };
   }
   if (account.agent === 'opencode' || account.agent === 'pi') {
     return { ...base, state: 'not_reported', note: `Not reported by ${agent}.`, asOfMs: null };

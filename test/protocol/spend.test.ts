@@ -10,6 +10,9 @@ describe('spend figures', () => {
     assert.equal(formatUsd(25_000), '$0.025');
     assert.equal(formatUsd(20_000), '$0.02');
     assert.equal(formatUsd(999_400), '$0.999');
+    // Claude Code's estimate uses the same figure: a whole cent with 2 decimals, otherwise 3 below $1.
+    assert.equal(formatUsd(421_000), '$0.421');
+    assert.equal(formatUsd(420_000), '$0.42');
     assert.equal(formatUsd(999_600), '$1.00');
     assert.equal(formatUsd(1_254_000), '$1.25');
     assert.equal(formatUsd(2_500_000_000), '$2500.00');

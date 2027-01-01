@@ -799,6 +799,19 @@ describe('dashboard (browser)', () => {
       await eventually(() => coordinator.usage.prefs.codexPlanLimits);
       await codexSwitch.uncheck();
       await eventually(() => !coordinator.usage.prefs.codexPlanLimits);
+      // The threshold: out of range says so and keeps the saved value; in range saves.
+      const threshold = page.locator('.usage-threshold input');
+      for (const bad of ['49', '101']) {
+        await threshold.fill(bad);
+        await threshold.blur();
+        await page.getByText('Warn at: a whole number from 50 to 100. Still warning at 90%.').waitFor();
+        assert.equal(await threshold.inputValue(), bad, 'not put back silently');
+        assert.equal(await threshold.getAttribute('aria-invalid'), 'true');
+        assert.equal(coordinator.usage.prefs.warnPercent, 90);
+      }
+      await threshold.fill('90');
+      await threshold.blur();
+      await page.locator('#usage-threshold-help').filter({ hasText: /^A whole number from 50 to 100\.$/ }).waitFor();
       // The panel collapses to one line.
       await page.getByRole('button', { name: 'Account usage' }).click();
       await page.locator('.usage-summary').filter({ hasText: 'Claude Code: 5-hour 93% near limit' }).waitFor();
