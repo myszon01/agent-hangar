@@ -75,37 +75,45 @@ export class UsageManager {
 
   /** A session was launched with this account: it gets a card ("no data yet" until it reports). */
   register(account: AccountRef): void {
-    if (this.#accounts.has(account.key)) return;
+    const known = this.#accounts.get(account.key);
+    if (known !== undefined) {
+      known.usedMs = this.#now();
+      this.#save();
+      this.#publish();
+      return;
+    }
     // The oldest account without a report makes room first, then the oldest.
     if (this.#accounts.size >= USAGE_FILE_LIMITS.maxAccounts) {
       const victim = [...this.#accounts.values()].find((a) => a.report === undefined) ?? [...this.#accounts.values()][0]!;
       this.#accounts.delete(victim.account.key);
     }
-    this.#accounts.set(account.key, { account, warned: [] });
+    this.#accounts.set(account.key, { account, warned: [], usedMs: this.#now() });
     this.#save();
     this.#publish();
   }
 
-  /** A report from a session of `account`: kept, shown, and warned about once per window and reset. */
+  /** A report from a session of `account`: kept, shown, and warned about once per window and period. */
   report(account: AccountRef, report: UsageReport, sessionId: string): void {
     this.register(account);
     const stored = this.#accounts.get(account.key)!;
     stored.report = report;
     stored.asOfMs = this.#now();
-    const warned = new Set(stored.warned);
-    for (const { window, key } of windowsToWarn(account, report, this.#prefs.warnPercent, warned)) {
-      stored.warned.push(key);
+    stored.usedMs = stored.asOfMs;
+    const { warn, warned } = windowsToWarn(account, report, this.#prefs.warnPercent, stored.warned);
+    stored.warned = warned.slice(-USAGE_FILE_LIMITS.maxWarned);
+    for (const window of warn) {
       this.#log(`usage: ${AGENT_LABEL[account.agent]} ${window.key} at ${window.usedPercent}%`);
       this.#warn(sessionId, { type: 'usage-warning', title: warningTitle(AGENT_LABEL[account.agent], window), text: WARNING_TEXT });
     }
-    stored.warned = stored.warned.slice(-USAGE_FILE_LIMITS.maxWarned);
     this.#save();
     this.#publish();
   }
 
   view(): UsageView {
     const now = this.#now();
-    const cards = [...this.#accounts.values()].map((a) => usageCard(a.account, { report: a.report, asOfMs: a.asOfMs ?? null, prefs: this.#prefs, now }));
+    // A sign-in no session has used for a week has no card; it comes back with the next launch that uses it.
+    const recent = [...this.#accounts.values()].filter((a) => now - (a.usedMs ?? a.asOfMs ?? now) < USAGE_FILE_LIMITS.unusedCardMs);
+    const cards = recent.map((a) => usageCard(a.account, { report: a.report, asOfMs: a.asOfMs ?? null, prefs: this.#prefs, now }));
     return { cards, prefs: this.prefs };
   }
 

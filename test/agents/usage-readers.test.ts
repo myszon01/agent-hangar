@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { claudeAccount } from '../../src/agents/claude.ts';
-import { CODEX_LOG_LIMITS, findCodexLog, readCodexUsage } from '../../src/agents/codex.ts';
+import { CODEX_LOG_LIMITS, findCodexLog, findCodexLogEntry, readCodexLogTail, readCodexUsage } from '../../src/agents/codex.ts';
 
 const home = mkdtempSync(path.join(os.tmpdir(), 'hangar-codex-home-'));
 after(() => rmSync(home, { recursive: true, force: true }));
@@ -47,6 +48,33 @@ describe("Codex plan limits from its session log", () => {
   });
 });
 
+describe('the Codex log reader against a swapped file', { skip: process.platform === 'win32' && 'FIFOs and O_NOFOLLOW' }, () => {
+  it('reads nothing, at once, when the log is swapped for a FIFO, a symlink or another file after it was found', () => {
+    const thread = '0199a0b1-c2d3-7e4f-8a9b-bbbbbbbbbbbb';
+    const file = log(0, thread, [tokenCount(50)]);
+    const entry = findCodexLogEntry(home, thread, now)!;
+    assert.ok(readCodexLogTail(entry)?.text.includes('token_count'));
+    const aside = `${file}.aside`;
+    renameSync(file, aside);
+    // A FIFO with no writer: opening it blocking would freeze the coordinator.
+    execFileSync('mkfifo', [file]);
+    const started = Date.now();
+    assert.equal(readCodexLogTail(entry), undefined);
+    assert.ok(Date.now() - started < 1000);
+    rmSync(file);
+    symlinkSync(aside, file);
+    assert.ok(lstatSync(file).isSymbolicLink());
+    assert.equal(readCodexLogTail(entry), undefined, 'a symlink is not followed');
+    rmSync(file);
+    writeFileSync(file, `${tokenCount(99)}\n`);
+    assert.equal(readCodexLogTail(entry), undefined, 'not the file that was found');
+    // A FIFO found by the search itself is never a candidate.
+    rmSync(file);
+    execFileSync('mkfifo', [file]);
+    assert.equal(findCodexLog(home, thread, now), undefined);
+  });
+});
+
 describe('Claude Code account from the launch environment', () => {
   it('a cloud provider or a router comes from the variables Claude Code reads, a router as its host alone', () => {
     assert.deepEqual(claudeAccount({ CLAUDE_CONFIG_DIR: '/c', CLAUDE_CODE_USE_BEDROCK: '1' }), { configDir: '/c', defaultDir: false, provider: { kind: 'cloud', cloud: 'Bedrock' } });
@@ -54,6 +82,9 @@ describe('Claude Code account from the launch environment', () => {
     assert.deepEqual(claudeAccount({ CLAUDE_CODE_USE_FOUNDRY: '1' }).provider, { kind: 'cloud', cloud: 'Foundry' });
     assert.deepEqual(claudeAccount({ ANTHROPIC_BASE_URL: 'https://key:sk-xyz@llm.corp.example/v1?k=1' }).provider, { kind: 'router', host: 'llm.corp.example' });
     assert.deepEqual(claudeAccount({ CLAUDE_CODE_USE_BEDROCK: '0' }).provider, { kind: 'plan' });
+    // Anthropic's own API is a direct connection, however it is written.
+    for (const url of ['https://api.anthropic.com', 'https://api.anthropic.com/', 'https://api.anthropic.com/v1', 'https://API.anthropic.com:443/v1/']) assert.deepEqual(claudeAccount({ ANTHROPIC_BASE_URL: url }).provider, { kind: 'plan' }, url);
+    for (const url of ['http://api.anthropic.com', 'https://api.anthropic.com.evil.example', 'https://api.anthropic.com:8443']) assert.equal(claudeAccount({ ANTHROPIC_BASE_URL: url }).provider.kind, 'router', url);
     assert.equal(claudeAccount({}).defaultDir, true);
   });
 });

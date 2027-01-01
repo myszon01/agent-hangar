@@ -483,12 +483,13 @@ export class SessionManager {
     record.account = { key: accountKey(record.kind, signIn.configDir, signIn.provider), agent: record.kind, ...signIn };
     if (adapter.version !== undefined) {
       // Off the launch path: it may run the agent's --version (at most 2 s).
+      // On this record itself: a new session's record is registered only after the spawn, so looking it up here
+      // found nothing and the version was never kept (client A, 8c).
       setImmediate(() => {
-        const version = adapter.version?.(install);
-        const current = this.#records.get(record.id);
-        if (version === undefined || current === undefined || current.agentVersion === version) return;
-        current.agentVersion = version;
-        this.#persistSessions();
+        const version = adapter.version?.(install, this.#env());
+        if (version === undefined || record.agentVersion === version) return;
+        record.agentVersion = version;
+        if (this.#records.get(record.id) === record) this.#persistSessions();
       });
     }
     let info: HostSessionInfo;

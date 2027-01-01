@@ -1889,6 +1889,28 @@ describe('sessions: every agent kind, through the real adapters and the stand-in
       await h.close();
     }
   });
+  it("Codex plan limits through the real spawn path: its version is kept, a tested one shows the bars, another says it isn't tested", async () => {
+    for (const [version, expect] of [['0.180.0', 'windows'], ['0.181.2', 'not_reported']] as const) {
+      const codexHome = mkdtempSync(path.join(tmpdir(), 'hangar-codex-home-'));
+      const h = await harness(fresh(), { adapters, agentEnv: { ...agentEnv, CODEX_HOME: codexHome, FAKE_AGENT_VERSION: version } });
+      try {
+        assert.equal((await h.api('PATCH', '/api/usage/prefs', { codexPlanLimits: true })).status, 200);
+        const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'codex', cwd: work }));
+        await eventually(() => h.coordinator.sessions.record(s.id)?.agentVersion === version);
+        const onDisk = JSON.parse(readFileSync(path.join(h.paths.state, 'sessions.json'), 'utf8')) as { sessions: { id: string; agentVersion?: string }[] };
+        assert.equal(onDisk.sessions.find((r) => r.id === s.id)?.agentVersion, version, 'kept in sessions.json');
+        h.coordinator.hosts.current!.client.write(h.coordinator.sessions.record(s.id)!.hostTarget!.hostId, 'stop\r');
+        const card = async () => ((await h.api('GET', '/api/usage')).body['cards'] as { agent: string; state: string; note: string; windows: { key: string; usedPercent: number }[] }[]).find((c) => c.agent === 'codex');
+        await eventually(async () => (await card())?.state === expect || ((await card())?.windows.length ?? 0) > 0);
+        const c = (await card())!;
+        if (expect === 'windows') assert.deepEqual(c.windows.map((w) => [w.key, w.usedPercent]), [['primary', 42]], JSON.stringify(c));
+        else assert.match(c.note, /not 0\.181\.2/, JSON.stringify(c));
+      } finally {
+        await h.close();
+        rmSync(codexHome, { recursive: true, force: true });
+      }
+    }
+  });
   it('pi stopped before its first answer offers no Resume, and says why; after one it does', async () => {
     const h = await harness(fresh(), { adapters, agentEnv });
     try {

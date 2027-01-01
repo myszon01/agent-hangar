@@ -199,6 +199,19 @@ export function sanitizeAccountRef(raw: unknown, agent: AgentKind): AccountRef |
 const HOST_PATTERN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$|^\[[0-9a-f:.]{2,45}\]$/;
 
 /** The host of a router URL, and only the host: never its path, query, user or password, which can carry keys. */
+/**
+ * Whether ANTHROPIC_BASE_URL names Anthropic's own API (https://api.anthropic.com, any path, a trailing slash or
+ * `/v1`), which is a direct connection, not a router: its plan windows still apply.
+ */
+export function isOfficialAnthropicUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'api.anthropic.com' && (parsed.port === '' || parsed.port === '443') && parsed.username === '' && parsed.password === '';
+  } catch {
+    return false;
+  }
+}
+
 export function routerHost(url: string): string | undefined {
   let parsed: URL;
   try {
@@ -339,22 +352,45 @@ export function updatedText(asOfMs: number, now: number): string {
   return `updated ${Math.floor(minutes / 60)} h ago`;
 }
 
+/** A window's length, for telling a new period from the same one reported with a drifting reset time. */
+function windowMs(w: UsageWindow): number {
+  if (w.windowMinutes !== undefined) return w.windowMinutes * 60_000;
+  if (w.key === 'five_hour') return 5 * 3600_000;
+  if (w.key === 'seven_day') return 7 * 86_400_000;
+  return 3600_000;
+}
+
 /**
- * The warning (maintainer decision: a warning only, no pause): once per window and reset period, when a report
- * shows a window at or past the threshold. Returns the windows to warn about and their keys, for the caller to
- * remember. Cloud and router accounts have no plan window and so no warning, except a gateway's spend limit.
+ * The warning (maintainer decision: a warning only, no pause): once per window and period, when a report shows a
+ * window at or past the threshold. `warned` holds `<window>~<reset in minutes>` per window warned about. The same
+ * period is recognised even if its reset time drifts from report to report: a window warns again only once its
+ * reset has moved on by half a window or more (a new period), or after a report below the threshold re-arms it.
+ * Returns the windows to warn about and the new `warned` list. Cloud and router accounts have no plan window and so
+ * no warning, except a gateway's spend limit.
  */
-export function windowsToWarn(account: AccountRef, report: UsageReport, warnPercent: number, warned: ReadonlySet<string>): { window: UsageWindow; key: string }[] {
-  if (account.provider.kind === 'cloud') return [];
-  const out: { window: UsageWindow; key: string }[] = [];
-  for (const w of report.windows) {
-    if (account.provider.kind === 'router' && w.key !== 'spend_limit') continue;
-    if (w.usedPercent < warnPercent) continue;
-    // The reset to 10 minutes: an agent may report it a few seconds apart for the same period.
-    const key = `${w.key}@${w.resetsAtMs === null ? 'none' : Math.round(w.resetsAtMs / 600_000)}`;
-    if (!warned.has(key)) out.push({ window: w, key });
+export function windowsToWarn(account: AccountRef, report: UsageReport, warnPercent: number, warned: readonly string[]): { warn: UsageWindow[]; warned: string[] } {
+  const last = new Map<string, number | null>();
+  for (const entry of warned) {
+    const m = /^([a-z_]{1,20})~(\d{1,16}|none)$/.exec(entry);
+    if (m !== null) last.set(m[1]!, m[2] === 'none' ? null : Number(m[2]) * 60_000);
   }
-  return out;
+  const warn: UsageWindow[] = [];
+  if (account.provider.kind !== 'cloud') {
+    for (const w of report.windows) {
+      if (account.provider.kind === 'router' && w.key !== 'spend_limit') continue;
+      if (w.usedPercent < warnPercent) {
+        last.delete(w.key);
+        continue;
+      }
+      const previous = last.get(w.key);
+      const samePeriod = previous !== undefined && (previous === null || w.resetsAtMs === null ? previous === w.resetsAtMs : Math.abs(w.resetsAtMs - previous) < windowMs(w) / 2);
+      if (!samePeriod) warn.push(w);
+      // Follow the drift, so the period is compared with its latest reset time.
+      last.set(w.key, w.resetsAtMs);
+    }
+  }
+  const next = [...last].map(([key, reset]) => `${key}~${reset === null ? 'none' : Math.round(reset / 60_000)}`);
+  return { warn, warned: next };
 }
 
 export function warningTitle(agentLabel: string, w: UsageWindow): string {
@@ -368,7 +404,9 @@ export interface StoredAccount {
   account: AccountRef;
   report?: UsageReport;
   asOfMs?: number;
-  /** Windows already warned about, as `<window>@<reset>` (windowsToWarn). */
+  /** When a session last launched with it or reported for it. */
+  usedMs?: number;
+  /** Windows already warned about, as `<window>~<reset in minutes>` (windowsToWarn). */
   warned: string[];
 }
 
@@ -377,7 +415,8 @@ export interface UsageFile {
   accounts: StoredAccount[];
 }
 
-export const USAGE_FILE_LIMITS = { maxAccounts: 50, maxWarned: 20 } as const;
+/** `unusedCardMs`: a sign-in no session has used or reported for this long has no card (client A, 8c). */
+export const USAGE_FILE_LIMITS = { maxAccounts: 50, maxWarned: 20, unusedCardMs: 7 * 86_400_000 } as const;
 
 const WINDOW_KEYS: readonly UsageWindowKey[] = ['five_hour', 'seven_day', 'spend_limit', 'primary', 'secondary'];
 
@@ -420,7 +459,8 @@ export function sanitizeUsageFile(raw: unknown): UsageFile {
       stored.report = report;
     }
     if (typeof a['asOfMs'] === 'number' && Number.isSafeInteger(a['asOfMs']) && a['asOfMs'] > 0) stored.asOfMs = a['asOfMs'];
-    if (Array.isArray(a['warned'])) stored.warned = a['warned'].filter((k): k is string => typeof k === 'string' && /^[a-z_]{1,12}@(\d{1,16}|none)$/.test(k)).slice(-USAGE_FILE_LIMITS.maxWarned);
+    if (typeof a['usedMs'] === 'number' && Number.isSafeInteger(a['usedMs']) && a['usedMs'] > 0) stored.usedMs = a['usedMs'];
+    if (Array.isArray(a['warned'])) stored.warned = a['warned'].filter((k): k is string => typeof k === 'string' && /^[a-z_]{1,20}~(\d{1,16}|none)$/.test(k)).slice(-USAGE_FILE_LIMITS.maxWarned);
     out.accounts.push(stored);
   }
   return out;

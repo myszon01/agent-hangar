@@ -19,9 +19,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encodeHookIngress } from '../protocol/events.ts';
 import { isRecord } from '../protocol/json.ts';
-import { notifyTarget, readStdin, sendHook } from '../cli/notify.ts';
+import { notifyTarget, sendHook } from '../cli/notify.ts';
 
-export const STATUSLINE_LIMITS = { stdinMs: 1000, maxSettingsBytes: 256 * 1024, userCommandMs: 10_000, reportMs: 500, resendMs: 120_000 } as const;
+export const STATUSLINE_LIMITS = {
+  stdinMs: 1000,
+  /** Claude Code's input, passed whole to the person's line; past this it is cut (and not reported). */
+  maxStdinBytes: 8 * 1024 * 1024,
+  maxSettingsBytes: 256 * 1024,
+  userCommandMs: 10_000,
+  /** The person's line's output: past this it is cut and the command ended. */
+  maxOutputBytes: 64 * 1024,
+  reportMs: 500,
+  resendMs: 120_000,
+} as const;
 
 /** The user-scope settings file Claude Code reads. */
 export function claudeUserSettingsPath(env: NodeJS.ProcessEnv): string {
@@ -85,25 +95,105 @@ export function userCommandEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
-/** Runs the person's status line with `input` on stdin; its stdout goes to ours as it is. Resolves to its exit code. */
-export function runUserStatusLine(line: UserStatusLine, input: string, env: NodeJS.ProcessEnv, stdout: NodeJS.WritableStream): Promise<number> {
+/** Claude Code's input, whole up to `maxStdinBytes` (the notify reader's 64 KiB would cut the person's input). */
+export function readStatusLineInput(stdin: NodeJS.ReadableStream & { isTTY?: boolean }, ms: number = STATUSLINE_LIMITS.stdinMs, maxBytes: number = STATUSLINE_LIMITS.maxStdinBytes): Promise<Buffer> {
+  if (stdin.isTTY === true) return Promise.resolve(Buffer.alloc(0));
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      stdin.removeListener('data', onData);
+      stdin.pause();
+      resolve(Buffer.concat(chunks, size));
+    };
+    const onData = (chunk: Buffer) => {
+      const room = maxBytes - size;
+      chunks.push(chunk.length > room ? chunk.subarray(0, room) : chunk);
+      size += Math.min(chunk.length, room);
+      if (size >= maxBytes) finish();
+    };
+    const timer = setTimeout(finish, ms);
+    stdin.on('data', onData);
+    stdin.once('end', finish);
+    stdin.once('error', finish);
+  });
+}
+
+/** Ends the person's command and everything it started: its process group on POSIX, its tree on Windows. */
+function killTree(pid: number | undefined): void {
+  if (pid === undefined) return;
+  try {
+    if (process.platform === 'win32') {
+      const taskkill = path.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+      spawn(taskkill, ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {});
+    } else process.kill(-pid, 'SIGKILL');
+  } catch {
+    // Gone already.
+  }
+}
+
+export interface UserStatusLineResult {
+  code: number;
+  /** Claude Code cancelled it (SIGTERM or SIGINT): the wrapper exits without reporting. */
+  signal?: 'SIGTERM' | 'SIGINT';
+}
+
+/**
+ * Runs the person's status line with `input` on stdin; its stdout goes to ours as it is, up to `maxOutputBytes`.
+ * Its own process group (POSIX), so the deadline, the output cap and a cancel from Claude Code end everything it
+ * started, not just the shell (`sleep 300 | cat` included).
+ */
+export function runUserStatusLine(line: UserStatusLine, input: Buffer | string, env: NodeJS.ProcessEnv, stdout: NodeJS.WritableStream, limits: { userCommandMs: number; maxOutputBytes: number } = STATUSLINE_LIMITS): Promise<UserStatusLineResult> {
   const [file, ...args] = statusLineShell(line.command, env);
   return new Promise((resolve) => {
-    const child = spawn(file!, args, { env: userCommandEnv(env), stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
-    const timer = setTimeout(() => child.kill('SIGKILL'), STATUSLINE_LIMITS.userCommandMs);
-    // Claude Code cancels a status line that a newer update overtakes: pass that on.
-    const forward = () => child.kill('SIGTERM');
-    process.once('SIGTERM', forward);
-    child.stdout.pipe(stdout, { end: false });
+    let settled = false;
+    let grace: NodeJS.Timeout | undefined;
+    const child = spawn(file!, args, { env: userCommandEnv(env), stdio: ['pipe', 'pipe', 'inherit'], detached: process.platform !== 'win32', windowsHide: true });
+    const done = (result: UserStatusLineResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(grace);
+      process.removeListener('SIGTERM', onTerm);
+      process.removeListener('SIGINT', onInt);
+      child.stdout.removeAllListeners('data');
+      child.stdout.destroy();
+      resolve(result);
+    };
+    // Ended by Hangar: the tree goes, and the wrapper doesn't wait for pipes a stray process might hold.
+    let ended: UserStatusLineResult | undefined;
+    const end = (result: UserStatusLineResult) => {
+      if (ended !== undefined) return;
+      ended = result;
+      killTree(child.pid);
+      grace = setTimeout(() => done(result), 500);
+    };
+    const timer = setTimeout(() => end({ code: 1 }), limits.userCommandMs);
+    // Claude Code cancels a status line that a newer update overtakes: end the person's command, then exit.
+    const onTerm = () => end({ code: 143, signal: 'SIGTERM' });
+    const onInt = () => end({ code: 130, signal: 'SIGINT' });
+    process.once('SIGTERM', onTerm);
+    process.once('SIGINT', onInt);
+    let written = 0;
+    child.stdout.on('data', (chunk: Buffer) => {
+      const room = limits.maxOutputBytes - written;
+      const part = chunk.length > room ? chunk.subarray(0, room) : chunk;
+      written += part.length;
+      if (part.length > 0 && !stdout.write(part)) {
+        child.stdout.pause();
+        stdout.once('drain', () => child.stdout.resume());
+      }
+      if (written >= limits.maxOutputBytes) end({ code: 1 });
+    });
+    // A command that doesn't read its input (or exits early) closes the pipe: EPIPE is not an error here.
     child.stdin.on('error', () => {});
     child.stdin.end(input);
-    const done = (code: number) => {
-      clearTimeout(timer);
-      process.removeListener('SIGTERM', forward);
-      resolve(code);
-    };
-    child.once('error', () => done(1));
-    child.once('close', (code) => done(code ?? 1));
+    child.once('error', () => done({ code: 1 }));
+    child.once('close', (code) => done(ended ?? { code: code ?? 1 }));
   });
 }
 
@@ -137,9 +227,12 @@ export interface StatusLineIo {
 
 /** The whole status line: the person's own first, then the report. Resolves to the exit code Claude Code sees. */
 export async function runStatusLine(argv: readonly string[], io: StatusLineIo): Promise<number> {
-  const input = await readStdin(io.stdin, STATUSLINE_LIMITS.stdinMs);
+  const raw = await readStatusLineInput(io.stdin);
+  const input = raw.toString('utf8');
   const own = readUserStatusLine(io.env);
-  const code = own === undefined ? 0 : await runUserStatusLine(own, input, io.env, io.stdout);
+  const result = own === undefined ? { code: 0 } : await runUserStatusLine(own, raw, io.env, io.stdout);
+  const code = result.code;
+  if (result.signal !== undefined) return code;
   try {
     const target = notifyTarget(io.env);
     let parsed: unknown;

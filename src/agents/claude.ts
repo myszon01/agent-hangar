@@ -14,7 +14,7 @@ import { cleanText, isRecord } from '../protocol/json.ts';
 import { readUserStatusLine, type UserStatusLine } from './claude-statusline.ts';
 import { detectAgent, refuseUnsafeBatch } from './shim.ts';
 import { LaunchRefusedError, type AccountInfo, type AgentAdapter, type HookResult, type LaunchInput, type LaunchSpec } from './adapter.ts';
-import { parseClaudeStatusline, routerHost } from '../protocol/usage.ts';
+import { isOfficialAnthropicUrl, parseClaudeStatusline, routerHost } from '../protocol/usage.ts';
 
 export { resolveNpmShim } from './shim.ts';
 
@@ -131,7 +131,8 @@ const TRUTHY = /^(1|true|yes|on)$/i;
 
 /**
  * The account a launch with `env` uses: the config folder, and whether it goes to a cloud provider (Bedrock,
- * Vertex AI, Foundry: no plan window) or a router (a custom ANTHROPIC_BASE_URL; only its host is kept). From the
+ * Vertex AI, Foundry: no plan window) or a router (an ANTHROPIC_BASE_URL other than https://api.anthropic.com;
+ * only its host is kept). From the
  * environment Hangar passes, never from credential files.
  */
 export function claudeAccount(env: NodeJS.ProcessEnv): AccountInfo {
@@ -142,7 +143,7 @@ export function claudeAccount(env: NodeJS.ProcessEnv): AccountInfo {
   if (TRUTHY.test(env['CLAUDE_CODE_USE_VERTEX'] ?? '')) return { ...base, provider: { kind: 'cloud', cloud: 'Vertex AI' } };
   if (TRUTHY.test(env['CLAUDE_CODE_USE_FOUNDRY'] ?? '')) return { ...base, provider: { kind: 'cloud', cloud: 'Foundry' } };
   const url = env['ANTHROPIC_BASE_URL'];
-  if (url !== undefined && url.trim() !== '') return { ...base, provider: { kind: 'router', host: routerHost(url.trim()) ?? 'a custom address' } };
+  if (url !== undefined && url.trim() !== '' && !isOfficialAnthropicUrl(url.trim())) return { ...base, provider: { kind: 'router', host: routerHost(url.trim()) ?? 'a custom address' } };
   return { ...base, provider: { kind: 'plan' } };
 }
 

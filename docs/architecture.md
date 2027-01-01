@@ -1313,7 +1313,7 @@ endpoint, stores no provider credentials, and shows a plan only if the agent rep
 |---|---|---|
 | Claude Code (Pro, Max, Ultra) | the status line's `rate_limits.five_hour` and `.seven_day` (below) | "No data yet: it arrives once a session of this account has had an answer." |
 | Claude Code on Bedrock, Vertex AI or Foundry | none: from the launch environment (`CLAUDE_CODE_USE_BEDROCK=1`, `_VERTEX`, `_FOUNDRY`), never from credential files | "Bedrock: no plan window, see your AWS console" (Google Cloud console, Azure portal) |
-| Claude Code via a router (`ANTHROPIC_BASE_URL`) | only a gateway's `rate_limits.spend_limit`, labelled "Spend limit set by your gateway" | "Via router <host>: usage and limits are in your router." Only the host is kept, never the URL's path, query or credentials |
+| Claude Code via a router (`ANTHROPIC_BASE_URL` other than `https://api.anthropic.com`, which is direct, with or without `/` or `/v1`) | only a gateway's `rate_limits.spend_limit`, labelled "Spend limit set by your gateway" | "Via router <host>: usage and limits are in your router." Only the host is kept, never the URL's path, query or credentials |
 | Codex with a ChatGPT plan | its session log, opt-in (below) | "Not reported by Codex", with the switch |
 | Codex with an API key | a `token_count` without `rate_limits` | "No plan window (API key)" |
 | OpenCode, pi | none (their cost still feeds the spend cap, [6.12](#612-spend-as-reported-by-the-agent)) | "Not reported by OpenCode." / "Not reported by pi." |
@@ -1329,7 +1329,11 @@ imports only `notify` and `src/protocol`, with the same ESLint fast-start rule).
    are copied into ours. Claude Code runs a status line command through a shell, so the wrapper does too (POSIX
    `sh -c`; on Windows Git Bash, else PowerShell): the one documented exception to argument arrays
    ([4.2](#42-launch)), for the person's own string only, with Hangar's variables (the hook token)
-   removed from its environment. It is stopped after 10 s, and when Claude Code cancels the update.
+   removed from its environment. It gets Claude Code's whole input (up to 8 MiB; the 64 KiB hook limit is only
+   for what Hangar sends), and its output is cut at 64 KiB. It runs in its own process group (POSIX; on Windows
+   `taskkill /T /F` ends its tree), so at the 10 s deadline, at the output cap and when Claude Code cancels the
+   update (SIGTERM or SIGINT to the wrapper) everything it started ends, not just the shell (`sleep 300 | cat`
+   included); on a cancel the wrapper then exits without reporting.
 2. **Reports** only `rate_limits` and `cost.total_cost_usd`, nothing else of the input, as a `claude:statusline`
    hook with the session's existing hook token and the same challenge first ([5.5](#55-hook-ingress)); no new
    endpoint. Only when they changed or 2 min have passed (so "updated N min ago" stays true), within 500 ms;
@@ -1345,7 +1349,10 @@ first answer (code.claude.com/docs/en/statusline). `cost.total_cost_usd` is show
 Codex plan limits from its local session log (unofficial)", whose note says the file also holds the conversation.
 When it's on, after each Codex hook naming the thread, the coordinator finds that thread's newest session log
 (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<thread>.jsonl`, the last 31 days, not the compressed cold ones) and
-reads its last 256 KiB only. Of those lines it looks only at `token_count` events; every other line is dropped at
+reads its last 256 KiB only. The file is opened with `O_NOFOLLOW | O_NONBLOCK` and read only if the open file is
+a regular file with the device and inode the search found, so a symlink or FIFO swapped in meanwhile reads nothing
+and never blocks the coordinator. Codex's version comes from its npm `package.json`, else its `--version` run
+with the launch environment, and is kept on the session once the probe answers. Of those lines it looks only at `token_count` events; every other line is dropped at
 once, and of the newest `rate_limits` only `primary`/`secondary` (`used_percent`, `window_minutes`, `resets_at`) and
 `plan_type` are kept. Nothing from the file is logged, stored or forwarded (a test with a marker in every other
 line proves it). The format is defined only in Codex's source, so the reader is gated on the tested versions
@@ -1354,14 +1361,17 @@ reported by Codex". Codex token counts are never turned into dollars. The upstre
 source is drafted in [docs/upstream/codex-rate-limits.md](upstream/codex-rate-limits.md), not sent.
 
 **The warning** (no pause): when a reported window reaches the threshold (default 90%, 50 to 100 in the panel),
-the session that reported it gets one inbox item per window and reset period, in **Ready for review**: "Claude
+the session that reported it gets one inbox item per window and period, in **Ready for review**: "Claude
 Code: 5-hour limit at 92%", with the text "A warning only: Hangar doesn't pause or stop anything." It is Hangar's
 notice (`fromHangar`, `notice` on the item; an adapter's signal of that type is dropped): a finished turn doesn't
 replace it and a prompt doesn't accept it; Done or selecting the session does. The windows: Claude `five_hour`,
 `seven_day`; Codex `primary`, `secondary` when enabled; a gateway's `spend_limit`. Off for cloud accounts, and for
-a router except its spend limit.
+a router except its spend limit. A period is recognised by its reset time even when that drifts from report to
+report: a window warns again only once its reset has moved on by half a window or more, or after a report below
+the threshold (`windowsToWarn`; 50 reports with the reset drifting 10 min each give one warning).
 
-**Stored** in `state/usage.json` (at most 50 accounts, the warned windows per account, the two prefs), rebuilt
+**Stored** in `state/usage.json` (at most 50 accounts, the warned windows per account, when each was last used,
+the two prefs). A sign-in no session has launched with or reported for in 7 days has no card until one does. Rebuilt
 from checked parts when read back (`sanitizeUsageFile`). `GET /api/usage` gives the cards and prefs (also in
 `/api/state`), `PATCH /api/usage/prefs` takes `{codexPlanLimits?, warnPercent?}`, and SSE `usage.updated` says
 they changed.

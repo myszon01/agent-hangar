@@ -121,9 +121,11 @@ function Prefs({ prefs, onChanged }: { prefs: UsagePrefs; onChanged: () => void 
   const { min, max } = USAGE_LIMITS.warnPercent;
   return (
     <div className="usage-prefs">
-      <label className="usage-switch">
+      <label className="usage-switch" htmlFor="usage-codex-plan-limits">
         <input
+          id="usage-codex-plan-limits"
           type="checkbox"
+          aria-describedby="usage-codex-plan-limits-note"
           checked={codex}
           onChange={(e) => {
             setCodex(e.target.checked);
@@ -132,7 +134,7 @@ function Prefs({ prefs, onChanged }: { prefs: UsagePrefs; onChanged: () => void 
         />
         <span>{CODEX_PLAN_LIMITS_LABEL}</span>
       </label>
-      <p className="note">{CODEX_PLAN_LIMITS_NOTE}</p>
+      <p className="note" id="usage-codex-plan-limits-note">{CODEX_PLAN_LIMITS_NOTE}</p>
       <label className="usage-threshold">
         Warn at{' '}
         <input

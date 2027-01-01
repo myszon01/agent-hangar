@@ -108,17 +108,36 @@ describe('usage cards', () => {
 });
 
 describe('warning guard', () => {
-  it('once per window and reset period; none for a cloud account; only the spend limit behind a router', () => {
+  it('once per window and period; none for a cloud account; only the spend limit behind a router', () => {
     const report = { windows: [{ key: 'five_hour' as const, usedPercent: 91, resetsAtMs: NOW + 3600_000 }, { key: 'seven_day' as const, usedPercent: 89.9, resetsAtMs: NOW + 86_400_000 }] };
-    const first = windowsToWarn(acct('claude'), report, 90, new Set());
-    assert.deepEqual(first.map((w) => w.window.key), ['five_hour']);
+    const first = windowsToWarn(acct('claude'), report, 90, []);
+    assert.deepEqual(first.warn.map((w) => w.key), ['five_hour']);
     // The same period reported a few seconds differently: no second warning.
     const again = { windows: [{ ...report.windows[0]!, resetsAtMs: NOW + 3600_000 + 4000 }] };
-    assert.deepEqual(windowsToWarn(acct('claude'), again, 90, new Set(first.map((w) => w.key))), []);
+    assert.deepEqual(windowsToWarn(acct('claude'), again, 90, first.warned).warn, []);
     // The next period warns again.
-    assert.equal(windowsToWarn(acct('claude'), { windows: [{ ...report.windows[0]!, resetsAtMs: NOW + 6 * 3600_000 }] }, 90, new Set(first.map((w) => w.key))).length, 1);
-    assert.deepEqual(windowsToWarn(acct('claude', { kind: 'cloud', cloud: 'Vertex AI' }), report, 50, new Set()), []);
-    assert.deepEqual(windowsToWarn(acct('claude', { kind: 'router', host: 'gw' }), report, 50, new Set()), []);
+    assert.equal(windowsToWarn(acct('claude'), { windows: [{ ...report.windows[0]!, resetsAtMs: NOW + 6 * 3600_000 }] }, 90, first.warned).warn.length, 1);
+    assert.deepEqual(windowsToWarn(acct('claude', { kind: 'cloud', cloud: 'Vertex AI' }), report, 50, []).warn, []);
+    assert.deepEqual(windowsToWarn(acct('claude', { kind: 'router', host: 'gw' }), report, 50, []).warn, []);
+  });
+
+  it('a reset time that drifts from report to report is still one period: 50 drifting resets, one warning', () => {
+    let warned: string[] = [];
+    let count = 0;
+    for (let i = 0; i < 50; i++) {
+      const r = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 92, resetsAtMs: NOW + 3600_000 + i * 600_000 }] }, 90, warned);
+      count += r.warn.length;
+      warned = r.warned;
+    }
+    assert.equal(count, 1);
+    // A real reset (the window starts again low, then climbs) warns again; so does a new period seen directly.
+    let r = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 3, resetsAtMs: NOW + 50 * 600_000 + 5 * 3600_000 }] }, 90, warned);
+    assert.deepEqual(r.warn, []);
+    r = windowsToWarn(acct('claude'), { windows: [{ key: 'five_hour', usedPercent: 95, resetsAtMs: NOW + 50 * 600_000 + 5 * 3600_000 }] }, 90, r.warned);
+    assert.equal(r.warn.length, 1);
+    const weekly = windowsToWarn(acct('codex'), { windows: [{ key: 'secondary', usedPercent: 95, resetsAtMs: NOW, windowMinutes: 10_080 }] }, 90, []);
+    assert.equal(windowsToWarn(acct('codex'), { windows: [{ key: 'secondary', usedPercent: 96, resetsAtMs: NOW + 2 * 86_400_000, windowMinutes: 10_080 }] }, 90, weekly.warned).warn.length, 0, 'a day of drift in a week');
+    assert.equal(windowsToWarn(acct('codex'), { windows: [{ key: 'secondary', usedPercent: 96, resetsAtMs: NOW + 7 * 86_400_000, windowMinutes: 10_080 }] }, 90, weekly.warned).warn.length, 1);
   });
 });
 
@@ -134,7 +153,7 @@ describe('prefs and the stored file', () => {
 
   it('usage.json read back: broken parts dropped, values clamped, keys recomputed', () => {
     const file = sanitizeUsageFile({ prefs: { codexPlanLimits: true, warnPercent: 7 }, accounts: [
-      { account: { key: 'forged', agent: 'claude', configDir: '/c', defaultDir: false, provider: { kind: 'router', host: 'gw.example' } }, report: { windows: [{ key: 'five_hour', usedPercent: 5000, resetsAtMs: 1 }, { key: 'bogus' }] }, warned: ['five_hour@123', 'x'.repeat(99)] },
+      { account: { key: 'forged', agent: 'claude', configDir: '/c', defaultDir: false, provider: { kind: 'router', host: 'gw.example' } }, report: { windows: [{ key: 'five_hour', usedPercent: 5000, resetsAtMs: 1 }, { key: 'bogus' }] }, warned: ['five_hour~123', 'five_hour@123', 'x'.repeat(99)] },
       { account: { agent: 'codex', configDir: '/d', defaultDir: true, provider: { kind: 'router', host: 'https://x/y' } } },
       'junk',
     ] });
@@ -142,6 +161,6 @@ describe('prefs and the stored file', () => {
     assert.equal(file.accounts.length, 1);
     assert.equal(file.accounts[0]!.account.key, accountKey('claude', '/c', { kind: 'router', host: 'gw.example' }));
     assert.deepEqual(file.accounts[0]!.report, { windows: [{ key: 'five_hour', usedPercent: 1000, resetsAtMs: 1 }] });
-    assert.deepEqual(file.accounts[0]!.warned, ['five_hour@123']);
+    assert.deepEqual(file.accounts[0]!.warned, ['five_hour~123']);
   });
 });
