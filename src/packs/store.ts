@@ -245,10 +245,8 @@ export function writeEntry(dir: string, entry: Entry, root: string): number {
   const abs = path.join(dir, ...entry.path.split('/'));
   const rel = path.relative(root, abs);
   if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) throw new PackRefusedError(`a rendered file would land outside the session folder (${entry.path})`);
-  let content: string | Buffer;
-  if (entry.type === 'json') content = `${JSON.stringify(entry.value, null, 2)}\n`;
-  else if (entry.type === 'block') content = `${entry.content.trimEnd()}\n`;
-  else content = entry.content;
+  if (entry.type !== 'file') throw new PackRefusedError(`a rendered entry is not a file (${entry.path})`);
+  const content = entry.content;
   const size = Buffer.byteLength(content);
   if (size > RENDER_LIMITS.maxEntryBytes) throw new PackRefusedError(`a rendered file is too large (${entry.path})`);
   // No link between the root and the file: each folder on the way is created here or was, as a plain folder.
@@ -262,7 +260,7 @@ export function writeEntry(dir: string, entry: Entry, root: string): number {
   // The folder was emptied and no path is written twice, so anything there is unexpected (lstat, not exists: a
   // dangling link counts). `wx` creates the file or fails, so nothing is written through a link or a hard link.
   if (lstatOrUndefined(abs) !== undefined) throw new PackRefusedError(`a rendered file would replace something already there (${entry.path})`);
-  const executable = entry.type === 'file' && entry.executable === true;
+  const executable = entry.executable === true;
   writeFileSync(abs, content, { mode: executable ? 0o700 : 0o600, flag: 'wx' });
   if (executable) chmodSync(abs, 0o700);
   return size;
@@ -278,8 +276,7 @@ function lstatOrUndefined(p: string): ReturnType<typeof lstatSync> | undefined {
 
 /** A rendered JSON entry's value (a `file` entry parsed), for the manifest checks; undefined when it isn't JSON. */
 function entryJson(entry: Entry): unknown {
-  if (entry.type === 'json') return entry.value;
-  if (entry.type !== 'file' || !entry.path.endsWith('.json')) return undefined;
+  if (!entry.path.endsWith('.json')) return undefined;
   try {
     return JSON.parse(typeof entry.content === 'string' ? entry.content : entry.content.toString('utf8'));
   } catch {

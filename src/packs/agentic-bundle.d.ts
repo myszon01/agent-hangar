@@ -1,7 +1,7 @@
-// Types for the parts of @myszon01/agentic-bundle 0.2.2 that src/packs/bundle-adapter.ts uses. It has no
-// documented library API yet, so these are its lib/ modules as they are at 0.2.2 (the same ones hangar-crew uses).
+// Types for the public library API of @myszon01/agentic-bundle 0.3.3 (`lib/index.js`), the parts
+// src/packs/bundle-adapter.ts uses. The package ships no types of its own.
 
-declare module '@myszon01/agentic-bundle/lib/bundle.js' {
+declare module '@myszon01/agentic-bundle' {
   export interface BundleFile {
     rel: string;
     content: Buffer;
@@ -25,22 +25,19 @@ declare module '@myszon01/agentic-bundle/lib/bundle.js' {
     mcp: Record<string, unknown>[];
     misplaced: string[];
   }
+  /** Every entry `render` returns: a file, `path` relative to the session folder. */
+  export interface Entry {
+    type: 'file';
+    path: string;
+    content: string | Buffer;
+    executable?: boolean;
+  }
   export function loadBundle(dir: string): Promise<Bundle>;
   export function validateBundle(bundle: Bundle): { errors: string[]; warnings: string[] };
-}
-
-declare module '@myszon01/agentic-bundle/lib/targets/index.js' {
-  import type { Bundle } from '@myszon01/agentic-bundle/lib/bundle.js';
-  export type Entry =
-    | { type: 'file'; path: string; content: string | Buffer; executable?: boolean }
-    | { type: 'block'; path: string; content: string; syntax?: string }
-    | { type: 'json'; path: string; value: unknown; owns?: string[][] };
-  export interface Target {
-    id: string;
-    label: string;
-    supports: Record<string, boolean | string>;
-    install(bundle: Bundle, ctx: { scope: 'user' | 'project'; dir: string; warn?: (message: string) => void }): { root: string; entries: Entry[] } | { root: string; entries: Entry[] }[];
-    package(bundle: Bundle, ctx?: { warn?: (message: string) => void }): { entries: Entry[] };
-  }
-  export const TARGETS: Record<string, Target>;
+  export function render(
+    bundle: Bundle,
+    target: string,
+    options: { dir: string; instructions?: 'include' | 'omit'; warn?: (message: string) => void },
+  ): { entries: Entry[]; instructions: string };
+  export const SESSION_TARGETS: readonly string[];
 }

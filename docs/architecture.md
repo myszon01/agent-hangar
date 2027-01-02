@@ -1770,10 +1770,11 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
   all. A rendered entry the agent would read as configuration or code of its own is refused too
   (`renderedEntryError` in `src/packs/policy.ts`: an `opencode.json` or `plugin/` folder for OpenCode,
   `extensions/` for pi, `hooks/`, `.mcp.json` or a manifest declaring hooks or servers for Claude Code). The folder goes when the session is removed. The packs' `AGENTS.md` go into
-  one `instructions.md` there, requirements first. agentic-bundle is pinned exactly (0.2.2). It has no public
-  API yet, so every import of it is in `src/packs/bundle-adapter.ts`, and the renderer's own instruction
-  delivery (a Claude Code `SessionStart` hook, a pi `package.json`) is dropped there in favour of the flags
-  below.
+  one `instructions.md` there, requirements first. agentic-bundle is pinned exactly (0.3.3) and used only
+  through its public API (`render`, `loadBundle`, `validateBundle`), all in `src/packs/bundle-adapter.ts`.
+  `render(bundle, target, { dir, instructions: 'omit' })` returns the session folder's files and writes
+  nothing; `omit` leaves the instructions (and Claude Code's `SessionStart` hook that would print them) to the
+  flags below.
 
 How each agent takes packs for one session, as verified against the pinned versions (the flags live only in
 `src/agents/<kind>.ts`, tested in `test/agents/packs.test.ts`):

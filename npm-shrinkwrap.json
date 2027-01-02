@@ -10,7 +10,7 @@
       "license": "MIT",
       "dependencies": {
         "@homebridge/node-pty-prebuilt-multiarch": "0.15.0",
-        "@myszon01/agentic-bundle": "0.2.2",
+        "@myszon01/agentic-bundle": "0.3.3",
         "node-addon-api": "8.9.2",
         "ws": "8.23.4"
       },
@@ -324,9 +324,9 @@
       "license": "MIT"
     },
     "node_modules/@myszon01/agentic-bundle": {
-      "version": "0.2.2",
-      "resolved": "https://registry.npmjs.org/@myszon01/agentic-bundle/-/agentic-bundle-0.2.2.tgz",
-      "integrity": "sha512-KCjjDRTiL1CodxdI/HEn7Ut5pzQhZ3juH0JMX1AcsH5ZGwYRLG4LJEJHEo3xwU1vwhDXMfY6bjKb/ZoLMmxckA==",
+      "version": "0.3.3",
+      "resolved": "https://registry.npmjs.org/@myszon01/agentic-bundle/-/agentic-bundle-0.3.3.tgz",
+      "integrity": "sha512-zDWEeCHuSd7VZvwkA9tiRDMMU5jSLPyMvYe0+xZmgrJIDeCNzEgR6JfTIVqpdkxSLulaq9E/6YkLTcbHF9SQLg==",
       "license": "MIT",
       "bin": {
         "agentic-bundle": "bin/agentic-bundle.js"
