@@ -41,3 +41,8 @@ declare module '@myszon01/agentic-bundle' {
   ): { entries: Entry[]; instructions: string };
   export const SESSION_TARGETS: readonly string[];
 }
+
+declare module '@myszon01/agentic-bundle/lib/frontmatter.js' {
+  export function parseFrontmatter(text: string): { data: Record<string, unknown>; body: string };
+  export function stringifyFrontmatter(data: Record<string, unknown>, body: string): string;
+}

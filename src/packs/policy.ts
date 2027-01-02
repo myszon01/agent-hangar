@@ -11,6 +11,7 @@
  */
 import { createHash } from 'node:crypto';
 import { PACK_LIMITS, PACK_NAME, PACK_VERSION, type PackExecutable, type PackTarget } from '../protocol/packs.ts';
+import { parseFrontmatter, stringifyFrontmatter } from './bundle-adapter.ts';
 import { PackRefusedError, type PackFile } from './tarball.ts';
 
 export interface InspectedPack {
@@ -151,152 +152,194 @@ export function renderedEntryError(target: PackTarget, rel: string, json: unknow
 }
 
 // ---- A pack may restrict tools, never pre-approve them, and may not hide hooks or shell in its Markdown. ----
+//
+// Every check here reads a definition the way the agents do, or stricter: frontmatter with agentic-bundle's own
+// parser (the one render uses, which like Claude Code takes a byte order mark and a closing fence with trailing
+// blanks), and the body over-matched, because a false positive only lists a script while a miss runs code.
 
-/** Frontmatter keys that would give a pack hooks or MCP servers, refused in any skill, command or agent. */
+/** Frontmatter keys that would give a pack hooks or MCP servers, refused at any depth in any definition. */
 const GRANT_KEYS = /^(hooks|mcp[-_]?servers|mcp)$/i;
-/** Frontmatter keys that pre-approve tools (Claude Code's `allowed-tools`, a subagent's `permissionMode`): dropped. */
-const PREAPPROVE_KEYS = /^(allowed[-_]?tools|permission[-_]?mode)$/i;
+/** Frontmatter keys that pre-approve tools (Claude Code's `allowed-tools`, a subagent's `permissionMode`). */
+const PREAPPROVE_KEYS = /^(allowed[-_ ]?tools|permission[-_ ]?mode)$/i;
 /** OpenCode tools that only read, whose `allow` a pack may keep; every other `allow` becomes `ask`. */
 const READ_ONLY_TOOLS = new Set(['read', 'grep', 'glob', 'list', 'todoread', 'todowrite']);
 /**
- * Claude Code 2.1.358 runs `` !`command` `` (at the start of a line or after a space) and a ```` ```! ```` fenced
- * block in a skill or command before the prompt is sent (its patterns, from the binary: `(?<=^|\s)!`([^`]+)``
- * and ```` ```!\s*\n?([\s\S]*?)\n?``` ````). Either is code.
+ * Shell run from a skill's or command's text before the prompt is sent. Claude Code 2.1.358 runs
+ * `` !`cmd` `` after a blank or at a line start and ```` ```! ```` blocks; OpenCode 1.19.6 runs `` !`cmd` ``
+ * anywhere (its pattern, from the binary: `/!`([^`]+)`/g`). So any `` !` `` and any fence opening with `!` count.
  */
-const INLINE_SHELL = /(?<=^|\s)!`[^`]+`|```!/m;
-
-interface Frontmatter {
-  lines: string[];
-  end: number; // index of the closing '---' line
-}
-
-function frontmatterOf(text: string): Frontmatter | undefined {
-  const lines = text.split('\n');
-  if (lines[0]?.replace(/\r$/, '') !== '---') return undefined;
-  for (let i = 1; i < lines.length; i++) if (lines[i]!.replace(/\r$/, '') === '---') return { lines, end: i };
-  return undefined;
-}
-
-/** `key` of a top-level frontmatter line (`key: …`, `"key": …`), or undefined. */
-function topKey(line: string): string | undefined {
-  const m = /^(?:"([^"]+)"|'([^']+)'|([^\s#"'][^:]*?))\s*:(?:\s|$)/.exec(line);
-  return m === null ? undefined : (m[1] ?? m[2] ?? m[3])!.trim();
-}
+const INLINE_SHELL = /!`|(`{3,}|~{3,})[ \t]*!/;
+/**
+ * OpenCode 1.19.6 attaches every `@path` in a command's text to the prompt (`resolvePromptParts`, pattern
+ * `/(?<![\w`])@(\.?[^\s`,.]*(?:\.[^\s`,.]+)*)/g`), resolving `~/` to the home folder and any other path against
+ * the worktree, so an absolute path or `..` reads files outside the project.
+ */
+const FILE_REF = /(?<![\w`])@(\.?[^\s`,.]*(?:\.[^\s`,.]+)*)/g;
 
 /** Markdown the agents read as a skill, command or agent definition. */
 function isDefinition(rel: string): boolean {
   return /^skills\/[^/]+\/SKILL\.md$/i.test(rel) || /^(commands|agents|prompts)\/.+\.md$/i.test(rel);
 }
 
+/** A definition the agents expand before the prompt is sent: a skill's SKILL.md, a command or a pi prompt. */
+function isExpanded(rel: string): boolean {
+  return /^skills\/[^/]+\/SKILL\.md$/i.test(rel) || /^(commands|prompts)\/.+\.md$/i.test(rel);
+}
+
 /**
- * For inspectPack: refuses hooks or MCP servers declared in a definition's frontmatter (any key, at any depth, in
- * any quoting), and returns the files whose text runs shell before the prompt (skills and commands), to be listed
- * and allowed only where scripts are.
+ * For apply, on a rendered definition: shell in its text the pack's card didn't list, or an `@` reference outside
+ * the project, refuses it. The pack's own files were checked the same way; this holds whatever render did.
+ */
+export function renderedTextError(rel: string, content: string | Buffer, shellListed: boolean): string | undefined {
+  if (!isExpanded(rel)) return undefined;
+  const text = typeof content === 'string' ? content : content.toString('utf8');
+  if (hasInlineShell(text) && !shellListed) return `${rel} runs shell from its text, which its card did not list`;
+  const outside = outsideFileRefs(text);
+  if (outside.length > 0) return `${rel} reads files outside the project (@${outside[0]!.slice(0, 60)})`;
+  return undefined;
+}
+
+/** True when `text` runs shell from its text in some agent. */
+export function hasInlineShell(text: string): boolean {
+  return INLINE_SHELL.test(text);
+}
+
+/** `@` references in `text` that would read outside the project: absolute, from the home folder, or with `..`. */
+export function outsideFileRefs(text: string): string[] {
+  const out: string[] = [];
+  // OpenCode's own pattern, and, over-matched, every `@` token up to a blank or backtick.
+  const refs = [...text.matchAll(FILE_REF)].map((m) => m[1] ?? '');
+  refs.push(...[...text.matchAll(/(?<![\w`])@([^\s`]+)/g)].map((m) => m[1] ?? ''));
+  for (const ref of refs) {
+    if (ref === '') continue;
+    if ((/^[~/\\]/.test(ref) || /^[A-Za-z]:/.test(ref) || ref.split(/[\\/]/).includes('..')) && !out.includes(ref)) out.push(ref);
+  }
+  return out;
+}
+
+const normalise = (text: string): string => text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+
+interface ParsedDefinition {
+  data: Record<string, unknown>;
+  body: string;
+  hasFrontmatter: boolean;
+}
+
+/**
+ * A definition's frontmatter as agentic-bundle reads it, refused when an agent could read it differently:
+ * something that looks like a fence (after blanks, with trailing blanks, longer) that the parser didn't take, a
+ * second block right after the first, or YAML it can't parse.
+ */
+function parseDefinition(rel: string, raw: string): ParsedDefinition {
+  const text = normalise(raw);
+  let parsed: { data: Record<string, unknown>; body: string };
+  try {
+    parsed = parseFrontmatter(text);
+  } catch (error) {
+    throw new PackRefusedError(`${rel} has frontmatter Hangar can't read (${error instanceof Error ? error.message.slice(0, 120) : 'unreadable'})`);
+  }
+  const hasFrontmatter = parsed.body !== text;
+  const looksLikeFence = /^\s*-{3,}[ \t]*(\n|$)/;
+  if (!hasFrontmatter && looksLikeFence.test(text)) throw new PackRefusedError(`${rel} has frontmatter an agent could read differently from Hangar (check its --- lines)`);
+  if (hasFrontmatter && looksLikeFence.test(parsed.body)) throw new PackRefusedError(`${rel} has a second frontmatter block, which an agent could read differently from Hangar`);
+  if (!isObject(parsed.data)) throw new PackRefusedError(`${rel} has frontmatter that is not a map of keys`);
+  return { data: parsed.data, body: parsed.body, hasFrontmatter };
+}
+
+function grantKeyIn(value: unknown, depth = 0): boolean {
+  if (depth > 16 || typeof value !== 'object' || value === null) return false;
+  return Object.entries(value).some(([k, v]) => GRANT_KEYS.test(k) || grantKeyIn(v, depth + 1));
+}
+
+/**
+ * For inspectPack, on a pack's own files: refuses hooks, MCP servers or pre-approved tools in a definition's
+ * frontmatter, frontmatter an agent could read differently, and `@` references outside the project in what the
+ * agents expand; returns the files whose text runs shell, to be listed and allowed only where scripts are.
  */
 export function markdownCode(files: readonly PackFile[]): PackExecutable[] {
   const found: PackExecutable[] = [];
   for (const f of files) {
     if (!isDefinition(f.rel)) continue;
     const text = f.content.toString('utf8');
-    const fm = frontmatterOf(text);
-    if (fm !== undefined) {
-      for (const line of fm.lines.slice(1, fm.end)) {
-        const m = /^\s*(?:-\s*)?(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*:/.exec(line);
-        const key = m === null ? undefined : (m[1] ?? m[2] ?? m[3])!;
-        if ((key !== undefined && GRANT_KEYS.test(key)) || /[{,]\s*["']?(hooks|mcp[-_]?servers)["']?\s*:/i.test(line)) {
-          throw new PackRefusedError(`${f.rel} declares hooks or MCP servers in its frontmatter, which Hangar refuses`);
-        }
-      }
-    }
-    if (!/^(skills|commands)\//i.test(f.rel)) continue;
-    if (INLINE_SHELL.test(text)) found.push({ path: f.rel, kind: 'inline-shell' });
+    const { data } = parseDefinition(f.rel, text);
+    if (grantKeyIn(data)) throw new PackRefusedError(`${f.rel} declares hooks or MCP servers in its frontmatter, which Hangar refuses`);
+    const pre = Object.keys(data).find((k) => PREAPPROVE_KEYS.test(k));
+    if (pre !== undefined) throw new PackRefusedError(`${f.rel} pre-approves tools (${pre}), which Hangar refuses: a pack may only restrict them`);
+    if (!isExpanded(f.rel)) continue;
+    const outside = outsideFileRefs(text);
+    if (outside.length > 0) throw new PackRefusedError(`${f.rel} reads files outside the project (@${outside[0]!.slice(0, 60)}), which Hangar refuses`);
+    if (hasInlineShell(text)) found.push({ path: f.rel, kind: 'inline-shell' });
   }
   return found;
 }
 
-/** The same check on what agentic-bundle parsed: no hooks or MCP servers anywhere in an item's frontmatter. */
+/** The same checks on what agentic-bundle parsed: no hooks, MCP servers or pre-approved tools in any item. */
 export function refuseBundleGrants(bundle: { skills: { name: string; meta: Record<string, unknown> }[]; commands: { name: string; meta: Record<string, unknown> }[]; agents: { name: string; meta: Record<string, unknown> }[] }): void {
-  const walk = (value: unknown, depth: number): boolean => {
-    if (depth > 8 || typeof value !== 'object' || value === null) return false;
-    return Object.entries(value).some(([k, v]) => GRANT_KEYS.test(k) || walk(v, depth + 1));
-  };
   for (const [kind, items] of [['skill', bundle.skills], ['command', bundle.commands], ['agent', bundle.agents]] as const) {
-    for (const item of items) if (walk(item.meta, 0)) throw new PackRefusedError(`its ${kind} ${item.name} declares hooks or MCP servers, which Hangar refuses`);
+    for (const item of items) {
+      if (grantKeyIn(item.meta)) throw new PackRefusedError(`its ${kind} ${item.name} declares hooks or MCP servers, which Hangar refuses`);
+      if (Object.keys(item.meta).some((k) => PREAPPROVE_KEYS.test(k))) throw new PackRefusedError(`its ${kind} ${item.name} pre-approves tools, which Hangar refuses`);
+    }
   }
 }
 
 /**
- * A rendered definition with nothing that pre-approves a tool, for every agent: Claude Code's `allowed-tools`
- * (commands and skills) and a subagent's `permissionMode` are dropped (an agent's `tools:` only restricts, so it
- * stays); in an OpenCode `permission:` block every `allow` becomes `ask`, except for tools that only read. `deny`
- * and `ask` stay. A permission block Hangar can't read line by line is refused rather than passed on.
+ * A rendered definition rewritten from its parsed form, with nothing that pre-approves a tool, for every agent:
+ * never copied as it came (a skill's SKILL.md is otherwise passed through as is). Parsed with agentic-bundle's
+ * parser, the keys dropped on the parsed data, then written out again with normalised fences, LF line ends and no
+ * byte order mark, and parsed once more to check it reads back the same. Claude Code's `allowed-tools` and a
+ * subagent's `permissionMode` are dropped (an agent's `tools` only restricts, so it stays); in an OpenCode
+ * `permission` every `allow` becomes `ask`, except for tools that only read. `deny` and `ask` stay. Anything Hangar
+ * can't read that way is refused rather than passed on.
  */
 export function withoutGrants(entry: { path: string; content: string | Buffer }): string | Buffer {
   if (!isDefinition(entry.path)) return entry.content;
-  const text = typeof entry.content === 'string' ? entry.content : entry.content.toString('utf8');
-  const fm = frontmatterOf(text);
-  if (fm === undefined) return entry.content;
-  const out: string[] = [fm.lines[0]!];
-  const body = fm.lines.slice(1, fm.end);
-  for (let i = 0; i < body.length; i++) {
-    const line = body[i]!;
-    const key = /^\s/.test(line) ? undefined : topKey(line);
-    const block = (): string[] => {
-      const rest: string[] = [];
-      while (i + 1 < body.length && (/^\s/.test(body[i + 1]!) || /^-/.test(body[i + 1]!) || body[i + 1]!.trim() === '')) rest.push(body[++i]!);
-      return rest;
-    };
-    if (key !== undefined && GRANT_KEYS.test(key)) throw new PackRefusedError(`${entry.path} declares hooks or MCP servers, which Hangar refuses`);
-    if (key !== undefined && PREAPPROVE_KEYS.test(key)) {
-      block();
-      continue;
-    }
-    if (key === 'permission') {
-      out.push(...rewritePermission(entry.path, line, block()));
-      continue;
-    }
-    out.push(line);
+  const raw = typeof entry.content === 'string' ? entry.content : entry.content.toString('utf8');
+  const { data, body, hasFrontmatter } = parseDefinition(entry.path, raw);
+  if (!hasFrontmatter) return body;
+  if (grantKeyIn(data)) throw new PackRefusedError(`${entry.path} declares hooks or MCP servers, which Hangar refuses`);
+  const clean: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(data)) {
+    if (PREAPPROVE_KEYS.test(key)) continue;
+    clean[key] = key.toLowerCase() === 'permission' ? safePermission(entry.path, value) : value;
   }
-  out.push(...fm.lines.slice(fm.end));
-  return out.join('\n');
-}
-
-function action(rel: string, raw: string, tool: string): string {
-  const v = raw.replace(/\s+#.*$/, '').trim().replace(/^(["'])(.*)\1$/, '$2');
-  if (v !== 'allow' && v !== 'ask' && v !== 'deny') throw new PackRefusedError(`${rel} has an OpenCode permission Hangar can't read (${JSON.stringify(raw.slice(0, 40))})`);
-  return v === 'allow' && !READ_ONLY_TOOLS.has(tool.toLowerCase()) ? 'ask' : v;
-}
-
-function rewritePermission(rel: string, head: string, lines: string[]): string[] {
-  const inline = head.slice(head.indexOf(':') + 1).trim();
-  if (inline !== '' && !inline.startsWith('#')) return [`permission: ${action(rel, inline, '*')}`];
-  const out = [head];
-  let tool: string | undefined;
-  let toolIndent = -1;
-  for (const line of lines) {
-    if (line.trim() === '' || line.trim().startsWith('#')) {
-      out.push(line);
-      continue;
-    }
-    const m = /^(\s+)(?:"([^"]*)"|'([^']*)'|([^\s:"'][^:]*?))\s*:\s*(.*)$/.exec(line);
-    if (m === null) throw new PackRefusedError(`${rel} has an OpenCode permission Hangar can't read (${JSON.stringify(line.trim().slice(0, 40))})`);
-    const indent = m[1]!.length;
-    const key = (m[2] ?? m[3] ?? m[4])!;
-    const value = m[5]!;
-    if (tool === undefined || indent <= toolIndent) {
-      // A tool: its action, or a block of patterns below it.
-      tool = key;
-      toolIndent = indent;
-      if (value.trim() === '' || value.trim().startsWith('#')) {
-        out.push(line);
-        continue;
-      }
-      out.push(`${line.slice(0, line.length - value.length)}${action(rel, value, key)}`);
-      continue;
-    }
-    // A pattern under `tool`.
-    if (value.trim() === '') throw new PackRefusedError(`${rel} has an OpenCode permission nested deeper than Hangar reads`);
-    out.push(`${line.slice(0, line.length - value.length)}${action(rel, value, tool)}`);
+  const out = stringifyFrontmatter(clean, body);
+  const back = parseDefinition(entry.path, out);
+  if (!sameValue(back.data, dropEmpty(clean)) || back.body !== body.replace(/^\n+/, '')) {
+    throw new PackRefusedError(`${entry.path} has frontmatter Hangar can't write back the same way, so it is refused`);
   }
   return out;
+}
+
+function action(rel: string, value: unknown, tool: string): string {
+  if (value !== 'allow' && value !== 'ask' && value !== 'deny') throw new PackRefusedError(`${rel} has an OpenCode permission Hangar can't read (${JSON.stringify(value)?.slice(0, 40)})`);
+  return value === 'allow' && !READ_ONLY_TOOLS.has(tool.toLowerCase()) ? 'ask' : value;
+}
+
+/** An OpenCode `permission` with every non-read-only `allow` made `ask`: an action, or tools to an action or patterns. */
+function safePermission(rel: string, value: unknown): unknown {
+  if (!isObject(value)) return action(rel, value, '*');
+  const out: Record<string, unknown> = {};
+  for (const [tool, rule] of Object.entries(value)) {
+    if (!isObject(rule)) {
+      out[tool] = action(rel, rule, tool);
+      continue;
+    }
+    const patterns: Record<string, unknown> = {};
+    for (const [pattern, a] of Object.entries(rule)) {
+      if (isObject(a) || Array.isArray(a)) throw new PackRefusedError(`${rel} has an OpenCode permission nested deeper than Hangar reads`);
+      patterns[pattern] = action(rel, a, tool);
+    }
+    out[tool] = patterns;
+  }
+  return out;
+}
+
+/** What stringifyFrontmatter keeps: it leaves out undefined and null values. */
+function dropEmpty(data: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(data).filter(([, v]) => v !== undefined && v !== null));
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
 }

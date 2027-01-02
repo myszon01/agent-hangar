@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -104,6 +105,12 @@ describe('pack folders (development)', () => {
       return;
     }
     refused(() => readPackFolder(path.join(root, 'links', 'crew-c')), /link|folder/);
+  });
+
+  it('refuses a FIFO without waiting on it', { skip: process.platform === 'win32' }, () => {
+    const dir = writeFixture(path.join(root, 'fifo', 'crew-f'), fixturePack('crew-f'));
+    execFileSync('mkfifo', [path.join(dir, 'pipe.md')]);
+    refused(() => readPackFolder(dir), /other than files and folders \(pipe\.md\)/);
   });
 
   it('refuses a hard link, as a tarball does (NTFS hard links too)', () => {

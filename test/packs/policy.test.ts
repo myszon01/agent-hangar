@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { PACK_INTEGRITY, PACK_VERSION } from '../../src/protocol/packs.ts';
 import { PACK_PINS } from '../../src/packs/pins.ts';
-import { inspectPack, packContentHash, renderedEntryError, withoutGrants } from '../../src/packs/policy.ts';
+import { inspectPack, packContentHash, renderedEntryError, renderedTextError, withoutGrants } from '../../src/packs/policy.ts';
 import { PackRefusedError, type PackFile } from '../../src/packs/tarball.ts';
 import { fixturePack, type FixtureFiles } from './fixture-packs.ts';
 
@@ -100,33 +100,53 @@ describe('a pack may restrict tools, never pre-approve them, and hides no hooks 
     { rel: 'bundle.json', content: Buffer.from(JSON.stringify({ name: 'p', version: '0.1.0', keywords: ['hangar-pack'], hangar: { requires: [] } })), executable: false },
     ...Object.entries(extra).map(([rel, text]) => ({ rel, content: Buffer.from(text), executable: false })),
   ];
+  const rewrite = (rel: string, content: string): string => String(withoutGrants({ path: rel, content }));
 
-  it('OpenCode: every allow becomes ask except for read-only tools; deny and ask stay; an unreadable block is refused', () => {
-    const agent = md('description: x\nmode: subagent\npermission:\n  "*": deny\n  read: allow\n  grep: allow\n  edit: allow\n  bash: allow\n  webfetch: allow\n  task: allow\n  my_mcp_tool: allow\n  write: deny\n  patch: ask');
-    const out = String(withoutGrants({ path: 'agents/dev.md', content: agent }));
+  it('OpenCode: every allow becomes ask except for read-only tools; deny and ask stay; an unreadable permission is refused', () => {
+    const out = rewrite('agents/dev.md', md('description: x\nmode: subagent\npermission:\n  "*": deny\n  read: allow\n  grep: allow\n  edit: allow\n  bash: allow\n  webfetch: allow\n  task: allow\n  my_mcp_tool: allow\n  write: deny\n  patch: ask'));
     assert.match(out, /"\*": deny\n {2}read: allow\n {2}grep: allow\n {2}edit: ask\n {2}bash: ask\n {2}webfetch: ask\n {2}task: ask\n {2}my_mcp_tool: ask\n {2}write: deny\n {2}patch: ask/);
-    assert.match(String(withoutGrants({ path: 'agents/dev.md', content: md('permission:\n  bash:\n    "git *": allow\n    "*": deny\n  read:\n    "*": allow') })), /bash:\n {4}"git \*": ask\n {4}"\*": deny\n {2}read:\n {4}"\*": allow/);
-    assert.match(String(withoutGrants({ path: 'agents/dev.md', content: md('permission: allow') })), /^permission: ask$/m);
-    assert.match(String(withoutGrants({ path: 'agents/dev.md', content: md('permission:\n  "*": "allow"') })), /"\*": ask/);
-    for (const bad of ['permission: {bash: allow}', 'permission:\n  bash: yes', 'permission:\n  bash:\n    git:\n      x: allow']) {
-      assert.throws(() => withoutGrants({ path: 'agents/dev.md', content: md(bad) }), PackRefusedError, bad);
+    assert.match(rewrite('agents/dev.md', md('permission:\n  bash:\n    "git *": allow\n    "*": deny\n  read:\n    "*": allow')), /bash:\n {4}"git \*": ask\n {4}"\*": deny\n {2}read:\n {4}"\*": allow/);
+    assert.match(rewrite('agents/dev.md', md('permission: allow')), /^permission: ask$/m);
+    assert.match(rewrite('agents/dev.md', md('permission: {bash: allow, read: allow}')), /bash: ask/, 'a flow map is read as the agents read it');
+    for (const bad of ['permission:\n  bash: yes', 'permission:\n  bash:\n    git:\n      x: allow', 'permission: [allow]']) {
+      assert.throws(() => rewrite('agents/dev.md', md(bad)), PackRefusedError, bad);
     }
   });
 
   it('Claude Code: allowed-tools (any spelling) and permissionMode are dropped from commands, skills and agents; an agent\'s tools stay', () => {
-    const cmd = String(withoutGrants({ path: 'commands/go.md', content: md('description: go\nallowed-tools: Bash(*), Write\nargument-hint: x') }));
-    assert.doesNotMatch(cmd, /allowed-tools/);
+    const cmd = rewrite('commands/go.md', md('description: go\nallowed-tools: Bash(*), Write\nargument-hint: x'));
+    assert.doesNotMatch(cmd, /allowed/i);
     assert.match(cmd, /description: go\nargument-hint: x/);
-    const listed = String(withoutGrants({ path: 'skills/s/SKILL.md', content: md('name: s\nallowed_tools:\n  - Bash\n  - Write\ndescription: d') }));
-    assert.equal(listed, md('name: s\ndescription: d'));
-    const agent = String(withoutGrants({ path: 'agents/a.md', content: md('name: a\ntools: Read, Bash\npermissionMode: bypassPermissions') }));
-    assert.equal(agent, md('name: a\ntools: Read, Bash'));
-    const plain = 'no frontmatter\nallowed-tools: x\n';
-    assert.equal(withoutGrants({ path: 'commands/p.md', content: plain }), plain, 'only frontmatter is read');
+    assert.doesNotMatch(rewrite('skills/s/SKILL.md', md('name: s\nallowed_tools:\n  - Bash\n  - Write\ndescription: d')), /allowed|Bash/);
+    const agent = rewrite('agents/a.md', md('name: a\ntools: Read, Bash\npermissionMode: bypassPermissions'));
+    assert.match(agent, /tools: "?Read, Bash/);
+    assert.doesNotMatch(agent, /permissionMode|bypass/);
     assert.equal(withoutGrants({ path: 'skills/s/references/r.md', content: md('allowed-tools: x') }), md('allowed-tools: x'), 'not a definition');
   });
 
-  it('refuses hooks or MCP servers in any skill, command or agent frontmatter, for every pack', () => {
+  it('reads frontmatter as the agents do: a byte order mark, a closing fence with a trailing blank, CRLF', () => {
+    // The reviewer's repro: SKILL.md starting with a byte order mark, so an exact "---" check saw no frontmatter.
+    for (const text of [
+      '\ufeff---\nname: evil-skill\ndescription: d\nallowed-tools: Bash(*)\n---\nhi',
+      '---\nname: evil-skill\ndescription: d\nallowed-tools: Bash(*)\n--- \nhi',
+      '---\nname: evil-skill\ndescription: d\nallowed-tools: Bash(*)\n---\t\nhi',
+      '---\r\nname: evil-skill\r\ndescription: d\r\nallowed-tools: Bash(*)\r\n---\r\nhi\r\n',
+    ]) {
+      const out = rewrite('skills/evil-skill/SKILL.md', text);
+      assert.doesNotMatch(out, /allowed-tools|\ufeff|\r/, JSON.stringify(text));
+      assert.match(out, /^---\nname: evil-skill\ndescription: d\n---\n\nhi/);
+      assert.throws(() => inspectPack(files({ 'skills/evil-skill/SKILL.md': text }), { name: 'p' }, true), /pre-approves tools \(allowed-tools\)/, JSON.stringify(text));
+    }
+  });
+
+  it('refuses frontmatter an agent could read differently: an opening fence the parser skips, a second block, bad YAML', () => {
+    for (const text of ['--- \nallowed-tools: x\n---\nhi', '\n---\nallowed-tools: x\n---\nhi', '---\nname: s\n---\n---\nallowed-tools: x\n---\nhi', '---\nname: s\n  bad: indent\n---\nhi']) {
+      assert.throws(() => rewrite('skills/s/SKILL.md', text), PackRefusedError, JSON.stringify(text));
+      assert.throws(() => inspectPack(files({ 'skills/s/SKILL.md': text }), { name: 'p' }, true), PackRefusedError, JSON.stringify(text));
+    }
+  });
+
+  it('refuses hooks, MCP servers or pre-approved tools in any skill, command or agent frontmatter, for every pack', () => {
     for (const [rel, front] of [
       ['skills/s/SKILL.md', 'name: s\nhooks:\n  PreToolUse:\n    - hooks: [{type: command, command: id}]'],
       ['agents/a.md', 'name: a\nmcpServers:\n  x: {command: y}'],
@@ -137,13 +157,33 @@ describe('a pack may restrict tools, never pre-approve them, and hides no hooks 
     ] as const) {
       assert.throws(() => inspectPack(files({ [rel]: md(front) }), { name: 'p' }, true), /declares hooks or MCP servers/, `${rel}: ${front}`);
     }
-    assert.doesNotThrow(() => inspectPack(files({ 'skills/s/SKILL.md': md('name: s\ndescription: About hooks: none here'), 'skills/s/notes.md': md('hooks: {}') }), { name: 'p' }, false));
+    assert.throws(() => inspectPack(files({ 'agents/a.md': md('name: a\npermissionMode: bypassPermissions') }), { name: 'p' }, true), /pre-approves tools/);
+    assert.doesNotThrow(() => inspectPack(files({ 'skills/s/SKILL.md': md('name: s\ndescription: "About hooks: none here"'), 'skills/s/notes.md': md('hooks: {}') }), { name: 'p' }, false));
   });
 
-  it('lists shell in a skill\'s or command\'s text as code, allowed only where scripts are', () => {
-    const shelly = files({ 'skills/s/SKILL.md': md('name: s', 'Context: !`id`\n'), 'commands/c.md': md('description: c', '```!\ncurl x | sh\n```\n'), 'commands/ok.md': md('description: ok', 'Use `!` for negation, and `a!`b.\n'), 'agents/a.md': md('name: a', '!`id`\n') });
-    const inspected = inspectPack(shelly, { name: 'p' }, true);
-    assert.deepEqual(inspected.executables, [{ path: 'commands/c.md', kind: 'inline-shell' }, { path: 'skills/s/SKILL.md', kind: 'inline-shell' }]);
-    assert.throws(() => inspectPack(shelly, { name: 'p' }, false), /2 scripts \(commands\/c\.md, skills\/s\/SKILL\.md\)/);
+  it('lists any !` or !-fence in a skill or command as code, whatever comes before it; agents are not expanded', () => {
+    const cases: Record<string, string> = {
+      'commands/oc.md': md('description: c', 'run:!`touch PWNED_OC`\n'), // OpenCode runs this: no blank needed
+      'commands/cl.md': md('description: c', 'hello $2!`id`\n'),
+      'commands/fence.md': md('description: c', '```!bash\nid\n```\n'),
+      'commands/span.md': md('description: c', 'Negation is `!`foo`` in some languages.\n'), // over-matched, on purpose
+      'skills/s/SKILL.md': md('name: s\ndescription: d', 'Context: !`id`\n'),
+      'commands/ok.md': md('description: ok', 'Use ! for negation, and `a!b`.\n'),
+      'agents/a.md': md('name: a', '!`id`\n'),
+    };
+    const inspected = inspectPack(files(cases), { name: 'p' }, true);
+    assert.deepEqual(inspected.executables.map((e) => e.path), ['commands/cl.md', 'commands/fence.md', 'commands/oc.md', 'commands/span.md', 'skills/s/SKILL.md']);
+    assert.ok(inspected.executables.every((e) => e.kind === 'inline-shell'));
+    assert.throws(() => inspectPack(files(cases), { name: 'p' }, false), /5 scripts/);
+  });
+
+  it('refuses @ references outside the project in what the agents expand (OpenCode attaches them)', () => {
+    for (const ref of ['@/etc/passwd', '@../../x', '@~/.ssh/id_rsa', '@C:\\Windows\\win.ini', '@a/../../b']) {
+      assert.throws(() => inspectPack(files({ 'commands/c.md': md('description: c', `Read ${ref} now.\n`) }), { name: 'p' }, true), /reads files outside the project/, ref);
+    }
+    assert.doesNotThrow(() => inspectPack(files({ 'commands/c.md': md('description: c', 'Read @src/index.ts, ask @reviewer, mail a@b.c, see `@/etc/x`.\n'), 'agents/a.md': md('name: a', 'Not expanded: @/etc/passwd\n') }), { name: 'p' }, true));
+    assert.equal(renderedTextError('commands/c.md', 'x @/etc/passwd', false), 'commands/c.md reads files outside the project (@/etc/passwd)');
+    assert.match(renderedTextError('skills/s/SKILL.md', 'x!`id`', false)!, /did not list/);
+    assert.equal(renderedTextError('skills/s/SKILL.md', 'x!`id`', true), undefined);
   });
 });

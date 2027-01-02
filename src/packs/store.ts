@@ -10,7 +10,7 @@ import path from 'node:path';
 import { PACK_LIMITS, packOrder, packPathError, packText, type PackChoice, type PackItem, type PackLayout, type PackSourceRef, type PackView } from '../protocol/packs.ts';
 import { packInstructions, readBundle, renderPack, type Bundle, type Entry } from './bundle-adapter.ts';
 import { PACK_PINS, type PackPin } from './pins.ts';
-import { inspectPack, packContentHash, refuseBundleGrants, renderedEntryError, withoutGrants } from './policy.ts';
+import { inspectPack, packContentHash, refuseBundleGrants, renderedEntryError, renderedTextError, withoutGrants } from './policy.ts';
 import { readPackFolder } from './folder.ts';
 import { DevelopmentFolderSource, NpmPinnedSource, type PackCandidate, type PackSource, type PackTrust, type TarballFetcher } from './sources.ts';
 import { PackRefusedError, type PackFile } from './tarball.ts';
@@ -123,7 +123,8 @@ export class PackStore {
     const instructions: string[] = [];
     let total = 0;
     for (const name of resolved.order) {
-      const { bundle } = this.#packs.get(name)!;
+      const { bundle, view } = this.#packs.get(name)!;
+      const shellListed = view.executables.some((e) => e.kind === 'inline-shell');
       const dir = layout.oneFolder ? path.join(base, layout.target) : path.join(base, name);
       if (!folders.includes(dir)) folders.push(dir);
       const entries = renderPack(bundle!, layout.target, dir, (m) => this.#o.log?.(`pack ${name}: ${m}`));
@@ -133,7 +134,7 @@ export class PackStore {
         const key = `${dir}\0${entry.path.toLowerCase()}`;
         if (written.has(key)) throw new PackRefusedError(`${name} writes ${entry.path}, which another chosen pack writes too`);
         written.add(key);
-        const refused = renderedEntryError(layout.target, entry.path, entryJson(entry));
+        const refused = renderedEntryError(layout.target, entry.path, entryJson(entry)) ?? renderedTextError(entry.path, entry.content, shellListed);
         if (refused !== undefined) throw new PackRefusedError(`${name}: ${refused}`);
         if (written.size > RENDER_LIMITS.maxEntries) throw new PackRefusedError(`the chosen packs render more than ${RENDER_LIMITS.maxEntries} files`);
         total += writeEntry(dir, entry, base);

@@ -307,7 +307,7 @@ describe('pack store: what a session gets restricts tools and never pre-approves
         'agents/crew-core-helper.md': '---\nname: crew-core-helper\ndescription: Helps.\ntools: [read, grep, bash, edit]\n---\n\nHelp.\n',
         // agentic-bundle renders a command's tools as Claude Code's allowed-tools, and passes SKILL.md through.
         'commands/crew-core-go.md': '---\ndescription: Runs it.\ntools: [bash, write]\n---\n\nGo.\n',
-        'skills/crew-core-skill/SKILL.md': '---\nname: crew-core-skill\ndescription: The skill.\nallowed-tools: Bash(*)\n---\n\nDo it.\n',
+
       },
     }));
     const store = new PackStore({ stateDir: fresh(), developmentPacks: dev });
@@ -324,7 +324,12 @@ describe('pack store: what a session gets restricts tools and never pre-approves
     const cmd = readFileSync(path.join(cl.folders[0]!, 'commands', 'crew-core-go.md'), 'utf8');
     assert.doesNotMatch(cmd, /allowed-tools/i);
     assert.match(cmd, /description: Runs it\./);
-    assert.doesNotMatch(readFileSync(path.join(cl.folders[0]!, 'skills', 'crew-core-skill', 'SKILL.md'), 'utf8'), /allowed-tools/i);
+    // A pack's own allowed-tools is refused outright, BOM or not (policy tests); render's, from a command's tools, is dropped.
+    const bom = path.join(root, 'dev-grants-bom');
+    writeFixture(path.join(bom, 'crew-core'), fixturePack('crew-core', { extra: { 'skills/crew-core-skill/SKILL.md': '\ufeff---\nname: crew-core-skill\ndescription: d\nallowed-tools: Bash(*)\n---\nhi' } }));
+    const refusing = new PackStore({ stateDir: fresh(), developmentPacks: bom });
+    await refusing.load();
+    assert.match(refusing.views()[0]!.error!, /pre-approves tools/);
     assert.match(readFileSync(path.join(cl.folders[0]!, 'agents', 'crew-core-helper.md'), 'utf8'), /^tools: .*Bash/im, 'an agent\'s tools only restrict');
   });
 
