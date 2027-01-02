@@ -6,6 +6,7 @@ import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { AgentAdapter, AgentAdapters } from '../../src/agents/adapter.ts';
+import { runAsync } from '../../src/cli/main.ts';
 import { commandCwd, homeAliases, renderReport, runDoctor, tildeAll, tildePath, versionToken, type DoctorInputs } from '../../src/cli/doctor.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'hangar-doctor-'));
@@ -46,6 +47,8 @@ describe('agent-hangar doctor', () => {
     mkdirSync(path.join(hangar, 'state'), { recursive: true, mode: 0o700 });
     mkdirSync(path.join(hangar, 'config'), { recursive: true });
     writeFileSync(path.join(hangar, 'config', 'settings.json'), JSON.stringify({ v: 1, developmentPacks: path.join(home, 'secret-dev-packs'), runUnverifiedDevelopmentScripts: true }));
+    mkdirSync(path.join(home, 'secret-dev-packs', 'crew-usage-litellm'), { recursive: true });
+    writeFileSync(path.join(home, 'secret-dev-packs', 'crew-usage-litellm', 'bundle.json'), '{}');
     writeFileSync(path.join(hangar, 'state', 'usage.json'), JSON.stringify({ v: 1, prefs: { providers: ['crew-usage-litellm/litellm'] } }));
     const record = path.join(root, 'claude-record.json');
     const adapters: AgentAdapters = new Map([
@@ -179,5 +182,88 @@ describe('agent-hangar doctor', () => {
     assert.ok(!stdout.includes(home) && !stdout.includes(JSON.stringify(home).slice(1, -1)));
     assert.ok(!stdout.includes(PLANTED));
     assert.deepEqual(snapshot(home), before, 'nothing created under the home or AGENT_HANGAR_HOME');
+  });
+  it('settings.json that is not JSON, a missing development folder and a usage extension without its pack each warn', async () => {
+    const home = path.join(root, 'settings-home');
+    const hangar = path.join(home, 'h');
+    mkdirSync(path.join(hangar, 'config'), { recursive: true });
+    mkdirSync(path.join(hangar, 'state'), { recursive: true });
+    const base = { version: '0.1.0', adapters: new Map() as unknown as AgentAdapters, env: { PATH: '', AGENT_HANGAR_HOME: hangar }, platform: process.platform, arch: process.arch, nodeVersion: 'v24.0.0', home, ptyError: () => undefined, health: async () => ({ state: 'none' as const }), hostUp: async () => false };
+    const byId = async (pins: DoctorInputs['pins'] = {}) => new Map((await runDoctor({ ...base, pins })).checks.map((c) => [c.id, c]));
+
+    writeFileSync(path.join(hangar, 'config', 'settings.json'), '{ not json');
+    let checks = await byId();
+    assert.equal(checks.get('settings')!.status, 'warn');
+    assert.match(checks.get('settings')!.detail, /settings\.json is ignored \(.+\); Hangar uses the defaults/);
+    assert.ok(!checks.get('settings')!.detail.includes(home) || renderReport({ version: '', platform: '', checks: [checks.get('settings')!] }, false, home, process.platform).includes('~'));
+
+    writeFileSync(path.join(hangar, 'config', 'settings.json'), JSON.stringify({ developmentPacks: path.join(home, 'gone') }));
+    writeFileSync(path.join(hangar, 'state', 'usage.json'), JSON.stringify({ v: 1, prefs: { providers: ['crew-usage-litellm/litellm'] } }));
+    checks = await byId();
+    assert.equal(checks.get('development-packs')!.status, 'warn');
+    assert.match(checks.get('development-packs')!.detail, /folder is missing or holds no pack/);
+    assert.equal(checks.get('usage-providers')!.status, 'warn', 'its pack is gone');
+    assert.match(checks.get('usage-providers')!.fix!, /Turn it off in Account usage/);
+
+    // Released pins: an unreleased one (no integrity) doesn't count as there.
+    writeFileSync(path.join(hangar, 'config', 'settings.json'), '{}');
+    checks = await byId({ 'crew-usage-litellm': { version: '0.1.0', integrity: null } } as unknown as DoctorInputs['pins']);
+    assert.equal(checks.get('usage-providers')!.status, 'warn');
+    assert.equal(checks.get('config')!.status, 'ok');
+  });
+
+  it('a file or a bad record in place of a folder fails a check, never throws; status and doctor print JSON, no stack, no home', { timeout: 120_000 }, async () => {
+    const main = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
+    const cli = (home: string, args: string[]) => new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      const env = { ...process.env, HOME: home, USERPROFILE: home, AGENT_HANGAR_HOME: path.join(home, 'hangar') };
+      execFile(process.execPath, [main, ...args], { env, timeout: 50_000 }, (error, stdout, stderr) => resolve({ code: error === null ? 0 : typeof error.code === 'number' ? error.code : -1, stdout, stderr }));
+    });
+    const layouts: [string, string | undefined, (hangar: string) => void][] = [
+      ['state is a file', 'state', (h) => writeFileSync(path.join(h, 'state'), 'x')],
+      ['config is a file', 'config', (h) => writeFileSync(path.join(h, 'config'), 'x')],
+      ['runtime is a file', 'runtime', (h) => writeFileSync(path.join(h, 'run'), 'x')],
+      ['coordinator.json is a folder', undefined, (h) => mkdirSync(path.join(h, 'state', 'coordinator.json'), { recursive: true })],
+      ['coordinator.json is not JSON', undefined, (h) => { mkdirSync(path.join(h, 'state'), { recursive: true }); writeFileSync(path.join(h, 'state', 'coordinator.json'), '{ nope'); }],
+    ];
+    const unprivileged = process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0;
+    if (unprivileged) layouts.push(['state cannot be entered', 'state', (h) => { mkdirSync(path.join(h, 'state'), { recursive: true }); chmodSync(path.join(h, 'state'), 0o000); }]);
+    for (const [name, failing, make] of layouts) {
+      const home = mkdtempSync(path.join(root, 'broken-'));
+      mkdirSync(path.join(home, 'hangar'));
+      make(path.join(home, 'hangar'));
+      try {
+        for (const args of [['doctor', '--json'], ['doctor'], ['status', '--json'], ['status']]) {
+          const r = await cli(home, args);
+          const all = r.stdout + r.stderr;
+          assert.ok(!/\n\s+at /.test(all), `${name}, ${args.join(' ')}: no stack\n${all}`);
+          assert.ok(!all.includes(home), `${name}, ${args.join(' ')}: no home path\n${all}`);
+          if (args[1] === '--json') assert.doesNotThrow(() => JSON.parse(r.stdout), `${name}, ${args.join(' ')}: JSON\n${r.stdout}`);
+          if (args[0] === 'status') assert.equal(r.code, 1, `${name}: status exits 1`);
+          if (args[0] === 'doctor' && failing !== undefined) {
+            assert.equal(r.code, 1, `${name}: doctor exits 1`);
+            if (args[1] === '--json') {
+              const report = JSON.parse(r.stdout) as { checks: { id: string; status: string; detail: string }[] };
+              const check = report.checks.find((c) => c.id === failing);
+              assert.equal(check?.status, 'fail', `${name}: ${JSON.stringify(report.checks)}`);
+              assert.match(check!.detail, /^~/, 'the ~ path');
+            }
+          }
+        }
+      } finally {
+        if (unprivileged) chmodSync(path.join(home, 'hangar', 'state'), 0o700);
+      }
+    }
+  });
+
+  it('every command but help and --version refuses a Node.js older than 24, first', async () => {
+    for (const command of [['start', '--no-open'], ['open'], ['host'], ['doctor'], ['status'], ['stop'], ['paths']]) {
+      let err = '';
+      const code = await runAsync(command, { out: () => {}, err: (t) => { err += t; }, nodeVersion: 'v22.11.0' });
+      assert.equal(code, 1, command.join(' '));
+      assert.equal(err, 'agent-hangar: Agent Hangar needs Node.js 24 or newer; this is v22.11.0.\n');
+    }
+    let out = '';
+    assert.equal(await runAsync(['--version'], { out: (t) => { out += t; }, err: () => {}, nodeVersion: 'v22.11.0' }), 0);
+    assert.match(out, /^\d+\.\d+\.\d+/);
   });
 });

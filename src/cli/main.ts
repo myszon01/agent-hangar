@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { CoordinatorRunningError, defaultAdapters, runCoordinator } from '../coordinator/main.ts';
 import { runHost } from '../host/main.ts';
 import { coordinatorHealth, CoordinatorUnreachableError, DashboardOpenError, findCoordinator, openDashboard, stopCoordinator } from './dashboard.ts';
-import { defaultDoctorInputs, homeAliases, hostListening, renderReport, runDoctor } from './doctor.ts';
+import { defaultDoctorInputs, errorLine, homeAliases, hostListening, MIN_NODE_MAJOR, renderReport, runDoctor, tildeAll } from './doctor.ts';
 import { HangarPathError, resolveHangarPaths, type HangarPaths } from '../platform/paths.ts';
 
 /** "Claude Code, Codex, OpenCode and pi": the agents this build launches, from the adapter registry. */
@@ -47,6 +47,56 @@ function readVersion(): string {
 export interface Io {
   out: (text: string) => void;
   err: (text: string) => void;
+  /** The Node.js version to check (tests); process.version otherwise. */
+  nodeVersion?: string;
+}
+
+/**
+ * The refusal for a Node.js older than Hangar needs, or undefined. package.json's `engines` only warns at install,
+ * and an old Node can get far enough to make folders and then hang, so every command checks first.
+ */
+export function nodeTooOld(version: string): string | undefined {
+  const major = Number(/^v?(\d+)/.exec(version)?.[1] ?? 0);
+  return major >= MIN_NODE_MAJOR ? undefined : `Agent Hangar needs Node.js ${MIN_NODE_MAJOR} or newer; this is ${version}.`;
+}
+
+/** An error as one line with the home folder as ~: never a stack, never the full home path. */
+function redactedError(error: unknown): string {
+  return tildeAll(errorLine(error), homeAliases(homedir(), process.env, process.platform), process.platform);
+}
+
+async function doctor(json: boolean, io: Io): Promise<number> {
+  const inputs = defaultDoctorInputs(readVersion(), defaultAdapters());
+  const report = await runDoctor(inputs);
+  io.out(renderReport(report, json, homeAliases(inputs.home, inputs.env, inputs.platform), inputs.platform));
+  return report.checks.some((c) => c.status === 'fail') ? 1 : 0;
+}
+
+async function status(json: boolean, io: Io): Promise<number> {
+  const resolved = paths(io);
+  if (resolved === undefined) return 1;
+  let health: Awaited<ReturnType<typeof coordinatorHealth>>;
+  try {
+    health = await coordinatorHealth(resolved);
+  } catch (error) {
+    // A file where the state folder should be, say: say so in one line, and where to look.
+    const message = `can't read Hangar's state: ${redactedError(error)} (\`agent-hangar doctor\` says more)`;
+    if (json) io.out(`${JSON.stringify({ state: 'unreadable', error: message })}\n`);
+    else io.err(`agent-hangar status: ${message}\n`);
+    return 1;
+  }
+  let host = false;
+  try {
+    host = await hostListening(resolved);
+  } catch {
+    // Unknown counts as not running; doctor names the reason.
+  }
+  if (json) io.out(`${JSON.stringify({ ...health, host })}\n`);
+  else if (health.state === 'answers') io.out(`Running: pid ${health.pid}, version ${health.version}, since ${health.startedAt}\nDashboard: ${health.url} (\`agent-hangar open\` signs you in)\nSession host: ${host ? 'running' : 'not running'}\n`);
+  else if (health.state === 'none' || health.state === 'stale') io.out(`Not running. \`agent-hangar start\` starts it.${host ? '\nA session host is still running (it keeps sessions alive until the next start).' : ''}\n`);
+  else if (health.state === 'not-answering') io.out(`The coordinator (pid ${health.pid}) is running but doesn't answer on port ${health.port}.\n`);
+  else if (health.state === 'other-protocol') io.out(`Something on port ${health.port} answers, but not as this version of Agent Hangar.\n`);
+  return health.state === 'answers' ? 0 : 1;
 }
 
 function paths(io: Io): HangarPaths | undefined {
@@ -198,6 +248,13 @@ const KNOWN_COMMANDS = new Set(Object.keys(COMMAND_HELP));
 
 /** Commands that run until stopped. Everything else is synchronous (`run`). */
 export async function runAsync(argv: readonly string[], io: Io): Promise<number> {
+  // Help and --version do nothing, so they answer on any Node; every other command checks it first.
+  const informational = argv.length === 0 || ['help', '--help', '-h', '--version', '-v'].includes(argv[0]!);
+  const tooOld = informational ? undefined : nodeTooOld(io.nodeVersion ?? process.version);
+  if (tooOld !== undefined) {
+    io.err(`agent-hangar: ${tooOld}\n`);
+    return 1;
+  }
   // `<command> --help` (or -h) prints the help, whatever the command.
   if (argv.length > 1 && KNOWN_COMMANDS.has(argv[0]!) && (argv.includes('--help') || argv.includes('-h'))) {
     io.out(COMMAND_HELP[argv[0]!]!);
@@ -242,22 +299,15 @@ export async function runAsync(argv: readonly string[], io: Io): Promise<number>
       return 2;
     }
     const json = argv.includes('--json');
-    if (argv[0] === 'doctor') {
-      const inputs = defaultDoctorInputs(readVersion(), defaultAdapters());
-      const report = await runDoctor(inputs);
-      io.out(renderReport(report, json, homeAliases(inputs.home, inputs.env, inputs.platform), inputs.platform));
-      return report.checks.some((c) => c.status === 'fail') ? 1 : 0;
+    try {
+      return await (argv[0] === 'doctor' ? doctor(json, io) : status(json, io));
+    } catch (error) {
+      // Each check catches its own errors; this is the last guard: one redacted line (or JSON), never a stack.
+      const message = redactedError(error);
+      if (json) io.out(`${JSON.stringify({ error: message })}\n`);
+      else io.err(`agent-hangar ${argv[0]}: ${message}\n`);
+      return 1;
     }
-    const resolved = paths(io);
-    if (resolved === undefined) return 1;
-    const health = await coordinatorHealth(resolved);
-    const host = await hostListening(resolved);
-    if (json) io.out(`${JSON.stringify({ ...health, host })}\n`);
-    else if (health.state === 'answers') io.out(`Running: pid ${health.pid}, version ${health.version}, since ${health.startedAt}\nDashboard: ${health.url} (\`agent-hangar open\` signs you in)\nSession host: ${host ? 'running' : 'not running'}\n`);
-    else if (health.state === 'none' || health.state === 'stale') io.out(`Not running. \`agent-hangar start\` starts it.${host ? '\nA session host is still running (it keeps sessions alive until the next start).' : ''}\n`);
-    else if (health.state === 'not-answering') io.out(`The coordinator (pid ${health.pid}) is running but doesn't answer on port ${health.port}.\n`);
-    else if (health.state === 'other-protocol') io.out(`Something on port ${health.port} answers, but not as this version of Agent Hangar.\n`);
-    return health.state === 'answers' ? 0 : 1;
   }
   if (argv[0] === 'host') {
     if (argv.length > 1) {
