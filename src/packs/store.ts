@@ -91,6 +91,7 @@ export class PackStore {
   #packs = new Map<string, Loaded>();
   readonly #refusals = new Map<string, string>();
   #loading: Promise<void> | undefined;
+  readonly #loaded: (() => void)[] = [];
 
   constructor(options: PackStoreOptions) {
     this.#o = options;
@@ -106,8 +107,21 @@ export class PackStore {
 
   /** Loads every pack once (again after `reload`). Never throws: a pack that can't be used has an error. */
   load(): Promise<void> {
-    this.#loading ??= this.#loadAll();
+    this.#loading ??= this.#loadAll().then(() => {
+      for (const fn of this.#loaded) {
+        try {
+          fn();
+        } catch {
+          // A listener's failure is its own.
+        }
+      }
+    });
     return this.#loading;
+  }
+
+  /** Called after every load, the first and each reload (the usage providers re-check consent then). */
+  onLoaded(fn: () => void): void {
+    this.#loaded.push(fn);
   }
 
   /** Packs come from a development folder, read again each time the dashboard asks. */

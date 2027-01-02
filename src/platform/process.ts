@@ -139,6 +139,10 @@ export function runBoundedDetailed(
       settled = true;
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', onAbort);
+      // A grandchild that left the group (setsid) can hold the pipes open past the kill: close our ends, so no
+      // descriptor outlives the run.
+      child.stdout?.destroy();
+      child.stdin?.destroy();
       resolve(value);
     };
     options.signal?.addEventListener('abort', onAbort, { once: true });

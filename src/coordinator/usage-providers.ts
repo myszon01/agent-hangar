@@ -11,7 +11,7 @@
  * or past 64 KiB of output. At most one run of a provider at a time, and never more often than once a minute.
  */
 import { runBoundedDetailed, type BoundedResult } from '../platform/process.ts';
-import { USAGE_PROVIDER_LIMITS, USAGE_PROVIDER_PROTOCOL, parseProviderAnswer, providerKey, providerMayRead, type ProviderAnswer } from '../protocol/usage-provider.ts';
+import { USAGE_PROVIDER_LIMITS, USAGE_PROVIDER_PROTOCOL, parseProviderAnswer, providerGrant, providerKey, providerMayRead, type ProviderAnswer } from '../protocol/usage-provider.ts';
 import type { PackStore } from '../packs/store.ts';
 import type { DeclaredProvider, UsageManager } from './usage.ts';
 
@@ -23,8 +23,11 @@ interface Running {
   busy: boolean;
 }
 
+/** What the runner needs of the pack store. */
+export type ProviderPacks = Pick<PackStore, 'views' | 'load' | 'providerRun' | 'onLoaded'>;
+
 export interface ProviderRunnerOptions {
-  packs: PackStore;
+  packs: ProviderPacks;
   usage: UsageManager;
   env: NodeJS.ProcessEnv;
   log: (line: string) => void;
@@ -76,9 +79,40 @@ export class ProviderRunner {
         script: p.script,
         intervalSeconds: p.intervalSeconds,
         env: p.env,
+        grant: providerGrant(pack.version, pack.source),
         ...(pack.error !== undefined && { unavailable: `its pack can't be used: ${pack.error}` }),
       })),
     );
+  }
+
+  /**
+   * Connects the runner to the usage prefs and the pack store: after every pack load (at start, on a reload, and
+   * when the person turns one on or off) the providers turned on are checked against the packs
+   * (UsageManager.reconcileProviders), then exactly those still on run. It always reads the prefs as they are
+   * then, never a list captured before the load, so a slow load can't turn back on one turned off meanwhile.
+   */
+  follow(): void {
+    const { packs, usage } = this.#o;
+    packs.onLoaded(() => this.#settle());
+    usage.setProviderSource(
+      () => this.declared(),
+      () => {
+        // Off takes effect at once, before any load; on waits for the packs.
+        this.sync(usage.prefs.providers.filter((k) => this.#running.has(k)));
+        void packs.load().then(() => this.#settle());
+      },
+    );
+  }
+
+  #settle(): void {
+    const { packs, usage } = this.#o;
+    const views = packs.views();
+    usage.reconcileProviders((name) => {
+      const view = views.find((p) => p.name === name);
+      return view === undefined ? 'missing' : view.error !== undefined ? 'failed' : 'loaded';
+    });
+    this.sync(usage.prefs.providers);
+    usage.publish();
   }
 
   /** Runs exactly the providers in `enabled`: new ones at once and then on their interval; others stop now. */

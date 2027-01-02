@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -41,7 +41,7 @@ function setup(name: string, env: Record<string, string>) {
   const seen = path.join(root, `${name}-seen.jsonl`);
   appendFileSync(seen, '');
   const runner = new ProviderRunner({ packs, usage, env: { ...process.env, ...env, FAKE_SEEN: seen, AGENT_HANGAR_HOOK_TOKEN: 'secret', MY_PROVIDER_SETTING: 'kept', AWS_SECRET_ACCESS_KEY: 'not-for-it', GITHUB_TOKEN: 'not-for-it' }, log: () => {} });
-  usage.setProviderSource(() => runner.declared(), (enabled) => runner.sync(enabled));
+  runner.follow();
   const seenRuns = () => readFileSync(seen, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as { input: string; args: string[]; cwd: string; names: string[]; mine: string });
   return { packs, usage, runner, warnings, seenRuns };
 }
@@ -132,20 +132,72 @@ describe('usage providers (usage-provider/1)', () => {
     const dev = path.join(root, 'no-scripts');
     writeFixture(path.join(dev, 'crew-usage-fake'), fixturePack('crew-usage-fake', { bare: true, manifest: { hangar: { requires: [], usageProviders: [{ id: 'fake', label: 'Fake', command: ['usage/fake.mjs'] }] } }, extra: { 'usage/fake.mjs': SCRIPT } }));
     const packs = new PackStore({ stateDir: path.join(root, 'no-scripts-state'), developmentPacks: dev });
+    const usage = new UsageManager({ state: path.join(root, 'no-scripts-usage'), events: new EventLog('u'), log: () => {}, warn: () => {} });
+    const runner = new ProviderRunner({ packs, usage, env: process.env, log: () => {} });
+    runner.follow();
     await packs.load();
     const [view] = packs.views();
     assert.match(view!.error ?? '', /usage\/fake\.mjs.*runUnverifiedDevelopmentScripts/);
-    const usage = new UsageManager({ state: path.join(root, 'no-scripts-usage'), events: new EventLog('u'), log: () => {}, warn: () => {} });
-    const runner = new ProviderRunner({ packs, usage, env: process.env, log: () => {} });
-    usage.setProviderSource(() => runner.declared(), (enabled) => runner.sync(enabled));
     assert.equal(runner.declared().length, 0, 'a refused pack offers no provider');
     // Turned on anyway (the API takes any <pack>/<id>): it is refused at the run, and never runs.
     usage.setPrefs({ providers: ['crew-usage-fake/fake'] });
     await new Promise((r) => setTimeout(r, 50));
     await runner.idle();
     const [row] = usage.view().providers;
+    // Its pack is there but refused: the choice stays (a failed fetch mustn't take it away), and it never runs.
+    assert.deepEqual(usage.prefs.providers, ['crew-usage-fake/fake']);
     assert.match(row!.unavailable ?? '', /isn't loaded or no longer declares it/);
     assert.match(row!.lastError ?? '', /the pack crew-usage-fake can't be used: .*runUnverifiedDevelopmentScripts/);
+    runner.stop();
+  });
+
+  it('consent: a provider no pack declares is dropped after a load; a changed pack is turned off and marked updated', async () => {
+    const { packs, usage, runner, seenRuns } = setup('consent', { FAKE_ANSWER: 'ok' });
+    await packs.load();
+    usage.setPrefs({ providers: ['crew-usage-fake/fake', 'crew-gone/x'] });
+    await new Promise((r) => setTimeout(r, 50));
+    await runner.idle();
+    assert.deepEqual(usage.prefs.providers, ['crew-usage-fake/fake'], 'crew-gone/x has no pack: dropped, not kept for a pack that appears later');
+    assert.equal(seenRuns().length, 1);
+    // The pack changes version on disk, and is read again: the provider is off until turned on again.
+    const manifest = path.join(root, 'consent', 'crew-usage-fake', 'bundle.json');
+    writeFileSync(manifest, readFileSync(manifest, 'utf8').replace('"version":"0.1.0"', '"version":"0.1.1"'));
+    await packs.reload();
+    assert.deepEqual(usage.prefs.providers, []);
+    const [row] = usage.view().providers;
+    assert.equal(row!.updated, true);
+    assert.equal(row!.enabled, false);
+    assert.equal(usage.view().providerCards.length, 0);
+    usage.setPrefs({ providers: ['crew-usage-fake/fake'] });
+    await new Promise((r) => setTimeout(r, 50));
+    await runner.idle();
+    assert.equal(usage.view().providers[0]!.updated, undefined, 'turned on again: consent to 0.1.1');
+    assert.deepEqual(usage.prefs.providers, ['crew-usage-fake/fake']);
+    await packs.reload();
+    assert.deepEqual(usage.prefs.providers, ['crew-usage-fake/fake'], 'the same version again: still on');
+    runner.stop();
+  });
+
+  it('a slow pack load never turns back on a provider turned off meanwhile', async () => {
+    const { packs, usage, runner, seenRuns } = setup('race', { FAKE_ANSWER: 'ok' });
+    await packs.load();
+    // The load the "on" waits for is slow (say a reload for GET /api/packs); the one after "off" is quick, so the
+    // earlier one finishes last, with a provider list that is out of date by then.
+    let release!: () => void;
+    const slow = new Promise<void>((r) => (release = r));
+    const realLoad = packs.load.bind(packs);
+    let calls = 0;
+    packs.load = () => (++calls === 1 ? slow.then(realLoad) : realLoad());
+    usage.setPrefs({ providers: ['crew-usage-fake/fake'] }); // on: waits for the slow load
+    usage.setPrefs({ providers: [] }); // off again: its quick load settles first
+    await new Promise((r) => setTimeout(r, 50));
+    release();
+    await slow;
+    await new Promise((r) => setTimeout(r, 100));
+    await runner.idle();
+    assert.deepEqual(usage.prefs.providers, []);
+    assert.equal(seenRuns().length, 0, 'it never ran');
+    assert.equal(usage.view().providers[0]!.enabled, false);
     runner.stop();
   });
 });

@@ -65,4 +65,35 @@ describe('runBoundedDetailed', () => {
     assert.deepEqual(await run, { kind: 'aborted' });
     assert.ok(Date.now() - started < 3000);
   });
+
+  it('closes its ends of the pipes when a grandchild that left the group still holds them', { skip: process.platform !== 'linux' }, async () => {
+    const { readdirSync, readFileSync, mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    const dir = mkdtempSync(path.join(tmpdir(), 'bounded-fd-'));
+    const pidFile = path.join(dir, 'pid');
+    // The command starts a grandchild in its own session (out of reach of the group kill) that inherits stdout.
+    const code = `const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { detached: true, stdio: ['ignore', 'inherit', 'ignore'] }); require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); setInterval(() => {}, 1000);`;
+    const fds = () => readdirSync('/proc/self/fd').length;
+    const before = fds();
+    const grandchildren: number[] = [];
+    try {
+      for (let i = 0; i < 3; i++) {
+        assert.deepEqual(await runBoundedDetailed(process.execPath, ['-e', code], { env: process.env, timeoutMs: 700, maxBytes: 1024 }), { kind: 'timeout' });
+        grandchildren.push(Number(readFileSync(pidFile, 'utf8')));
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      // Counted while the grandchildren still hold the pipes: none of our ends may stay open.
+      assert.ok(fds() <= before + 1, `descriptors before ${before}, after ${fds()}`);
+    } finally {
+      for (const pid of grandchildren) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

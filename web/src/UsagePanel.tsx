@@ -163,7 +163,8 @@ function Providers({ providers, enabled, onChanged }: { providers: ProviderView[
                 {p.label} (from {p.pack}, third-party)
               </span>
             </label>
-            <p className={`note${p.lastError !== undefined || p.unavailable !== undefined ? ' warn' : ''}`} id={`${id}-note`}>
+            <p className={`note${p.lastError !== undefined || p.unavailable !== undefined || p.updated === true ? ' warn' : ''}`} id={`${id}-note`}>
+              {p.updated === true && 'Its pack was updated (a new version or source), so it was turned off: turn it on again to run the new code. '}
               {p.unavailable !== undefined
                 ? `Can't run: ${p.unavailable}.`
                 : `Third-party code: Hangar runs its script ${p.script} every ${p.intervalSeconds >= 120 ? `${Math.round(p.intervalSeconds / 60)} min` : `${p.intervalSeconds} s`} once you turn it on. It gets your PATH, home, locale and proxy settings${p.env.length > 0 ? ` and ${p.env.join(', ')}` : ''}, none of your other environment; it keeps its own credentials, and Hangar shows only its answer.`}

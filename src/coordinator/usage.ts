@@ -32,7 +32,13 @@ export interface UsageView {
 }
 
 /** A provider as a pack declares it, for the panel (what the store knows; the run state is added here). */
-export type DeclaredProvider = Omit<ProviderView, 'enabled' | 'lastRunMs' | 'lastError' | 'note'>;
+export type DeclaredProvider = Omit<ProviderView, 'enabled' | 'lastRunMs' | 'lastError' | 'note' | 'updated'> & {
+  /** What turning it on consents to: its pack's version and source (providerGrant). */
+  grant: string;
+};
+
+/** Where a provider's pack stands after a load: loaded, there but refused or failed, or not there at all. */
+export type ProviderPackState = 'loaded' | 'failed' | 'missing';
 
 interface ProviderState {
   lastRunMs?: number;
@@ -57,6 +63,10 @@ export class UsageManager {
   #onProviders: (enabled: readonly string[]) => void = () => {};
   readonly #providers = new Map<string, ProviderState>();
   readonly #providerWarned = new Map<string, string[]>();
+  /** For each provider turned on, what the person consented to (its pack's version and source). */
+  readonly #grants = new Map<string, string>();
+  /** Turned off because its pack's version or source changed: the panel says "updated, turn on again". */
+  readonly #updated = new Set<string>();
   #prefs: UsagePrefs;
   readonly #accounts = new Map<string, StoredAccount>();
   #writing: Promise<void> = Promise.resolve();
@@ -84,6 +94,36 @@ export class UsageManager {
     this.#prefs = file.prefs;
     for (const a of file.accounts) this.#accounts.set(a.account.key, a);
     for (const w of file.providerWarned) this.#providerWarned.set(w.key, w.warned);
+    for (const g of file.providerGrants) this.#grants.set(g.key, g.grant);
+  }
+
+  /**
+   * After a pack load: a provider turned on stays on only if its pack loaded, still declares it, and is the
+   * version and source the person turned it on for. One whose pack is gone, or that it no longer declares, is
+   * dropped; one whose pack changed is turned off and marked "updated". One whose pack is there but can't be used
+   * (a refused pack, a failed fetch) stays on and never runs, so a network error doesn't take the choice away.
+   */
+  reconcileProviders(packState: (pack: string) => ProviderPackState): void {
+    const declared = this.#declared();
+    const keep: string[] = [];
+    for (const key of this.#prefs.providers) {
+      const state = packState(key.slice(0, key.lastIndexOf('/')));
+      const d = declared.find((p) => p.key === key);
+      if (state === 'failed') keep.push(key);
+      else if (state === 'missing' || d === undefined) this.#log(`usage: provider ${key} turned off: no loaded pack declares it`);
+      else if (this.#grants.get(key) !== d.grant) {
+        this.#updated.add(key);
+        this.#log(`usage: provider ${key} turned off: its pack changed since it was turned on`);
+      } else keep.push(key);
+    }
+    if (keep.length === this.#prefs.providers.length) return;
+    for (const key of this.#prefs.providers) {
+      if (keep.includes(key)) continue;
+      this.forgetProvider(key);
+      this.#grants.delete(key);
+    }
+    this.#prefs = { ...this.#prefs, providers: keep };
+    this.#save();
   }
 
   /** Where the panel's list of declared providers comes from (the pack store). */
@@ -136,7 +176,15 @@ export class UsageManager {
   }
 
   setPrefs(patch: Partial<UsagePrefs>): UsageView {
+    const before = this.#prefs.providers;
     this.#prefs = { ...this.#prefs, ...patch };
+    // Turning one on consents to its pack as it is now; turning it off forgets that.
+    for (const key of this.#prefs.providers) {
+      if (before.includes(key)) continue;
+      this.#grants.set(key, this.#declared().find((d) => d.key === key)?.grant ?? '');
+      this.#updated.delete(key);
+    }
+    for (const key of before) if (!this.#prefs.providers.includes(key)) this.#grants.delete(key);
     for (const key of [...this.#providers.keys()]) if (!this.#prefs.providers.includes(key)) this.forgetProvider(key);
     if (patch.providers !== undefined) this.#onProviders(this.#prefs.providers);
     this.#save();
@@ -192,7 +240,7 @@ export class UsageManager {
     for (const key of enabled) {
       if (declared.some((d) => d.key === key)) continue;
       const cut = key.lastIndexOf('/');
-      providers.push(this.#providerView({ key, pack: key.slice(0, cut), id: key.slice(cut + 1), label: key.slice(cut + 1), script: '', intervalSeconds: 60, env: [], unavailable: 'its pack isn\'t loaded or no longer declares it' }, true));
+      providers.push(this.#providerView({ key, pack: key.slice(0, cut), id: key.slice(cut + 1), label: key.slice(cut + 1), script: '', intervalSeconds: 60, env: [], grant: '', unavailable: 'its pack isn\'t loaded or no longer declares it' }, true));
     }
     const providerCardViews = providers.flatMap((p) => {
       const state = this.#providers.get(p.key);
@@ -203,12 +251,16 @@ export class UsageManager {
 
   #providerView(d: DeclaredProvider, enabled: boolean): ProviderView {
     const state = enabled ? this.#providers.get(d.key) : undefined;
+    // The grant stays here: the view says what runs, not what was consented to.
+    const { grant, ...declared } = d;
+    void grant;
     return {
-      ...d,
+      ...declared,
       enabled,
       ...(state?.lastRunMs !== undefined && { lastRunMs: state.lastRunMs }),
       ...(state?.lastError !== undefined && { lastError: state.lastError }),
       ...(state?.note !== undefined && { note: state.note }),
+      ...(!enabled && this.#updated.has(d.key) && { updated: true }),
     };
   }
 
@@ -232,7 +284,7 @@ export class UsageManager {
     this.#writing = this.#writing.then(async () => {
       if (!this.#dirty) return;
       this.#dirty = false;
-      await writeFileAtomic(this.#file, `${JSON.stringify({ v: 1, prefs: this.#prefs, accounts: [...this.#accounts.values()], providerWarned: [...this.#providerWarned].map(([key, warned]) => ({ key, warned })) })}\n`, { ensureDir: true });
+      await writeFileAtomic(this.#file, `${JSON.stringify({ v: 1, prefs: this.#prefs, accounts: [...this.#accounts.values()], providerWarned: [...this.#providerWarned].map(([key, warned]) => ({ key, warned })), providerGrants: [...this.#grants].map(([key, grant]) => ({ key, grant })) })}\n`, { ensureDir: true });
     }).catch((error: unknown) => this.#log(`usage: could not save ${this.#file}: ${error instanceof Error ? error.message : String(error)}`));
   }
 }

@@ -198,18 +198,9 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
   };
   // Usage providers (usage-provider/1): only those the person turned on, from the loaded packs.
   const providers = new ProviderRunner({ packs, usage, env: options.agentEnv ?? process.env, log });
-  usage.setProviderSource(() => providers.declared(), (enabled) => {
-    void packs.load().then(() => {
-      providers.sync(enabled);
-      usage.publish();
-    });
-  });
-  if (usage.prefs.providers.length > 0) {
-    void packs.load().then(() => {
-      providers.sync(usage.prefs.providers);
-      usage.publish();
-    });
-  }
+  providers.follow();
+  // Packs load once at start, so Account usage lists the providers without opening New session first.
+  void packs.load();
   let requestStop!: (value: { logout: boolean }) => void;
   const stopRequested = new Promise<{ logout: boolean }>((resolve) => (requestStop = resolve));
   const server = new CoordinatorServer({

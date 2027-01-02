@@ -467,6 +467,8 @@ export interface UsageFile {
   accounts: StoredAccount[];
   /** Per usage-provider card (`<provider>#<account>`): the windows already warned about, as in StoredAccount. */
   providerWarned: { key: string; warned: string[] }[];
+  /** What the person consented to for each provider turned on: its pack's version and source (providerGrant). */
+  providerGrants: { key: string; grant: string }[];
 }
 
 /** `unusedCardMs`: a sign-in no session has used or reported for this long has no card (client A, 8c). */
@@ -495,7 +497,7 @@ export function sanitizeWarned(raw: unknown): string[] {
 
 /** state/usage.json read back: every part checked, unknown or broken parts dropped, sizes bounded. */
 export function sanitizeUsageFile(raw: unknown): UsageFile {
-  const out: UsageFile = { prefs: { ...DEFAULT_USAGE_PREFS, providers: [] }, accounts: [], providerWarned: [] };
+  const out: UsageFile = { prefs: { ...DEFAULT_USAGE_PREFS, providers: [] }, accounts: [], providerWarned: [], providerGrants: [] };
   if (!isRecord(raw)) return out;
   if (isRecord(raw['prefs'])) {
     if (typeof raw['prefs']['codexPlanLimits'] === 'boolean') out.prefs.codexPlanLimits = raw['prefs']['codexPlanLimits'];
@@ -505,6 +507,10 @@ export function sanitizeUsageFile(raw: unknown): UsageFile {
   }
   for (const w of Array.isArray(raw['providerWarned']) ? raw['providerWarned'].slice(0, USAGE_FILE_LIMITS.maxAccounts) : []) {
     if (isRecord(w) && typeof w['key'] === 'string' && w['key'].length <= 260 && /^[@a-z0-9._/-]+#[a-z0-9_-]{1,40}$/.test(w['key'])) out.providerWarned.push({ key: w['key'], warned: sanitizeWarned(w['warned']) });
+  }
+  for (const g of Array.isArray(raw['providerGrants']) ? raw['providerGrants'].slice(0, 20) : []) {
+    // A grant that doesn't read back is no grant: its provider is asked about again.
+    if (isRecord(g) && typeof g['key'] === 'string' && out.prefs.providers.includes(g['key']) && typeof g['grant'] === 'string' && g['grant'].length <= 600) out.providerGrants.push({ key: g['key'], grant: g['grant'] });
   }
   const seen = new Set<string>();
   for (const a of Array.isArray(raw['accounts']) ? raw['accounts'].slice(0, USAGE_FILE_LIMITS.maxAccounts) : []) {

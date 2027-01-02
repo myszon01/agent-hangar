@@ -1285,6 +1285,12 @@ describe('dashboard (browser)', () => {
       const page = await context.newPage();
       const { errors } = await watch(page);
       await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+      // The packs load when the coordinator starts: Account usage lists the provider before New session is opened.
+      {
+        const panel = page.locator('.usage-panel');
+        if ((await panel.getByRole('button', { name: /Account usage/ }).getAttribute('aria-expanded')) !== 'true') await panel.getByRole('button', { name: /Account usage/ }).click();
+        await panel.getByRole('checkbox', { name: 'Fake proxy (from crew-usage-fake, third-party)' }).waitFor();
+      }
       await page.getByRole('button', { name: 'New session' }).click();
       const packs = page.getByRole('group', { name: 'Packs (optional)' });
       await packs.getByRole('checkbox', { name: /crew-core 0\.1\.0/ }).waitFor();

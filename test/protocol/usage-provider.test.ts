@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { isProviderKey, parseProviderAnswer, parseUsageProviderDecls, providerCards, providerKey, providerMayRead, type ProviderView } from '../../src/protocol/usage-provider.ts';
+import { deniedEnvName, isProviderKey, parseProviderAnswer, parseUsageProviderDecls, providerCards, providerGrant, providerKey, providerMayRead, type ProviderView } from '../../src/protocol/usage-provider.ts';
 import { parseUsagePrefsPatch, sanitizeUsageFile, warnWindows } from '../../src/protocol/usage.ts';
 
 const now = Date.UTC(2027, 0, 2, 12);
@@ -40,6 +40,50 @@ describe('usage-provider/1: the declaration', () => {
       [{ id: 'a', label: 'x', command: ['usage/a.mjs', ...Array.from({ length: 9 }, () => 'x')] }],
     ];
     for (const b of bad) assert.throws(() => parseUsageProviderDecls(b), Error, JSON.stringify(b).slice(0, 80));
+  });
+
+  it('a provider may not ask for variables that load code, change trust, or are given already', () => {
+    const decl = (env: string[]) => () => parseUsageProviderDecls([{ id: 'a', label: 'A', command: ['usage/a.mjs'], env }]);
+    const families = {
+      'given already': ['PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'TMP', 'XDG_CONFIG_HOME', 'HTTPS_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'LANG', 'LC_ALL', 'TZ'],
+      node: ['NODE_OPTIONS', 'NODE_PATH', 'NODE_TLS_REJECT_UNAUTHORIZED', 'NODE_V8_COVERAGE'],
+      npm: ['NPM_CONFIG_PREFIX', 'NPM_TOKEN'],
+      loader: ['LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'GCONV_PATH', 'MY_PRELOAD'],
+      shell: ['BASH_ENV', 'ENV'],
+      hangar: ['AGENT_HANGAR_HOOK_TOKEN'],
+      'git and ssh': ['GIT_SSH_COMMAND', 'GIT_CONFIG_GLOBAL', 'SSH_AUTH_SOCK'],
+      tls: ['OPENSSL_CONF', 'SSL_CERT_FILE', 'SSL_CERT_DIR'],
+      interpreters: ['PYTHONPATH', 'PYTHONSTARTUP', 'PERL5OPT', 'PERLLIB', 'RUBYOPT', 'RUBYLIB'],
+    };
+    for (const [family, names] of Object.entries(families)) {
+      for (const n of names) {
+        assert.ok(deniedEnvName(n) !== undefined, `${family}: ${n}`);
+        if (/^[A-Z][A-Z0-9_]*$/.test(n)) assert.throws(decl([n]), new RegExp(`asks for ${n}`), `${family}: ${n}`);
+      }
+    }
+    for (const n of ['LITELLM_PROXY_URL', 'LITELLM_API_KEY', 'OPENROUTER_API_KEY', 'MY_NODE_URL']) assert.equal(deniedEnvName(n), undefined, n);
+    // Checked again where the environment is built: a denied name never passes, whatever the declaration said.
+    assert.equal(providerMayRead('NODE_OPTIONS', ['NODE_OPTIONS'], false), false);
+    assert.equal(providerMayRead('LD_PRELOAD', ['LD_PRELOAD'], false), false);
+    assert.equal(providerMayRead('node_options', ['NODE_OPTIONS'], true), false);
+  });
+
+  it('a provider\'s id or label may not read like Hangar\'s own cards', () => {
+    for (const id of ['claude', 'codex', 'opencode', 'pi', 'agent-hangar', 'claude-code', 'hangar']) {
+      assert.throws(() => parseUsageProviderDecls([{ id, label: 'X', command: ['usage/a.mjs'] }]), /reads like one of Hangar's own cards/, id);
+    }
+    for (const label of ['Claude', 'Claude Code', 'claude-code', 'CODEX', 'OpenCode', 'Pi', 'Agent Hangar', 'Claude\u200bCode', 'Co\u2060dex']) {
+      assert.throws(() => parseUsageProviderDecls([{ id: 'a', label, command: ['usage/a.mjs'] }]), /reads like one of Hangar's own cards/, label);
+    }
+    assert.equal(parseUsageProviderDecls([{ id: 'claude-proxy', label: 'Claude proxy spend', command: ['usage/a.mjs'] }])[0]!.label, 'Claude proxy spend');
+  });
+
+  it('consent covers the pack\'s version and source', () => {
+    const npm = { kind: 'npm', package: '@myszon01/crew-usage-litellm', version: '0.1.0', integrity: 'sha512-a' };
+    assert.notEqual(providerGrant('0.1.0', npm), providerGrant('0.1.1', { ...npm, version: '0.1.1' }));
+    assert.notEqual(providerGrant('0.1.0', npm), providerGrant('0.1.0', { ...npm, integrity: 'sha512-b' }));
+    assert.notEqual(providerGrant('0.1.0', npm), providerGrant('0.1.0', { kind: 'development', folder: '/x' }));
+    assert.equal(providerGrant('0.1.0', npm), providerGrant('0.1.0', { ...npm }));
   });
 
   it('a provider reads only an allowlist of the environment, and what it declared', () => {
@@ -98,6 +142,8 @@ describe('usage-provider/1: the answer', () => {
     assert.deepEqual(parseProviderAnswer('{"protocol":"usage-provider/1","error":"401 from the proxy\\n\\u001b[31m"}', now), { ok: false, error: '401 from the proxy [31m' });
     // Bidirectional overrides and marks are dropped: a label can't read backwards or hide text.
     assert.deepEqual(parseProviderAnswer('{"protocol":"usage-provider/1","error":"key \\u202etxt.exe\\u2066 \\u200fok\\u0085"}', now), { ok: false, error: 'key txt.exe ok' });
+    // Zero-width and format characters too: nothing hidden inside a word.
+    assert.deepEqual(parseProviderAnswer('{"protocol":"usage-provider/1","error":"Cl\\u200bau\\u200dde\\u2060 \\ufeffx\\u00ady\\u2064z"}', now), { ok: false, error: 'Cl au de x y z' });
     assert.match((parseProviderAnswer(`{"protocol":"usage-provider/1","accounts":[],"note":"${'x'.repeat(70_000)}"}`, now) as { error: string }).error, /over 64 KiB/);
   });
 

@@ -1465,7 +1465,12 @@ provider that reports usage Hangar can't read itself, LiteLLM being the referenc
   `hangar.usageProviders`, at most 4, each `{id, label, command, intervalSeconds?}`: `id` lowercase letters, digits
   and `-`; `command` a script under the pack's `usage/` folder (`.mjs`, `.cjs` or `.js`) and at most 8 plain
   arguments; `intervalSeconds` 60 to 3600 (default 60); `env`, at most 8 variable names (`[A-Z][A-Z0-9_]{0,63}`)
-  it reads from the person's environment. Nothing else is accepted (no env values, no shell, no binary),
+  it reads from the person's environment, never one given to every provider already (`PATH`, `HOME`, …) nor one
+  that changes what a program loads or trusts (`deniedEnvName`: `NODE_*`, `NPM_*`, `LD_*`, `DYLD_*`,
+  `AGENT_HANGAR_*`, `GIT_*`, `SSH_*`, `OPENSSL_*`, `SSL_CERT_*`, `PYTHON*`, `PERL*`, `RUBY*`, `BASH_ENV`, `ENV`,
+  `GCONV_PATH`, `*_PRELOAD`; checked again when the environment is built). Its id and label may not read like
+  one of Hangar's own cards (claude, claude code, codex, opencode, pi, agent hangar, hangar, compared on letters
+  and digits). Nothing else is accepted (no env values, no shell, no binary),
   and a provider is named `<pack>/<id>`. It is code, so the pack policy ([9](#9-packs-hangar-crew)) treats the
   script as an executable: allowed where a pack's code is, listed in the launcher's "Runs as code", and any other
   file under `usage/` refuses the pack.
@@ -1478,12 +1483,13 @@ provider that reports usage Hangar can't read itself, LiteLLM being the referenc
   keys, tokens) never reach it and the row lists what it asked for (on Windows, Node's process layer also adds the
   system's own folder and user names, such as `WINDIR` and `USERNAME`, which hold no secret); the line
   `usage-provider/1` on stdin and nothing else, in its own process group (its tree on Windows). At most one run
-  of a provider at a time, on its interval; ended with everything it started at 10 s or past 64 KiB of output.
+  of a provider at a time, on its interval; ended with everything it started at 10 s or past 64 KiB of output,
+  and Hangar's ends of its pipes closed then, so a grandchild that left the group can't keep a descriptor open.
 - **The answer**, one JSON object on stdout: `{protocol: "usage-provider/1", accounts: [{id, label, windows?:
   [{key, label?, usedPercent, resetsAt?, windowMinutes?}], spend?: {usd, budgetUsd?, resetsAt?}, limits?: {rpm?,
   tpm?}}], note?}`, or `{protocol, error}`. Up to 10 accounts and 6 windows each; percentages clamped to 0 to
-  1000, times in epoch seconds and only up to 40 days ahead, text stripped of control characters and bidirectional
-  marks and overrides and cut, and the dashboard renders all of it as text. A
+  1000, times in epoch seconds and only up to 40 days ahead, text stripped of control characters, zero-width and
+  format characters, and bidirectional marks and overrides, and cut, and the dashboard renders all of it as text. A
   budget becomes a **Budget** window (spend over budget), so the warning reads it like any other window. What
   doesn't fit is dropped; an answer that isn't `usage-provider/1` is dropped whole, and its reason shown on the
   provider's row.
@@ -1504,9 +1510,13 @@ provider that reports usage Hangar can't read itself, LiteLLM being the referenc
   nothing. Each enabled extension has its own enablement, revoked by turning it off: Hangar stops running it at
   once and forgets its cards. If push is ever added, each extension gets its own revocable token, stored as a
   hash like the hook tokens (and this section changes with a maintainer decision).
-- **Never auto-installed or enabled**: a pack's provider is listed, and runs only after the person turns it on
-  (`prefs.providers` in `usage.json`). One still turned on whose pack isn't loaded stays listed, so it can be
-  turned off.
+- **Never auto-installed or enabled**: a pack's provider is listed (the packs load when the coordinator starts),
+  and runs only after the person turns it on (`prefs.providers` in `usage.json`). Turning it on consents to its
+  pack at that version and from that source (`providerGrants`). After every pack load the choices are checked
+  again, with the prefs as they are then: one whose pack is gone or no longer declares it is dropped, not kept
+  for a pack that appears later; one whose pack's version or source changed is turned off and listed as
+  "updated, turn on again"; one whose pack is there but can't be used (refused, or a failed fetch) stays on,
+  listed with why, and never runs.
 - **Untrusted output**: validated against the `usage-provider/1` shape, clamped as above, size-capped, and
   rate-limited; a malformed or oversized answer is dropped and said on the card.
 - **Cards** are labelled "reported by <extension>, third-party"; the warning applies; the spend cap does not by

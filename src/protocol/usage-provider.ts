@@ -46,10 +46,32 @@ export function providerMayRead(name: string, declared: readonly string[], caseI
   const norm = (n: string) => (caseInsensitive ? n.toUpperCase() : n);
   const n = norm(name);
   if (n.startsWith('AGENT_HANGAR_')) return false;
-  return [...PROVIDER_BASE_ENV, ...declared].some((allowed) => norm(allowed) === n) || /^LC_[A-Z_]{1,30}$/.test(n);
+  if (PROVIDER_BASE_ENV.some((allowed) => norm(allowed) === n) || /^LC_[A-Z_]{1,30}$/.test(n)) return true;
+  // A declared name, checked again here: one the declaration couldn't ask for never passes.
+  return declared.some((d) => norm(d) === n && deniedEnvName(d) === undefined);
 }
 
 const ENV_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+/**
+ * Why a provider may not ask for `name`, or undefined if it may: names in the base set (already given, and PATH or
+ * HOME redirected would change what it runs), and the families that load code or change how a program or TLS
+ * behaves (NODE_OPTIONS, LD_PRELOAD, DYLD_INSERT_LIBRARIES, BASH_ENV, …).
+ */
+export function deniedEnvName(name: string): string | undefined {
+  const n = name.toUpperCase();
+  if (PROVIDER_BASE_ENV.some((b) => b.toUpperCase() === n) || n.startsWith('LC_')) return 'is given to every provider already';
+  if (/^(?:NODE_|NPM_|LD_|DYLD_|AGENT_HANGAR_|GIT_|SSH_|OPENSSL_|SSL_CERT_|PYTHON|PERL|RUBY)/.test(n)) return 'can change what the program loads or trusts';
+  if (['BASH_ENV', 'ENV', 'GCONV_PATH'].includes(n) || n.endsWith('_PRELOAD')) return 'can change what the program loads or trusts';
+  return undefined;
+}
+
+/** Names Hangar's own cards use: a provider's id or label may not read like one of them (compared on letters and digits). */
+const RESERVED_NAMES = ['claude', 'claudecode', 'codex', 'opencode', 'pi', 'agenthangar', 'hangar'];
+
+function reservedName(text: string): boolean {
+  return RESERVED_NAMES.includes(text.toLowerCase().replace(/[^a-z0-9]+/g, ''));
+}
 
 /** What a pack's `bundle.json` says under `hangar.usageProviders`, checked. */
 export interface UsageProviderDecl {
@@ -68,9 +90,12 @@ const PROVIDER_ID = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 const SCRIPT_PATH = /^usage\/[A-Za-z0-9._-]{1,80}\.(?:mjs|cjs|js)$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f\u2028\u2029]/;
-/** Control characters, line separators, and the bidirectional marks and overrides that could make text read otherwise. */
+/**
+ * Control characters, line separators, zero-width and format characters, and the bidirectional marks and overrides:
+ * anything that could make text read otherwise than it is, or hide part of it.
+ */
 // eslint-disable-next-line no-control-regex
-const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]+/g;
+const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]+/g;
 
 /** One line of plain text, or undefined. */
 function line(value: unknown, max: number): string | undefined {
@@ -92,10 +117,12 @@ export function parseUsageProviderDecls(raw: unknown): UsageProviderDecl[] {
     for (const key of Object.keys(entry)) if (!['id', 'label', 'command', 'intervalSeconds', 'env'].includes(key)) throw new Error(`${at} has an unknown key ${JSON.stringify(key.slice(0, 40))}`);
     const { id, command } = entry;
     if (typeof id !== 'string' || !PROVIDER_ID.test(id)) throw new Error(`${at} has no valid id`);
+    if (reservedName(id)) throw new Error(`${at} has the id ${id}, which reads like one of Hangar's own cards`);
     if (seen.has(id)) throw new Error(`${at} repeats the id ${id}`);
     seen.add(id);
     const label = line(entry['label'], USAGE_PROVIDER_LIMITS.maxLabelChars);
     if (label === undefined) throw new Error(`${at} has no label`);
+    if (reservedName(label)) throw new Error(`${at} has the label ${JSON.stringify(label)}, which reads like one of Hangar's own cards`);
     if (!Array.isArray(command) || command.length < 1 || command.length > USAGE_PROVIDER_LIMITS.maxArgs + 1) throw new Error(`${at} "command" is not [script, …up to ${USAGE_PROVIDER_LIMITS.maxArgs} arguments]`);
     const [script, ...args] = command as unknown[];
     if (typeof script !== 'string' || !SCRIPT_PATH.test(script) || script.split('/').some((p) => p === '..' || p === '.')) throw new Error(`${at} "command" must start with a script under usage/ (.mjs, .cjs or .js)`);
@@ -107,8 +134,12 @@ export function parseUsageProviderDecls(raw: unknown): UsageProviderDecl[] {
       throw new Error(`${at} "intervalSeconds" must be a whole number from ${USAGE_PROVIDER_LIMITS.minIntervalSeconds} to ${USAGE_PROVIDER_LIMITS.maxIntervalSeconds}`);
     }
     const env = entry['env'] ?? [];
-    if (!Array.isArray(env) || env.length > USAGE_PROVIDER_LIMITS.maxEnv || env.some((n) => typeof n !== 'string' || !ENV_NAME.test(n) || n.startsWith('AGENT_HANGAR_')) || new Set(env).size !== env.length) {
-      throw new Error(`${at} "env" must be a list of at most ${USAGE_PROVIDER_LIMITS.maxEnv} different variable names (A-Z, 0-9, _), none of Hangar's own`);
+    if (!Array.isArray(env) || env.length > USAGE_PROVIDER_LIMITS.maxEnv || env.some((n) => typeof n !== 'string' || !ENV_NAME.test(n)) || new Set(env).size !== env.length) {
+      throw new Error(`${at} "env" must be a list of at most ${USAGE_PROVIDER_LIMITS.maxEnv} different variable names (A-Z, 0-9, _)`);
+    }
+    for (const n of env as string[]) {
+      const why = deniedEnvName(n);
+      if (why !== undefined) throw new Error(`${at} "env" asks for ${n}, which ${why}`);
     }
     return { id, label, script, args: args as string[], intervalSeconds: interval, env: env as string[] };
   });
@@ -243,6 +274,8 @@ export interface ProviderView {
   enabled: boolean;
   /** Why it can't run now, e.g. the pack isn't loaded or may not run code. */
   unavailable?: string;
+  /** It was on, and its pack's version or source changed since: off until the person turns it on again. */
+  updated?: boolean;
   /** The last run's outcome: when, and what went wrong if it did. */
   lastRunMs?: number;
   lastError?: string;
@@ -266,6 +299,11 @@ export interface ProviderCardView {
 }
 
 export const PROVIDER_WARNING_TEXT = 'A warning only: Hangar doesn\'t pause or stop anything. Usage is as the extension reports it (third-party).';
+
+/** What turning a provider on consents to: its pack at this version from this source. A change asks again. */
+export function providerGrant(version: string, source: { kind: string; package?: string; version?: string; integrity?: string; folder?: string }): string {
+  return source.kind === 'npm' ? `${version} npm ${source.package ?? ''}@${source.version ?? ''} ${source.integrity ?? ''}` : `${version} development ${source.folder ?? ''}`;
+}
 
 export function providerSource(pack: string): string {
   return `Reported by ${pack}, third-party`;
