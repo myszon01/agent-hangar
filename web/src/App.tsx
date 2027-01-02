@@ -11,7 +11,7 @@ import type { AgentInfo } from '../../src/protocol/api.ts';
 import { needsYou, needsYouText } from '../../src/protocol/inbox.ts';
 import { Inbox } from './Inbox.tsx';
 import { MODEL_RULE, isAgentKind, isModelName, statusUnknown, type AgentKind, type SessionView } from '../../src/protocol/session.ts';
-import { ApiError, api, followEvents, signIn, type DashboardState } from './api.ts';
+import { ApiError, REQUEST_TIMEOUT_MS, api, followEvents, isAborted, signIn, type DashboardState } from './api.ts';
 import { Terminal } from './Terminal.tsx';
 import { Sidebar } from './Sidebar.tsx';
 import { UsagePanel } from './UsagePanel.tsx';
@@ -19,6 +19,8 @@ import { restoreWarning } from './restore-warning.ts';
 import { Palette, ShortcutsDialog, type PaletteEntry } from './Palette.tsx';
 import { announce, type AnnounceState } from './announce.ts';
 import { usePending } from './pending.ts';
+import { PackPicker, packChoice } from './Packs.tsx';
+import type { PackView } from '../../src/protocol/packs.ts';
 import { SHORTCUTS, globalAction, shortcutKeys, shortcutsAllowedAt, type GlobalAction } from './shortcuts.ts';
 
 /** The rule the shortcuts follow, as the help dialog and try-it state it. */
@@ -265,6 +267,8 @@ export function App() {
   // The session whose terminal is open: it stays on screen (last output) after the session ends.
   const [confirmRemove, setConfirmRemove] = useState(false);
   const { pending, start } = usePending();
+  /** The launch request on its way, if any: Cancel in the launcher aborts it. */
+  const launchAbort = useRef<AbortController | undefined>(undefined);
   // Esc on the removal question puts focus back on Close & remove, as a dialog returns it to its opener.
   const closeButton = useRef<HTMLButtonElement>(null);
   const refocusClose = useRef(false);
@@ -275,10 +279,26 @@ export function App() {
     }
   }, [confirmRemove]);
   const [error, setError] = useState<string | undefined>();
+  // A launch's refusal is shown inside the launcher's modal dialog, where the person is (the page behind it is inert).
+  const [launchError, setLaunchError] = useState<string | undefined>();
   const [launching, setLaunching] = useState(false);
+  // Packs chosen before the launcher opens (the palette's pack entries); cleared when it closes.
+  const [launchPacks, setLaunchPacks] = useState<string[]>([]);
+  const [palettePacks, setPalettePacks] = useState<PackView[]>([]);
   const [connection, setConnection] = useState<'ok' | 'lost' | 'impostor'>('ok');
   const inboxRef = useRef<HTMLElement | null>(null);
   const [palette, setPalette] = useState(false);
+  // The palette lists the packs: asked each time it opens (a development folder may have changed).
+  useEffect(() => {
+    if (!palette) return;
+    let current = true;
+    void api<{ packs: PackView[] }>('GET', '/api/packs')
+      .then((r) => current && setPalettePacks(r.packs))
+      .catch(() => current && setPalettePacks([]));
+    return () => {
+      current = false;
+    };
+  }, [palette]);
   const [help, setHelp] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
   /** Where focus was when a dialog opened: it goes back there when the dialog closes without acting. */
@@ -454,6 +474,16 @@ export function App() {
       if (focusMode) toggleFocusMode();
       focusLater('.sidebar [data-session][aria-current="true"], .sidebar button');
     } },
+    // Each pack: a new session with it chosen (a pack that can't be used says why, and opens the launcher too).
+    ...palettePacks.map((p) => ({
+      id: `pack:${p.name}`,
+      label: `New session with pack ${p.name} ${p.version}`,
+      hint: p.error !== undefined ? "can't be used" : p.source.kind === 'development' ? 'development, not verified' : p.verified ? 'verified' : '',
+      run: () => {
+        setLaunchPacks(p.error === undefined ? [p.name] : []);
+        setLaunching(true);
+      },
+    })),
   ];
   const paletteActions = (id: string): PaletteEntry[] => {
     const s = sessions.get(id);
@@ -596,16 +626,37 @@ export function App() {
             {error} <button type="button" onClick={() => setError(undefined)}>Dismiss</button>
           </div>
         )}
-        {launching && state !== undefined && <Launcher groups={state.groups} onCancel={() => {
+        {launching && state !== undefined && <Launcher groups={state.groups} initialPacks={launchPacks} error={launchError} onCancel={() => {
+          // Cancel stops waiting for a launch on its way: that frees Start for the next launcher, and its answer,
+          // if it still comes, closes nothing (the session may still start, and then shows in the sidebar).
+          launchAbort.current?.abort();
+          launchAbort.current = undefined;
+          setLaunchError(undefined);
           setLaunching(false);
+          setLaunchPacks([]);
           restoreFocus();
-        }} onLaunch={(body) => start('launch', () => run(async () => {
-          // A new group goes with the launch: the coordinator makes it only once the session has started.
-          const res = await api<{ session: SessionView; launchToken?: string }>('POST', '/api/sessions', body);
-          launchedHere.current.set(res.session.id, Promise.resolve(res.launchToken));
-          setLaunching(false);
-          setSelected(res.session.id);
-        }))} />}
+        }} onLaunch={(body) => start('launch', async () => {
+          const abort = new AbortController();
+          launchAbort.current = abort;
+          setLaunchError(undefined);
+          try {
+            // A new group goes with the launch: the coordinator makes it only once the session has started.
+            const res = await api<{ session: SessionView; launchToken?: string }>('POST', '/api/sessions', body, undefined, { signal: abort.signal, timeoutMs: REQUEST_TIMEOUT_MS });
+            launchedHere.current.set(res.session.id, Promise.resolve(res.launchToken));
+            // Only the launcher that asked closes: a newer one (this one cancelled and another opened) stays.
+            if (launchAbort.current !== abort) return;
+            setLaunchError(undefined);
+            setLaunching(false);
+            setLaunchPacks([]);
+            setSelected(res.session.id);
+          } catch (e) {
+            if (isAborted(e)) return;
+            if (launchAbort.current === abort) setLaunchError(e instanceof ApiError && e.code === 'timeout' ? `${e.message} The session may still start: check the sidebar.` : e instanceof Error ? e.message : String(e));
+          } finally {
+            if (launchAbort.current === abort) launchAbort.current = undefined;
+            await refresh();
+          }
+        })} />}
         {current === undefined ? (
           <div className="center">
             {state?.sessions.length ? (
@@ -627,6 +678,7 @@ export function App() {
                 <h2>{current.name}</h2>
                 <p className="cwd">{current.cwd}</p>
                 {current.hidden && <p className="note">Hidden from the sidebar; it still counts in "need you" and the inbox.</p>}
+                {current.packs.length > 0 && <p className="note">Packs: {current.packs.join(', ')}</p>}
                 {(current.spend !== null || current.spendCap !== null) && (
                   <p className="spend">
                     {current.spend !== null && <span>Spend: {spendText(current.spend)}</span>}
@@ -719,13 +771,13 @@ export function App() {
   );
 }
 
-type LaunchBody = { kind: AgentKind; cwd: string; name?: string; model?: string; spendCapUsd?: number; groupId?: string; newGroup?: string };
+type LaunchBody = { kind: AgentKind; cwd: string; name?: string; model?: string; spendCapUsd?: number; groupId?: string; newGroup?: string; packs?: string[] };
 
 /** The launcher's Group field: automatic (by repository), a custom group, or a new one named here. */
 const AUTO_GROUP = '';
 const NEW_GROUP = 'new';
 
-function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (body: LaunchBody) => Promise<void> }) {
+function Launcher(props: { groups: GroupModel; initialPacks: string[]; error: string | undefined; onCancel: () => void; onLaunch: (body: LaunchBody) => Promise<void> }) {
   // One launch at a time: while its request is on its way, Start does nothing (a held Enter, a double click).
   const { pending: launchPending, start: launchOnce } = usePending();
   const starting = launchPending('launch');
@@ -737,6 +789,8 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
   const [model, setModel] = useState('');
   const [cap, setCap] = useState('');
   const [agents, setAgents] = useState<AgentInfo[] | undefined>();
+  const [packs, setPacks] = useState<PackView[] | undefined>();
+  const [chosenPacks, setChosenPacks] = useState<string[]>(props.initialPacks);
   const [kind, setKind] = useState<AgentKind>(() => {
     const last = localStorage.getItem('agent-hangar:last-kind');
     return isAgentKind(last) ? last : 'claude';
@@ -745,7 +799,17 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
     void api<{ agents: AgentInfo[] }>('GET', '/api/agents')
       .then((r) => setAgents(r.agents))
       .catch(() => setAgents([]));
+    void api<{ packs: PackView[] }>('GET', '/api/packs')
+      .then((r) => setPacks(r.packs))
+      .catch(() => setPacks([]));
   }, []);
+  // After a refused start, the packs' cards say why too (a pack whose names clash with the person's config).
+  useEffect(() => {
+    if (props.error === undefined) return;
+    void api<{ packs: PackView[] }>('GET', '/api/packs')
+      .then((r) => setPacks(r.packs))
+      .catch(() => undefined);
+  }, [props.error]);
   const agent = agents?.find((a) => a.kind === kind);
   // The "git clean" note for the folder, asked a moment after typing stops; only the latest answer is shown.
   const [git, setGit] = useState<{ cwd: string; text: string; warn: boolean } | undefined>();
@@ -769,6 +833,10 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
   const capAllowed = agent?.spend.cap === true;
   const capValue = cap.trim() === '' ? undefined : /^\$?\d+(\.\d{1,2})?$/.test(cap.trim()) ? Number(cap.trim().replace('$', '')) : Number.NaN;
   const capInvalid = capAllowed && capValue !== undefined && parseSpendCapUsd(capValue) === undefined;
+  // Packs only for an agent that takes them for one session; the launcher says why not next to the choice.
+  const packsUnsupported = agent !== undefined && !agent.packs.supported ? agent.packs.reason : undefined;
+  const sendPacks = packsUnsupported === undefined && chosenPacks.length > 0;
+  const packsInvalid = sendPacks && packs !== undefined && !packChoice(packs, chosenPacks).ok;
   // A modal <dialog> in the top layer: above every pane on any screen size, with focus kept inside it.
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -791,7 +859,7 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
       onSubmit={(e) => {
         e.preventDefault();
         const m = model.trim();
-        if (starting || modelInvalid || capInvalid || newGroupError !== undefined) return;
+        if (starting || modelInvalid || capInvalid || packsInvalid || newGroupError !== undefined) return;
         localStorage.setItem('agent-hangar:last-kind', kind);
         void launchOnce('launch', () => props.onLaunch({
           kind,
@@ -799,6 +867,7 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
           ...(name.trim() !== '' && { name: name.trim() }),
           ...(m !== '' && agent?.model.supported !== false && { model: m }),
           ...(capAllowed && capValue !== undefined && { spendCapUsd: capValue }),
+          ...(sendPacks && { packs: chosenPacks }),
           ...(group === NEW_GROUP ? { newGroup: newGroup.trim() } : group !== AUTO_GROUP && { groupId: group }),
         }));
       }}
@@ -896,8 +965,14 @@ function Launcher(props: { groups: GroupModel; onCancel: () => void; onLaunch: (
       <p id="cap-note" className="note">
         {agent === undefined ? '' : capAllowed ? `${CAP_NOTE} ${agent.label}: ${agent.spend.source}` : agent.spend.source}
       </p>
+      <PackPicker packs={packs} chosen={chosenPacks} onChange={setChosenPacks} unsupported={packsUnsupported} agentLabel={agent?.label ?? 'agent'} />
+      {props.error !== undefined && (
+        <p id="launch-error" className="note warn" role="alert">
+          Not started: {props.error}
+        </p>
+      )}
       <div className="row">
-        <button type="submit" aria-disabled={starting || undefined}>{starting ? 'Starting…' : 'Start session'}</button>
+        <button type="submit" aria-disabled={starting || undefined} aria-describedby={props.error !== undefined ? 'launch-error' : undefined}>{starting ? 'Starting…' : 'Start session'}</button>
         <button type="button" onClick={props.onCancel}>
           Cancel
         </button>

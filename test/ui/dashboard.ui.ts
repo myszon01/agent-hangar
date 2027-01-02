@@ -19,13 +19,16 @@ import { findCoordinator, openDashboard } from '../../src/cli/dashboard.ts';
 import { defaultHostConnector } from '../../src/coordinator/hosts.ts';
 import { startCoordinator, type RunningCoordinator } from '../../src/coordinator/main.ts';
 import { fakeAdapters, type FakeAgentControl } from '../coordinator/fake-adapter.ts';
+import { stopLiveHosts, type TestPaths } from '../coordinator/live-hosts.ts';
+import { fixturePack, writeFixture } from '../packs/fixture-packs.ts';
 
 const SRC = fileURLToPath(new URL('../../src', import.meta.url));
 const WEB = fileURLToPath(new URL('../../dist/web', import.meta.url));
 const root = mkdtempSync(path.join(tmpdir(), 'ah-ui-'));
 const paths = { state: path.join(root, 'state'), runtime: path.join(root, 'run'), config: path.join(root, 'config') };
 const work = realpathSync.native(mkdtempSync(path.join(root, 'cwd-')));
-const hostPids = new Set<number>();
+/** Every set of paths a coordinator here used: their hosts are asked at the end what still runs. */
+const allPaths = new Set<TestPaths>([paths]);
 
 let browser: Browser;
 let coordinator: RunningCoordinator;
@@ -42,11 +45,7 @@ before(async () => {
     log: () => {},
     flags: { bind: { port: 0 } },
     adapters: fake.adapters,
-    hostConnector: async (o) => {
-      const host = await connect(o);
-      hostPids.add(host.info.pid);
-      return host;
-    },
+    hostConnector: connect,
   });
   const executablePath = process.env['AGENT_HANGAR_CHROMIUM'];
   browser = await chromium.launch(executablePath !== undefined && executablePath !== '' ? { executablePath } : {});
@@ -55,13 +54,7 @@ before(async () => {
 after(async () => {
   await browser?.close();
   await coordinator?.close();
-  for (const pid of hostPids) {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // Gone already.
-    }
-  }
+  await stopLiveHosts(allPaths);
   const unlock = (dir: string) => {
     chmodSync(dir, 0o755);
     for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) unlock(path.join(dir, e.name));
@@ -112,6 +105,7 @@ async function watch(page: Page): Promise<{ violations: () => Promise<string[]>;
 
 /** A coordinator of its own (state under `dir`), for tests that stop and restart one. */
 async function ownCoordinator(dir: { state: string; runtime: string; config: string }, port = 0): Promise<RunningCoordinator> {
+  allPaths.add(dir);
   const fake = fakeAdapters();
   const connect = defaultHostConnector(dir, { version: '0.0.0', log: () => {}, distRoot: SRC });
   return startCoordinator(dir, {
@@ -119,11 +113,7 @@ async function ownCoordinator(dir: { state: string; runtime: string; config: str
     log: () => {},
     flags: { bind: { port } },
     adapters: fake.adapters,
-    hostConnector: async (o) => {
-      const host = await connect(o);
-      hostPids.add(host.info.pid);
-      return host;
-    },
+    hostConnector: connect,
   });
 }
 
@@ -837,7 +827,11 @@ describe('dashboard (browser)', () => {
       await page.getByLabel('New group name').fill('Launched');
       await page.getByLabel(/^Folder/).fill(path.join(dir, 'missing'));
       await page.getByRole('button', { name: 'Start session' }).click();
-      await page.getByRole('alert').filter({ hasText: /folder|directory|exist/i }).waitFor();
+      // The refusal shows inside the launcher's modal dialog, announced, and describes Start; nothing behind it.
+      const refusal = page.locator('dialog[open]').getByRole('alert').filter({ hasText: /^Not started: .*(folder|directory|exist)/i });
+      await refusal.waitFor();
+      assert.equal(await page.getByRole('button', { name: 'Start session' }).getAttribute('aria-describedby'), 'launch-error');
+      assert.equal(await page.locator('main > .error').count(), 0, 'no banner behind the dialog');
       assert.equal(coordinator.sessions.groups.groups.some((g) => g.name === 'Launched'), false, 'no empty group left');
       await page.getByLabel(/^Folder/).fill(dir);
       await page.getByRole('button', { name: 'Start session' }).click();
@@ -1267,6 +1261,79 @@ describe('dashboard (browser)', () => {
     }
   });
 
+  it('packs: the launcher lists each with what runs as code, brings crew-core with a language pack, says why an agent gets none; the palette lists them', async () => {
+    const dir = { state: path.join(root, 's9'), runtime: path.join(root, 'r9'), config: path.join(root, 'c9') };
+    allPaths.add(dir);
+    const dev = path.join(root, 'dev-packs');
+    writeFixture(path.join(dev, 'crew-core'), fixturePack('crew-core', { scripts: true }));
+    writeFixture(path.join(dev, 'crew-java'), fixturePack('crew-java', { requires: ['crew-core'], extra: { 'agents/deployer.md': '---\nname: deployer\ndescription: Deploys.\n---\n\nDeploy.\n' } }));
+    // Markup in a pack's text stays text.
+    writeFixture(path.join(dev, 'crew-html'), fixturePack('crew-html', { manifest: { description: '<img src=x onerror="window.__packXss=1">' } }));
+    writeFixture(path.join(dev, 'crew-bad'), fixturePack('crew-bad', { extra: { 'hooks/hooks.json': '{}' } }));
+    mkdirSync(dir.config, { recursive: true });
+    writeFileSync(path.join(dir.config, 'settings.json'), JSON.stringify({ developmentPacks: dev, runUnverifiedDevelopmentScripts: true }));
+    const fake = fakeAdapters();
+    const own = await startCoordinator(dir, { version: '0.0.0', log: () => {}, flags: { bind: { port: 0 } }, adapters: fake.adapters, hostConnector: defaultHostConnector(dir, { version: '0.0.0', log: () => {}, distRoot: SRC }) });
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      const { errors } = await watch(page);
+      await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+      await page.getByRole('button', { name: 'New session' }).click();
+      const packs = page.getByRole('group', { name: 'Packs (optional)' });
+      await packs.getByRole('checkbox', { name: /crew-core 0\.1\.0/ }).waitFor();
+      assert.equal(await packs.getByText('development, not verified').count(), 4);
+      assert.ok(await packs.getByRole('checkbox', { name: /crew-bad/ }).isDisabled(), 'a pack with hooks can\'t be chosen');
+      await packs.getByText(/Can't be used: it declares hooks/).waitFor();
+      await packs.getByText('<img src=x onerror="window.__packXss=1">', { exact: false }).waitFor();
+      assert.equal(await page.evaluate(() => (window as unknown as { __packXss?: number }).__packXss), undefined);
+      // What runs as code, listed by path.
+      await packs.getByText('What crew-core adds').click();
+      await packs.getByText('skills/crew-core-skill/scripts/run.mjs').waitFor();
+      await packs.getByText(/Your own unverified scripts, allowed by runUnverifiedDevelopmentScripts/).waitFor();
+      const java = packs.locator('.pack').filter({ hasText: 'What crew-java adds' });
+      await java.getByText('What crew-java adds').click();
+      await java.getByText('Nothing: no scripts, shell in its text, hooks or MCP servers.').waitFor();
+      // OpenCode keys agents by name and would merge a pack's into the person's own, so the card says what it's called there.
+      await java.getByText('(in OpenCode: crew-java-deployer)').waitFor();
+
+      // A language pack brings crew-core, which then can't be unticked on its own.
+      await packs.getByRole('checkbox', { name: /crew-java/ }).check();
+      const core = packs.getByRole('checkbox', { name: /crew-core/ });
+      assert.ok(await core.isChecked());
+      assert.ok(await core.isDisabled());
+      await packs.getByText('Added because a chosen pack requires it.').waitFor();
+      await page.getByLabel(/^Folder/).fill(work);
+      await page.getByLabel('Name (optional)').fill('with-packs');
+      await page.getByRole('button', { name: 'Start session' }).click();
+      await page.locator('.session-head').getByText('Packs: crew-core, crew-java').waitFor();
+      const record = own.sessions.views().find((v) => v.name === 'with-packs')!;
+      assert.deepEqual(record.packs, ['crew-core', 'crew-java']);
+      assert.ok(existsSync(path.join(dir.state, 'sessions', record.id, 'packs', 'crew-java')));
+
+      // An agent that takes no packs: the choice is off, and says why, next to it.
+      fake.control.packs = false;
+      await page.getByRole('button', { name: 'New session' }).click();
+      await packs.getByText('fake: no packs').waitFor();
+      assert.ok(await packs.getByRole('checkbox', { name: /crew-java/ }).isDisabled());
+      await page.getByRole('button', { name: 'Cancel' }).click();
+      fake.control.packs = true;
+
+      // The palette lists the packs; one opens the launcher with it chosen.
+      await page.keyboard.press('Control+k');
+      await page.getByRole('combobox').fill('>pack crew-java');
+      await page.getByRole('option', { name: /New session with pack crew-java 0\.1\.0/ }).click();
+      await packs.getByRole('checkbox', { name: /crew-java/ }).waitFor();
+      assert.ok(await packs.getByRole('checkbox', { name: /crew-java/ }).isChecked());
+      assert.ok(await packs.getByRole('checkbox', { name: /crew-core/ }).isChecked());
+      await page.getByRole('button', { name: 'Cancel' }).click();
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+      await own.close();
+    }
+  });
+
   it('says in a strip that stays, not in terminal text, when earlier output is gone: live, and in an ended session', async () => {
     const dir = { state: path.join(root, 's4'), runtime: path.join(root, 'r4'), config: path.join(root, 'c4') };
     mkdirSync(dir.config, { recursive: true });
@@ -1664,6 +1731,63 @@ describe('dashboard (browser)', () => {
     await confirm.waitFor({ state: 'detached' });
     assert.ok(coordinator.sessions.views().some((v) => v.id === id), 'kept');
     assert.deepEqual(errors, []);
+    await context.close();
+  });
+
+  it('Cancel during a hung launch frees Start, and the late answer closes nothing; a launch gives up after 30 s', async () => {
+    const link = await openDashboard(paths, (await findCoordinator(paths))!, { print: true });
+    const context = await browser.newContext();
+    // The 30 s the launch waits, made 1.5 s here: the page's own AbortSignal.timeout, shortened for that one value.
+    await context.addInitScript(() => {
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      AbortSignal.timeout = (ms: number) => timeout(ms === 30_000 ? 1500 : ms);
+    });
+    const page = await context.newPage();
+    const { errors } = await watch(page);
+    await page.goto(link.codeUrl!);
+    let release: () => void = () => {};
+    let hang = true;
+    await page.route('**/api/sessions', async (route) => {
+      if (route.request().method() !== 'POST' || !hang) return route.continue();
+      // The coordinator gets the request at once; only its answer is held back, as from a slow launch.
+      const response = await route.fetch();
+      await new Promise<void>((resolve) => (release = resolve));
+      return route.fulfill({ response }).catch(() => {}); // the page may have stopped waiting
+    });
+    const form = page.getByRole('form', { name: 'New session' });
+    await page.getByRole('button', { name: 'New session' }).click();
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByLabel('Name (optional)').fill('hung-first');
+    await page.getByRole('button', { name: /^Start session/ }).click();
+    await page.getByRole('button', { name: 'Starting…' }).waitFor();
+    await form.getByRole('button', { name: 'Cancel' }).click();
+    await form.waitFor({ state: 'detached' });
+    // Reopened, Start works at once, and what is typed stays when the first request ends.
+    await page.getByRole('button', { name: 'New session' }).click();
+    const start = page.getByRole('button', { name: 'Start session' });
+    assert.equal(await start.getAttribute('aria-disabled'), null, 'Start is free again');
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByLabel('Name (optional)').fill('reopened-launch');
+    hang = false;
+    release();
+    await eventually(() => coordinator.sessions.views().some((v) => v.name === 'hung-first'));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(await form.count(), 1, 'the late answer did not close the new launcher');
+    assert.equal(await page.getByLabel('Name (optional)').inputValue(), 'reopened-launch', 'nor drop what was typed');
+    await start.click();
+    await form.waitFor({ state: 'detached' });
+    await eventually(() => coordinator.sessions.views().some((v) => v.name === 'reopened-launch'));
+    // A launch nobody answers gives up with a message, and Start is free again.
+    hang = true;
+    await page.getByRole('button', { name: 'New session' }).click();
+    await page.getByLabel(/^Folder/).fill(work);
+    await page.getByLabel('Name (optional)').fill('never-answered');
+    await page.getByRole('button', { name: /^Start session/ }).click();
+    await page.getByText(/Hangar didn't answer within 30 s\. The session may still start: check the sidebar\./).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Start session' }).getAttribute('aria-disabled'), null);
+    hang = false;
+    release();
+    assert.deepEqual(errors.filter((e) => !/Failed to load resource|ERR_FAILED|aborted/i.test(e)), []);
     await context.close();
   });
 

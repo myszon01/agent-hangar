@@ -95,14 +95,14 @@ export function killTree(pid: number | undefined): void {
  * stdout kept up to `maxBytes`, and the whole group ended at `timeoutMs` or once that much output arrived. Resolves
  * to its stdout, or undefined if it failed, timed out or could not start; never rejects.
  */
-export function runBounded(file: string, args: readonly string[], options: { env: NodeJS.ProcessEnv; timeoutMs: number; maxBytes: number }): Promise<string | undefined> {
+export function runBounded(file: string, args: readonly string[], options: { env: NodeJS.ProcessEnv; cwd?: string; timeoutMs: number; maxBytes: number }): Promise<string | undefined> {
   return new Promise((resolve) => {
     let out = '';
     let bytes = 0;
     let settled = false;
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(file, [...args], { env: options.env, stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32', windowsHide: true });
+      child = spawn(file, [...args], { env: options.env, ...(options.cwd !== undefined && { cwd: options.cwd }), stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32', windowsHide: true });
     } catch {
       return resolve(undefined);
     }

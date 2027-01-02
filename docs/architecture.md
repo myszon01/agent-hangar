@@ -46,7 +46,7 @@ model calling a tool; distribution as `npx agent-hangar`.
 | Reconnect and resync (terminal WS and SSE) | Pack defaults per group (a group-level picker), third-party pack import, v0.3 |
 | Command palette | Worktree per session, split view, templates, v0.3 |
 | Windows support | |
-| Loading crew-core role packs from hangar-crew, and choosing one per session in the launcher (step 9) | |
+| Loading crew-core role packs from hangar-crew, and choosing one per session in the launcher (step 9) | Done in 9a, with the language packs too ([9](#9-packs-hangar-crew)) |
 
 "Seam" means: the module boundary, the protocol field or the route prefix exists and is reserved, and the code
 fails closed if the feature is asked for, but nothing behind it is built.
@@ -1551,6 +1551,12 @@ blink. test:ui runs axe-core (a dev dependency only, never shipped: it is MPL-2.
 the package ships) on the dashboard, the launcher, the palette, the shortcuts and focus mode, with no serious
 or critical finding allowed, and walks the dashboard by keyboard alone.
 
+**`Intl.Segmenter` is required.** Names are cut and monograms taken at grapheme boundaries (a family emoji, a
+flag or a letter with its accents is never split), with `Intl.Segmenter` in the page (`web/src/group-labels.ts`)
+and in `cleanDisplayName` (`src/protocol/groups.ts`, also used by the coordinator). It is in Chrome and Edge
+from 87, Safari from 14.1 and Firefox from 125, and in Node 24; there is no fallback, so an older browser can't
+show the dashboard.
+
 ## 7. Reconnect and resync
 
 The rule: **never replay human keystrokes**. Output can be replayed; input cannot.
@@ -1646,6 +1652,8 @@ any other value is dropped (remote access is v0.2).
 | Terminal writable | On (read-only switch per session and global) |
 | Ring buffer | 2 MiB per session |
 | Max sessions | 50 |
+| Development packs (`developmentPacks`) | None: the pinned packs. An absolute path to a folder of pack folders loads those instead, labelled not verified ([9](#9-packs-hangar-crew)); user config only |
+| Scripts from development packs (`runUnverifiedDevelopmentScripts`) | `false`: a development pack with skill scripts is refused, its card listing the scripts and naming this setting. `true` lets the agent run them as the person's own unverified code, listed on the card ([9](#9-packs-hangar-crew)); user config only |
 | Browser, remote, MCP gateway | Off and not available in v0.1 |
 
 ### 8.4 Installed copies and upgrades
@@ -1705,27 +1713,261 @@ Prompts, roles and skills are not part of this repository. They come from **Hang
 (`packs/<name>/` in hangar-crew): `bundle.json` (name, version, `hangar-pack` keyword, targets), `AGENTS.md`,
 `agents/`, `commands/`, `skills/` and `mcp.json`. Packs are published as npm packages or used as local folders.
 
-v0.1 loads the **crew-core** pack (planner, tester, developer and reviewer roles; `/plan` and `/build`; the
-`hangar-plan` skill):
+v0.1 loads hangar-crew's first-party packs: **crew-core** (planner, tester, developer and reviewer roles;
+`/plan` and `/build`; the `hangar-plan` skill and its scripts), and the language packs **crew-java**,
+**crew-terraform** and **crew-typescript** (a conventions skill and language roles each). A language pack declares
+`"hangar": { "requires": ["crew-core"] }` in its `bundle.json`, so choosing one brings crew-core with it, applied
+first. A requirement that is missing or in a cycle, or a pack that requires one that can't be used, is an error
+shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/protocol/packs.ts`).
 
-- **Source**: an npm package or a local folder (development), resolved from a pinned version in our config,
-  never "latest" at runtime.
-- **Load**: read `bundle.json`, list skills/commands/agents with their names and descriptions, list every
-  executable part (skill `scripts/`, hooks, MCP servers), compute a content hash, and expose all of it at
-  `GET /api/packs` (shown in the palette and the launcher).
-- **Apply**: at launch, if the user ticks "crew-core" in the launcher, Hangar applies the pack to that session
-  through agentic-bundle's library: per session where the agent supports it (e.g. a session-scoped
-  `--settings` / config directory). An agent that can't take a pack per session gets none in v0.1; undoable
-  project-level installs are deferred ([14](#14-delivery-plan)).
-- **Trust (the one pack policy, also stated in L11)**:
-  - Packs that declare hooks or MCP servers are refused (crew-core's `mcp.json` is empty).
-  - Skill scripts (crew-core's `check-plan.mjs`, `run-phase.mjs`, `worktree.mjs`) are allowed **only for
-    first-party packs** pinned by version and by an **integrity hash shipped in Agent Hangar's own source**.
-    They are helpers that the agent runs under its own tool permissions, not code Hangar runs, and the UI lists
-    them.
-  - Packs are fetched with `npm install --ignore-scripts` (or `npm pack` + extract), so no npm lifecycle script
-    ever runs, and the tarball's integrity is checked against the shipped hash before anything is read.
+- **Source**: one of two, never "latest" at runtime. Both implement one interface, `PackSource` in
+  `src/packs/sources.ts`: **resolve** (which packs it offers) → **fetch** (the bytes) → **verify** (what they can be
+  trusted with) → **read** (the checked files). `NpmPinnedSource` and `DevelopmentFolderSource` are its two
+  implementations in v0.1. Trust is what `verify` returns for that source and pin (`verified`, and whether skill
+  scripts may be used); the loader and the policy only read it, so a later source (below) adds an implementation,
+  not a special case.
+  - **npm** (the default): each pack at the exact version pinned in `src/packs/pins.ts`, the one pin table, with
+    the tarball's sha512 integrity next to it. A test checks that every first-party pack has an entry. The pinned
+    packages are hangar-crew's **source packages**, `@myszon01/crew-core`, `crew-java`, `crew-terraform` and
+    `crew-typescript`: the pack folder as it is in hangar-crew, with `files` limited to it, the `hangar-pack`
+    keyword and `bundle.json`'s version, published by hangar-crew's tag-driven release next to its rendered
+    per-agent packages (hangar-crew PR #21). The
+    integrities are filled in at release ([14](#14-delivery-plan), step 10), because the 0.1.0 tarballs don't
+    exist yet. Until then a pack shows "isn't released yet" and is never fetched.
+  - **Development**: `developmentPacks` in `config/settings.json`, an absolute path to a folder of pack folders
+    (a checkout of hangar-crew's `packs/`). It replaces the pins, and every pack from it is labelled
+    "development, not verified" in the launcher and the palette. It is read again each time the dashboard asks, so
+    edits show without a restart. Its skill scripts are **off by default** (below).
+- **Fetch** (npm): `npm pack <package>@<exact version> --ignore-scripts --registry=https://registry.npmjs.org/
+  --@<scope>:registry=https://registry.npmjs.org/ --pack-destination <fresh folder>`, an argument array with no
+  shell, with the Windows npm shim resolved as for agents ([10](#10-platform-notes)), run **in** that fresh empty
+  folder, never in the coordinator's working directory, so a project's `.npmrc` can't point it elsewhere. The
+  registry is named for the scope too, because a `@scope:registry` line in a user's `.npmrc` beats a plain
+  `--registry`, and registry settings in the environment are dropped. What npm prints is not read (a large pack's
+  `--json` listing outgrows any cap): the tarball is the one `.tgz` npm wrote in that folder, so a pack with too many
+  files is refused for that, by the reader. No npm lifecycle script runs, and nothing is installed. The tarball's bytes are
+  checked against the pinned integrity **before anything in them is read**, then kept in
+  `<state>/packs/tarballs/` and checked again at each load.
+- **Read** (`src/packs/tarball.ts`, `src/packs/folder.ts`): only plain files and folders under npm's `package/`.
+  Links (hard or symbolic, pax `linkpath` included), devices, FIFOs and unknown entry types are refused. So are
+  absolute paths, drive letters, `..`, `.`, backslashes, control characters, Windows-reserved names and
+  characters, a path twice (also differing only in case), and a file that is also a folder. Caps: 400 files,
+  512 KiB a file, 4 MiB unpacked, 2 MiB packed, 200 characters and 8 levels a path (`PACK_LIMITS`). A
+  development folder is walked with `lstat`, and a link anywhere in it (or a junction) is refused, a hard link
+  (a file with more than one name, which Windows reports for NTFS too) included. Each file is
+  then opened with `O_NOFOLLOW` and `O_NONBLOCK` where the system has them (so a FIFO swapped in can't hang the
+  load), and the open handle must be the file `lstat` saw (same device and inode, a plain file with one name,
+  read through that handle up to the size cap). After the open its real path must still be the one under the
+  folder's real path, and each folder on the way the one that was listed, which catches a folder swapped for a link
+  between the `lstat` and the open. A folder must be the same before and after it is listed. A swap and a swap
+  back between these checks is a **known limit**: development folders are trusted to the same degree as the
+  person's own files, since only their own settings can point Hangar at one, and they are labelled not verified. The checked files are written
+  **afresh at every load** to `<state>/packs/source/<name>-<hash>/` (folders 0700, files 0600), never reused from
+  an earlier load, and agentic-bundle reads them only from there; that copy is hashed again after it is read and
+  must match. Rendering works from what was read into memory, so nothing on disk reaches a session after that.
+- **Load**: read `bundle.json`, check the pack's name and version against the pin, and list its skills, commands
+  and agents with their names and descriptions. List every executable part (skill `scripts/`, any file marked
+  executable, any script by extension). Compute a content hash: sha256 over the sorted paths, sizes and bytes.
+  `GET /api/packs` returns, for each pack, its name, version, description, requirements, skills, commands and
+  agents, executables (shell in a skill's or command's text included, below), content hash, source (npm package and version, or the development folder), `verified`,
+  and the error that stops it, if any. The launcher and the palette show all of it as plain text, never HTML.
+- **Apply**: the launcher's Packs choice sends `packs` in the launch request. The coordinator resolves the
+  requirements and records the packs on the session as **data**, in load order: for each, a `PackChoice` of name,
+  version, source (npm package, version and integrity, or the development folder) and content hash
+  (`src/protocol/packs.ts`, checked again when the state file is read). The launcher is only the first writer of
+  that list; a defaults layer (below) can fill it in the same way. At **every** start of the session (launch,
+  Resume, Restart fresh) Hangar renders the packs again, by name, through agentic-bundle's target adapters into
+  `<state>/sessions/<id>/packs/`, and records what that run got. The adapters return entries and Hangar writes
+  them, so nothing is written into the project or into the person's own agent configuration. Hangar checks every
+  entry itself before writing it, whatever the library promises (`writeEntry` in `src/packs/store.ts`): a
+  relative path by the same rules as a pack's own files, no `..`, inside the session's pack folder, no link on the
+  way (`lstat` of each folder), nothing already at that path (the file is created exclusively), and caps of 1600 entries, 1 MiB an entry and 16 MiB in
+  all. A rendered entry the agent would read as configuration or code of its own is refused too
+  (`renderedEntryError` in `src/packs/policy.ts`: an `opencode.json` or `plugin/` folder for OpenCode,
+  `extensions/` for pi, `hooks/`, `.mcp.json` or a manifest declaring hooks or servers for Claude Code). **A pack
+  may restrict tools, never pre-approve them, and every rendered definition is rebuilt from an allowlist**
+  (`withoutGrants` in `src/packs/policy.ts`, applied to every rendered skill, command and agent before it is
+  written; three rounds of review found gaps in denylists, so there are none here). Each file is parsed with
+  agentic-bundle's own frontmatter parser (`lib/frontmatter.js` of the pinned version, the one `render` uses),
+  and the frontmatter is then **written by Hangar alone** from the keys it keeps:
+
+  | Agent | Skill (`SKILL.md`) | Command (pi: prompt) | Agent |
+  |---|---|---|---|
+  | Claude Code | `name`, `description` | `description`, `argument-hint` | `name`, `description`, `tools`, `skills` |
+  | OpenCode | `name`, `description` | `description` | `description`, `mode`, `permission` (rebuilt: `deny` only) |
+  | pi | `name`, `description` | `description`, `argument-hint` | (none: pi has no subagents) |
+
+  These are what agentic-bundle renders for hangar-crew's packs and nothing more. Every other key is dropped
+  (`allowed-tools`, which render writes from a command's `tools`, `permissionMode`, `model`, a merge key `<<`,
+  anything unknown). Each value must be a string or a list of strings; any other value (a nested map, a number, a
+  boolean), in a kept key or a dropped one, refuses the pack, which covers `<<` at any depth. OpenCode's
+  `permission` is the one map, rebuilt by Hangar to hold **only `deny`**. OpenCode 1.19.6 appends an agent's rules
+  after its defaults and the person's own and takes the last match (`Agent` and `Permission.evaluate` in the
+  binary), so a pack's `allow` or `ask` would beat the person's `deny` and the default `*.env: ask`: the review
+  read `.env` through a pack agent with `tools: [read]`. So `allow` and `ask` are dropped, and those tools follow
+  the person's rules and OpenCode's defaults; a pattern map keeps only its `deny` patterns; and `"*": "deny"`
+  (agentic-bundle's way of saying "only these tools") becomes an explicit `deny` for each of OpenCode's own tools
+  the agent doesn't name (`bash`, `edit`, `write`, `patch`, `apply_patch`, `read`, `grep`, `glob`, `list`, `lsp`,
+  `task`, `skill`, `question`, `todoread`, `todowrite`, `webfetch`, `websearch`, `codesearch`), since a `"*"` would
+  also deny the ones it names. Naming `edit` covers `write`, `patch` and `apply_patch`; `todoread` and `todowrite` go
+  together (agentic-bundle's `todo` is `todowrite` alone); and `skill` is left to the person's rules whenever the
+  pack ships skills or an agent names some, or its agents couldn't load their own (checked with 1.19.6:
+  crew-core's developer may load `crew-core-hangar-plan`, following OpenCode's default). MCP and plugin tools it doesn't name then follow the person's rules: a restriction
+  lost, never a grant. So is `external_directory`, which the old `"*"` denied: a listed `read` of a file outside
+  the project now follows the person's rule, whose default is `ask`. Hangar can't deny it, because a pack agent
+  reads its skills from the session's pack folder, outside the project (the skill line agentic-bundle writes
+  names its absolute path), and OpenCode allows that folder only through its default `external_directory` rules,
+  which a later `deny` would beat; denying it with the pack folder allowed would be an `allow` of Hangar's making.
+  A pack's own `permission` map (say `edit: {"*.md": deny}`) is not passed on either: agentic-bundle writes
+  `permission` from the agent's `tools` alone, so the restriction is lost, never turned into a grant (the
+  pack-author notes in hangar-crew's README say so). Checked with OpenCode 1.19.6's `debug agent`: with the person's `read *.env: deny` and
+  `bash: deny`, a pack agent listing `read` and `bash` is denied both on `.env` and `bash`; with no rules of theirs,
+  `.env` asks; unlisted tools are denied. A pack's OpenCode agent must be a `subagent` (`primary` or `all`, plain or
+  as `{ opencode: … }`, refuses the pack when it loads, so its card says so, and an agent that sets `mode` gets a
+  card note that only OpenCode reads it; with no `mode` Hangar writes `subagent`, since OpenCode's default `all` would make it a primary agent),
+  and **no pack agent may take a built-in agent's name**, by file or by `name:`, compared without case: OpenCode
+  1.19.6's `build`, `plan`, `general`, `explore`, `compaction`, `title` and `summary` (a config agent of the same
+  name is merged into the built-in one, so `agents/build.md` would replace the default agent), and Claude Code
+  2.1.358's `general-purpose`, `statusline-setup`, `claude-code-guide` and `output-style-setup` (Claude Code
+  namespaces plugin agents, so that is a second line; its built-in list could not be read cleanly from the
+  binary). **In OpenCode and pi every name a pack adds is namespaced, `<pack>-<name>`** (`namespacedName` in
+  `src/protocol/packs.ts`, applied to the bundle before it is rendered: `agents/crew-java-developer.md`,
+  `commands/crew-core-build.md`, `skills/crew-core-hangar-plan/` with `name: crew-core-hangar-plan`, and each
+  agent's `skills` with it; a name that already starts with `<pack>-` keeps it, and one that starts with the
+  pack's last word and `-` gets the pack's name once: crew-typescript's `typescript-tester` is
+  `crew-typescript-tester`; two items of one pack, or of two packs of one session, that would get the same name refuse it, for pi as for OpenCode: pi keeps the first of a name, OpenCode the last), and the pack's card
+  shows the name each item has there. The packs' own text isn't rewritten: the session's instructions start with
+  a generated list of each renamed item (`agent tester → crew-core-tester`, `command /plan → /crew-core-plan`,
+  `skill hangar-plan → crew-core-hangar-plan`; pi has no agents), so a hand-off to `tester` finds the agent. OpenCode 1.19.6 keys a config agent or command by its path under `agents/` or
+  `commands/` (a `name:` in it would win, which Hangar drops for agents and commands) and **merges** one of the
+  same name from another config folder into it: the review's pack agent `deployer` took the person's own
+  `deployer`, whose `bash: allow` then ran the pack's prompt without asking (and demoted it to a subagent). The
+  last skill of a name wins there. pi 0.73.1 merges nothing, but the first prompt or skill of a name wins, and the
+  folders Hangar passes come first, so a pack's `/review` would shadow the person's. Claude Code namespaces plugin
+  items itself (`crew-core:tester`), so its names stay. At every OpenCode launch and resume, **a namespaced name
+  that the person's own OpenCode configuration or the project already uses refuses the session's packs**
+  (`packNameConflict` and `opencodeResolvedNames` in `src/agents/opencode.ts`). OpenCode itself says which names
+  it has: the pinned binary's `opencode debug config` and `opencode debug skill`, run one after the other (two at
+  once fail at 1.19.6) in the session's cwd with the person's environment, so without Hangar's
+  `OPENCODE_CONFIG_DIR` and session config and without Hangar's own `AGENT_HANGAR_*` variables (as the session's
+  spawn leaves them out), with `OPENCODE_DISABLE_AUTOUPDATE` and the launch's npm backoff
+  (`opencodeResolverEnv`).
+  That covers whatever OpenCode reads, with no list of places in Hangar to fall behind: the global, managed
+  (`/etc/opencode`, `%ProgramData%\opencode`) and project folders, `OPENCODE_CONFIG`, `OPENCODE_CONFIG_CONTENT`,
+  remote configs (`<url>/.well-known/opencode`, the organization's), `skills.paths` and `skills.urls`, and any
+  frontmatter YAML reads (a `name:` with a comment, or after 8 KiB). A hand-written reader of those places, in
+  earlier versions of this branch, missed each of the last ones. Only the `agent`, `mode` and `command` keys and
+  the skills' names are kept; the rest of the output, which can hold the person's keys, is never logged, stored
+  or shown, and the refusal names only the item. **It fails closed**: if the resolver fails, takes more than 15 s (both
+  commands together) or prints something that doesn't parse, **Hangar refuses to start or resume the session
+  with its packs**, and the launcher and each chosen pack's card say why (`lastRefusal` in the pack's view, until
+  a launch with it works); the person can start it without them. The resolver runs in a process group of its
+  own, and at the timeout the group gets SIGTERM and, 2 s later, SIGKILL (Windows: `taskkill /T /F`), so a
+  resolver that ignores SIGTERM or leaves a child behind doesn't keep the check waiting or outlive it (tested
+  with a stand-in that does both). Resolving reads what a
+  launch would (the person's plugins load, as they would in the session). A remote config can still change
+  between this check and the launch a second later; Hangar can't close that gap, and says so here. **What the
+  resolver writes**: nothing a session's start doesn't. OpenCode 1.19.6 rewrites every config file it loads
+  that lacks `$schema` (adding it) and writes a `.gitignore` into each config folder that has none, at every
+  start, with no setting to stop it (config.ts); a session does the same a second later, so Hangar leaves that
+  to OpenCode. The one write only the resolver would make, `~/.config/opencode/opencode.jsonc` when no
+  `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is set (a session always sets
+  `OPENCODE_CONFIG`), is prevented with an inline config that adds nothing. The real-binary test checks the
+  global config folder byte for byte: unchanged after the resolver once OpenCode has started there before, and
+  from a fresh or `$schema`-less folder, the same files and bytes as OpenCode's config load with a session's
+  settings (a TUI start in a PTY showed the same two writes). Checked with
+  the review's repro and OpenCode 1.19.6: the person's `deployer` keeps its prompt, mode
+  and rules, the pack's `crew-java-deployer` asks before `bash` (the person's global `ask`), and a `deployer` of
+  the person's named `crew-java-deployer` refuses the launch, as do one in `OPENCODE_CONFIG_CONTENT`, the managed
+  folder (`OPENCODE_TEST_MANAGED_CONFIG_DIR`), a commented `name:`, a `name:` after 9000 bytes and a project
+  skill (`test/agents/opencode-packs-offline.test.ts`). The written YAML holds only double-quoted keys and strings (JSON's escapes, plus `\u` for line and
+  format characters), so an anchor, alias or tag in a value is plain text to any parser. It never contains `---`:
+  Claude Code 2.1.358 ends frontmatter at the first `---` anywhere (`^---\s*\n([\s\S]*?)---`), so a value of
+  `agent---a` broke the YAML and the agent lost its `tools` limit; each `-` of a run of three or more is written
+  `\u002d` (Bun 1.4.5's `Bun.YAML` reads it back), and a lone surrogate, which `Bun.YAML` can't read, refuses the
+  pack. Then `---` fences, LF line ends and no byte order mark; it is parsed once more and refused unless it reads back the same. A `SKILL.md`,
+  which render would otherwise copy as it came, is never copied raw. Before that, a file an agent could read
+  differently from agentic-bundle is refused: a `---` line with trailing blanks, something fence-like the parser
+  didn't take (a blank line first), a second block right after the first, or YAML the parser can't read; a byte
+  order mark and CRLF are taken, as the agents do. Both rendered Claude Code plugins pass `claude plugin validate`,
+  and OpenCode 1.19.6 reads the rebuilt agents. The folder goes when the session is removed. The packs' `AGENTS.md` go into
+  one `instructions.md` there, requirements first. agentic-bundle is pinned exactly (0.3.3) and used only
+  through its exported modules (`render`, `loadBundle`, `validateBundle`, and `lib/frontmatter.js`'s
+  `parseFrontmatter`), all in `src/packs/bundle-adapter.ts`.
+  `render(bundle, target, { dir, instructions: 'omit' })` returns the session folder's files and writes
+  nothing; `omit` leaves the instructions (and Claude Code's `SessionStart` hook that would print them) to the
+  flags below.
+
+How each agent takes packs for one session, as verified against the pinned versions (the flags live only in
+`src/agents/<kind>.ts`, tested in `test/agents/packs.test.ts`):
+
+| Agent (pinned) | How | Source |
+|---|---|---|
+| Claude Code 2.1.358 | One plugin folder per pack (`.claude-plugin/plugin.json`, `skills/`, `commands/`, `agents/`) passed with `--plugin-dir=<folder>`, which loads a plugin for this session only. The instructions go in with `--append-system-prompt-file=<file>`. Both rendered folders pass `claude plugin validate`. | `claude --help` of 2.1.358; the flags are in its binary |
+| OpenCode 1.19.6 | All packs in one folder named `opencode`, passed as `OPENCODE_CONFIG_DIR`, which at this version is **added** to the person's config folders, not put in their place (`packages/opencode/src/config/paths.ts`). Commands, agents and skills load from it (`config/config.ts`, `skill/index.ts`). The instructions are an entry in the session config's `instructions`, which OpenCode merges with the person's own (`session/instruction.ts`). Two packs writing the same file are refused. If the person has set `OPENCODE_CONFIG_DIR` themselves, OpenCode sessions get no packs, and the launcher says why. OpenCode writes a `.gitignore` in that folder and installs `@opencode-ai/plugin` there in the background, which stays inside the session folder. **Offline** that install fails and the session still starts with the packs loaded, but OpenCode waits for it before loading plugins when any is listed (`plugin/index.ts`), and Hangar's hook plugin always is: with npm's default retry backoff the TUI showed only its logo for about 72 s, packs or not. The adapter therefore sets a shorter backoff (`npm_config_fetch_retry_mintimeout=1000`, `…maxtimeout=3000`, unless the person set npm's retry settings), which brought it to about 5 s. Only that startup gets it: Hangar's plugin takes both variables out of `process.env` when it loads, which OpenCode does after the installs have read them and before any tool runs, so npm run from the agent's shell keeps the person's own settings (checked against the real binary with a probe plugin and a child process it spawns; a plugin of the person's loaded before Hangar's could still see them). `test/agents/opencode-packs-offline.test.ts` checks it against the real binary (set `AGENT_HANGAR_OPENCODE_BIN`; CI skips it). **Re-check at the OpenCode 2 bump**: there `OPENCODE_CONFIG_DIR` replaces the global folder. | opencode `v1.19.6` tag (`config/config.ts`, `plugin/index.ts`, `core/src/npm.ts`); measured with the 1.19.6 binary, no network |
+| pi 0.73.1 | `--skill <pack>/skills` and `--prompt-template <pack>/prompts` for each pack that has them, and `--append-system-prompt <file>`, which pi reads as a file when the path exists (`core/resource-loader.js`). pi has no subagents, so a pack's agents are left out (agentic-bundle says so). | `dist/cli/args.js`, `dist/core/resource-loader.js` of 0.73.1 |
+| Codex 0.180.0 | **None.** No flag or config key adds a skills folder for one session, custom prompts live only in `~/.codex/prompts`, and `CODEX_HOME` would replace `~/.codex`, sign-in included. The launcher says so next to the choice. | Codex `0.180.0` source |
+
+- **Trust (the one pack policy, also stated in L11)** (`src/packs/policy.ts`):
+  - Packs that declare hooks in any form (a `hooks/` folder, a `hooks.json`, a `.claude-plugin/` or `.claude/`
+    folder, a `hooks` key in `bundle.json`) or MCP servers (`mcp.json` other than empty `servers`, or an `mcp`
+    or `mcpServers` key) are refused. The MCP check is in one place, `refuseMcpServers`, whose comment names the
+    planned route: a pack's servers through Hangar's MCP gateway ([2.7](#27-where-the-later-services-live)), never written into an
+    agent's config. So are agent configuration files (`.mcp.json`, `opencode.json`,
+    `config.toml`). hangar-crew's packs all have an empty `mcp.json`.
+  - **No hooks or servers hidden in Markdown**: a `hooks` or `mcpServers` (`mcp_servers`, `mcp`) key anywhere in a
+    skill's, command's or agent's frontmatter refuses the pack, for every pack and source, and so does a pack's
+    own `allowed-tools` or `permissionMode` (any spelling) or a YAML merge key (`<<`, which Claude Code's parser
+    merges even quoted), at any depth; checked on the files, with agentic-bundle's parser
+    (`markdownCode`), and again on what `loadBundle` parsed (`refuseBundleGrants`). Claude Code 2.1.358 does read
+    these keys: its frontmatter help has "Hooks registered while this skill is active. Same shape as settings.json
+    `hooks`" and "Hooks registered while this agent runs", and it has a message for invalid hooks in an agent. Its
+    strings also say some agent fields are "ignored for plugin agents" (which ones could not be told from the
+    binary), so Hangar refuses the keys rather than rely on that.
+  - **Shell in a definition's text is code**: Claude Code 2.1.358 runs `` !`command` `` after a blank or
+    at a line start, and a ```` ```! ```` fenced block, before the prompt is sent (its patterns, from the binary:
+    ``(?<=^|\s)!`([^`]+)` `` and ```` ```!\s*\n?([\s\S]*?)\n?``` ````). OpenCode 1.19.6 runs `` !`command` ``
+    **anywhere** in a command, with nothing before it needed (`/!`([^`]+)`/g` in `SessionPrompt.command`), so
+    ``run:!`touch x` `` runs. Hangar over-matches, because a false positive only lists a script while a miss runs
+    code: any `` !` `` and any fence opening with `!` (with or without a language after it) in a `SKILL.md`, a
+    command, a pi prompt or an agent counts, whatever comes before it, code spans such as `` `!`foo`` `` included.
+    Agents are scanned too because whether Claude Code 2.1.358 expands a plugin agent's body could not be told
+    from the binary (its frontmatter help has a `shell` field "for `!`-command blocks" for skills and commands,
+    and none for agents, which suggests not, but does not show it). It is
+    listed with the pack's executables ("runs shell commands from its text") and allowed only where scripts are,
+    below, and the rendered files are checked again before they are written (`renderedTextError`). None of
+    hangar-crew's packs has one: crew-typescript's agents wrote the non-null assertion as a code span `` `!` ``,
+    now worded "postfix !" (hangar-crew #21).
+  - **`@` references: plain relative paths only (an allowlist)**. OpenCode 1.19.6 attaches every `@path` in a
+    command's text to the prompt (`SessionPrompt.resolvePromptParts`, pattern
+    ``/(?<![\w`])@(\.?[^\s`,.]*(?:\.[^\s`,.]+)*)/g``), resolving `~/` to the home folder and any other path
+    against the worktree, so `@/etc/passwd`, `@~/.ssh/…` and `@../../x` read files outside the project (checked in
+    the binary). Claude Code 2.1.358 attaches `@path` after a blank or at a line start and, **quoted, `@"path"` with
+    any path, absolute ones included, without asking**, in commands and skills (`at_mentioned_files`, patterns
+    `(?:^|\s)@"([^"]+)"` and ``(?:^|\s)@((?:[^\s\\]|\\ )+)``; the review ran `read @"/abs/secret.txt"` end to
+    end). Single quotes, `~`, `$HOME`, `%2e` and backticks read nothing in Claude Code, and OpenCode reads none of
+    the quoted forms. So in every skill, command, prompt and agent, an `@` after a word character (an email) or a
+    backtick, which neither agent reads, is skipped, a bare `@` is fine, and every other `@` must be followed by a
+    path of `[A-Za-z0-9_][A-Za-z0-9_./-]*` (trailing punctuation aside) with no `..` segment, which also covers
+    `@agent-name`. Anything else refuses the pack: any `@"` or `@'`, a backslash (an escape, or one before the
+    `@`), an absolute, home, drive-letter or `..` path, a path with a space. hangar-crew's packs have only
+    backticked ones (`` `@Nullable` ``, `` `@ts-ignore` ``).
+  - Skill scripts (crew-core's `skills/hangar-plan/scripts/*.mjs`) are allowed **only for first-party packs**
+    whose tarball matched the integrity shipped in Agent Hangar's own source. The one exception is explicit: the
+    person's own development folder, and only when they set `runUnverifiedDevelopmentScripts: true` in their own
+    `config/settings.json` (off by default; never from the dashboard). Until then a development pack with scripts is
+    refused, and its card lists every script and names the setting; with it on, the card says these are their own
+    unverified scripts and lists each one. Code outside a skill is refused even there. Shell in a definition's text follows the same rule as a script. The scripts are helpers the agent may run under its own tool permissions, not code Hangar runs,
+    and the launcher lists each one by path.
   - Third-party packs, and the review-and-approve flow for anything that runs code, are v0.3.
+
+**Pack management after v0.1** (planned, not built): Hangar manages packs in general, not only the first-party
+ones. Defaults per scope (global, project, group) fill a new session's pack list, and the launcher's choice
+overrides them; both write the same `PackChoice` data. The person's own packs come with a **New pack** action. More
+sources come as more `PackSource` implementations: git, npm beyond the pins, a local folder, a Claude Code
+marketplace, Agent Skills and pi packages, each with its own trust from `verify`. A pack's MCP servers are served
+only through Hangar's MCP gateway ([2.7](#27-where-the-later-services-live)), never written into an agent's config, so the check in
+`refuseMcpServers` becomes that route. Third-party code keeps the v0.3 review-and-approve flow.
 
 **Plan and task format**: owned by hangar-crew, [`docs/plan-format.md`](https://github.com/myszon01/hangar-crew/blob/main/docs/plan-format.md),
 format id **`hangar-plan/1`**: one Markdown file (by convention `.hangar/plans/<plan-id>.md`) holding exactly
@@ -1832,8 +2074,10 @@ ingress) · terminal output ⇄ dashboard rendering · pack content ⇄ agents �
 | L8 | Command injection through names, cwd, args or hook-supplied IDs | Argument arrays only; IDs from hook payloads validated strictly and passed as `--resume=<id>` or after `--`; the one Windows `cmd.exe` fallback refuses metacharacters instead of escaping them; hook command strings use per-shell encoders ([10](#10-platform-notes)); session names are never put in argv. |
 | L9 | Resource exhaustion (huge output, many sessions, big payloads, idle connections) | The coordinator's HTTP server holds at most 256 connections, closes one after 10 s without a request, gives 10 s for headers and 30 s for a request, and holds at most 32 event streams, each re-checked on every heartbeat and closed when its credential expires or is revoked. The control handshake holds no state per challenge, so a flood of challenges doesn't stop `agent-hangar open` ([5.6](#56-dashboard-authentication)). **Accepted:** any local user can hold the 256 connections and so lock the user out of their own dashboard until they stop (the tool is local; the OS limits a user's sockets anyway). The CLI then says so plainly: "the coordinator (pid N) is running but refusing connections; another process may be flooding it". Ring buffer cap (one circular array per session, O(1) appends), frame and body limits (`ws` `maxPayload` 64 KiB so oversized messages are refused before buffering), max sessions and at most 32 kept exited sessions, a 128 KiB spawn cap, small pre-handshake frames and at most 8 handshakes at once, PTY pause/backpressure, slow-consumer drop, an 8 MiB per-connection send cap, log rotation ([5.1](#51-host-protocol-v1-coordinator--session-host)). |
 | L10 | Secrets leaking into logs or shared notes | Tokens never logged (a redaction helper wraps every logger call that could include headers or env); hook payload text is not logged unless debug is on; env passed to agents is the user's own environment plus the variables we add, listed exhaustively in each adapter (`AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL`, `AGENT_HANGAR_HOOK_TOKEN`, and per agent e.g. `OPENCODE_CONFIG`), never anything we read from config files. |
-| L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only first-party crew-core, pinned by version and an integrity hash shipped in our source, installed with `--ignore-scripts`; hooks and MCP servers refused; skill scripts allowed only for such pinned first-party packs. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
-| L12 | Supply chain (PTY prebuilds, ws, xterm) | Few runtime dependencies (target: the PTY module (a node-pty fork, exact version, each bump's diff reviewed) and `ws` only; the SPA is bundled at build time); committed lockfile; an `npm-shrinkwrap.json` in the published package, since npm ignores a dependency's lockfile under `npx`; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (maintainer action). |
+| L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only the first-party packs (crew-core and the language packs), each pinned by exact version and an integrity hash shipped in our source and checked before the tarball is read, fetched with `npm pack --ignore-scripts` (nothing installed, no script run); links, traversal and oversized tarballs refused; hooks and MCP servers refused, in skill, command and agent frontmatter too; a pack restricts tools but never pre-approves them (a pack's OpenCode permission holds only `deny`, so the person's own rules still apply to the tools it lists; Claude Code's `allowed-tools` is dropped; no built-in agent name, OpenCode agents only as subagents), every rendered definition rebuilt by Hangar from an allowlist of keys holding only strings, and refused where an agent could read it differently; `@` references allowed only as plain relative paths; skill scripts and shell in a definition's text allowed only for such pinned first-party packs, or, when the person turns on `runUnverifiedDevelopmentScripts` in their own settings (off by default), their own development folder (labelled not verified), and listed in the launcher; applied per session in Hangar's own folder, never in the project or the agent's config; a pack whose names
+the person's own OpenCode configuration already has, as OpenCode itself resolves it, is refused at launch and
+resume, as it is when that check can't be made, and namespaced names must be unique across a session's packs. Pack text is shown as text, never HTML. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
+| L12 | Supply chain (PTY prebuilds, ws, xterm) | Few runtime dependencies (target: the PTY module (a node-pty fork, exact version, each bump's diff reviewed) and `ws` only, plus `@myszon01/agentic-bundle` (first-party, MIT, no dependencies, exact version) for packs, accepted in step 9; the SPA is bundled at build time); committed lockfile; an `npm-shrinkwrap.json` in the published package, since npm ignores a dependency's lockfile under `npx`; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (maintainer action). |
 | L13 | A second coordinator or an old host squats the endpoint, or another user binds the port of a coordinator that died | Discovery file and host handshake carry instance IDs and protocol versions; a coordinator holds `<state>/coordinator.lock` for its lifetime, so a second one can't run on the same state ([8.2](#82-files)); the coordinator refuses a host it didn't verify; the endpoint path is per-user and per-state-directory. The CLI trusts `coordinator.json` only if its PID is alive with the recorded process identity and the server proves the control secret in the control handshake ([5.6](#56-dashboard-authentication)); the secret is never sent, and `/api/health` reveals nothing a squatter could copy. **Accepted**: after a port fallback ([8.3](#83-settings-layers)) a bookmark to `:4317` may reach whoever holds that port later; launch links always carry the actual port, and a bookmark carries no credential. |
 
 Out of scope locally: malware running as the same user (it can already read the token file and type into the
@@ -1975,10 +2219,28 @@ Small PRs, each green on all three OSes, each merged by the maintainer:
     reserved) and nothing paused.
   - **8e**: the command palette (Tab actions, the `>` prefix), Ctrl+N, the focus toggle and the full
     accessibility pass.
-- **9. Packs**: crew-core loader and per-session apply (depends on hangar-crew PR #1). Also **usage-provider
-  extensions** (`usage-provider/1`, [6.13](#613-account-usage)), with LiteLLM as the reference extension in a
-  separate pack; each needs the maintainer's go-ahead, as the later items of 6.13 do.
-- **10. `doctor`**, packaging smoke test from a packed tarball.
+- **9. Packs**, in two pull requests:
+  - **9a**: the first-party packs (crew-core and the language packs that require it), pinned in one table,
+    fetched with `npm pack`, checked against the pinned integrity before reading, the pack policy, `GET
+    /api/packs`, the launcher's Packs choice (with the reason next to it for an agent that takes none) and the
+    palette's pack entries, applied per session through agentic-bundle ([9](#9-packs-hangar-crew)).
+  - **9b** (after 9a): **usage-provider extensions** (`usage-provider/1`, [6.13](#613-account-usage)), with
+    LiteLLM as the reference extension in a separate pack; each needs the maintainer's go-ahead, as the later
+    items of 6.13 do.
+- **10. `doctor`**, packaging smoke test from a packed tarball. Release checklist: **fill in the pack
+  integrities** in `src/packs/pins.ts` from the published 0.1.0 tarballs (`npm view <package>@0.1.0
+  dist.integrity`, checked against a fresh `npm pack`), and check that `GET /api/packs` then shows each pack as
+  verified. Run `test/agents/opencode-packs-offline.test.ts` against the pinned OpenCode binary
+  (`AGENT_HANGAR_OPENCODE_BIN`). At the OpenCode 2 bump, **re-check `OPENCODE_CONFIG_DIR`** (it replaces the global
+  folder there, so the pack folder would hide the person's own) and the background install's wait, before
+  moving the pin ([9](#9-packs-hangar-crew)).
+
+### Later (after v0.1)
+
+- **Pack management** ([9](#9-packs-hangar-crew), "Pack management after v0.1"): defaults per global, project and
+  group; the person's own packs with New pack; git, npm, local, Claude Code marketplace, Agent Skills and pi
+  package sources as `PackSource` implementations; a pack's MCP servers only through Hangar's MCP gateway
+  ([2.7](#27-where-the-later-services-live)). Each needs the maintainer's go-ahead.
 
 ### Mock elements and their step (client acceptance of the step 5 PR, 2026-12-31)
 
@@ -2060,7 +2322,7 @@ Tracked here until each lands in the step named:
 
 | Item | Owner | Status |
 |---|---|---|
-| crew-core and `docs/plan-format.md` (`hangar-plan/1`) are in hangar-crew PR #1, not yet merged. Delivery step 9 needs crew-core on `main` (or a published version) to pin. | maintainer (merge) | Open |
+| crew-core and `docs/plan-format.md` (`hangar-plan/1`) are in hangar-crew PR #1, not yet merged. Delivery step 9 needs crew-core on `main` (or a published version) to pin. | maintainer (merge) | Merged: the four packs are on hangar-crew's `main`. Source packages agreed (2027-01-01): hangar-crew's release also publishes each pack's source as `@myszon01/<pack>`, the names 9a pins (hangar-crew PR #21, open). Step 10 fills in the integrities from those |
 | npm name `agent-hangar` appears unclaimed (registry 404 on 2026-12-30). Reserving or publishing it is a maintainer action; `package.json` is `private: true` until then. | maintainer | Later, with the first release |
 | Auth on by default on loopback (L3) departs from the brief's default. | maintainer | Decided here (security design); the maintainer can overrule |
 | Codex approval events: confirm whether the pinned Codex version offers a hook richer than `notify` + OSC 9. | maintainer | Answered in 6.4: 0.180.0 has lifecycle hooks, but they run shell strings and need trusting, so approval waits come from `tui.notifications` (7b) |

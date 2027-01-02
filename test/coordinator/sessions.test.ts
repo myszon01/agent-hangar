@@ -30,6 +30,8 @@ import { opencodeAdapter } from '../../src/agents/opencode.ts';
 import { piAdapter } from '../../src/agents/pi.ts';
 import { execFileSync } from 'node:child_process';
 import { raw } from './helpers.ts';
+import { stopLiveHosts } from './live-hosts.ts';
+import { fixturePack, writeFixture } from '../packs/fixture-packs.ts';
 import { WebSocket } from 'ws';
 import { decodeOutputFrame } from '../../src/protocol/terminal.ts';
 
@@ -38,50 +40,8 @@ const root = mkdtempSync(path.join(tmpdir(), 'ah-sessions-'));
 /** Every set of paths a test here used: their hosts are asked at the end what still runs. */
 const allPaths = new Set<string>();
 
-/** Whether `pid` is still running; ESRCH (gone) and EPERM (no longer ours to signal) count as gone. */
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 after(async () => {
-  // Stop only what a live session host reports: its running sessions (the host kills each agent itself) and the
-  // host's own PID, read from it now. Never a PID from a file or from earlier, which may be another program's by
-  // now. Then wait until they have exited: on Windows a process keeps its working folder (inside root) busy until
-  // it is gone, and an agent whose host was killed can take seconds to go.
-  const pids: number[] = [];
-  for (const json of allPaths) {
-    const paths = JSON.parse(json) as Paths;
-    if (!existsSync(paths.runtime)) continue;
-    let client: HostClient | undefined;
-    try {
-      client = await HostClient.connect(hostEndpoint(paths), loadOrCreateHostSecret(paths), { retryMs: 0, requestTimeoutMs: 2000 });
-      const live = (await client.list()).filter((session) => session.running);
-      for (const session of live) {
-        pids.push(session.pid);
-        await client.kill(session.hostId).catch(() => {});
-      }
-      const host = (await client.info()).pid;
-      client.close();
-      client = undefined;
-      pids.push(host);
-      try {
-        process.kill(host, 'SIGKILL');
-      } catch {
-        // Gone already.
-      }
-    } catch {
-      // No host answers there: nothing of it runs.
-    } finally {
-      client?.close();
-    }
-  }
-  const until = Date.now() + 30_000;
-  while (pids.some(alive) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 100));
+  await stopLiveHosts([...allPaths].map((json) => JSON.parse(json) as Paths));
   const unlock = (dir: string) => {
     chmodSync(dir, 0o755);
     for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) unlock(path.join(dir, e.name));
@@ -121,7 +81,7 @@ interface Harness {
   close: () => Promise<void>;
 }
 
-async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; capStopWaitMs?: number; log?: (line: string) => void; adapters?: AgentAdapters; agentEnv?: NodeJS.ProcessEnv } = {}): Promise<Harness> {
+async function harness(paths: Paths = fresh(), options: { version?: string; wrap?: (connect: HostConnector) => HostConnector; hookSilenceMs?: number; capStopWaitMs?: number; log?: (line: string) => void; adapters?: AgentAdapters; agentEnv?: NodeJS.ProcessEnv; developmentPacks?: string } = {}): Promise<Harness> {
   allPaths.add(JSON.stringify(paths));
   const fake = fakeAdapters();
   const control = fake.control;
@@ -131,7 +91,7 @@ async function harness(paths: Paths = fresh(), options: { version?: string; wrap
   const coordinator = await startCoordinator(paths, {
     version: options.version ?? '0.0.0',
     log: options.log ?? quiet,
-    flags: { bind: { port: 0 } },
+    flags: { bind: { port: 0 }, ...(options.developmentPacks !== undefined && { developmentPacks: options.developmentPacks, runUnverifiedDevelopmentScripts: true }) },
     adapters,
     ...(options.agentEnv !== undefined && { agentEnv: options.agentEnv }),
     ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),
@@ -196,6 +156,61 @@ describe('sessions: launch, stop, resume, remove', () => {
     }
   });
 
+  it('packs: listed, applied to the session folder at launch and again on resume; refused where they can\'t be', async () => {
+    const dev = path.join(root, 'dev-packs');
+    writeFixture(path.join(dev, 'crew-core'), fixturePack('crew-core', { scripts: true }));
+    writeFixture(path.join(dev, 'crew-java'), fixturePack('crew-java', { requires: ['crew-core'] }));
+    writeFixture(path.join(dev, 'crew-bad'), fixturePack('crew-bad', { extra: { 'hooks/hooks.json': '{}' } }));
+    const h = await harness(fresh(), { developmentPacks: dev });
+    try {
+      const listed = await h.api('GET', '/api/packs');
+      assert.equal(listed.status, 200);
+      const packs = listed.body['packs'] as { name: string; verified: boolean; source: { kind: string }; error?: string; executables: unknown[] }[];
+      assert.deepEqual(packs.map((p) => [p.name, p.verified, p.source.kind, p.error !== undefined]), [['crew-bad', false, 'development', true], ['crew-core', false, 'development', false], ['crew-java', false, 'development', false]]);
+      assert.equal(packs[1]!.executables.length, 1);
+      assert.deepEqual(((await h.api('GET', '/api/agents')).body['agents'] as { packs: unknown }[])[0]!.packs, { supported: true });
+
+      const s = sessionOf(await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, packs: ['crew-java'] }));
+      assert.deepEqual(s.packs, ['crew-core', 'crew-java'], 'crew-java brings crew-core, first');
+      await eventually(() => startedFiles(h.paths, s.id).length === 1);
+      const dir = path.join(h.paths.state, 'sessions', s.id, 'packs');
+      const flags = (args: string[]) => args.flatMap((a, i) => (a === '--pack' ? [args[i + 1]!] : []));
+      assert.deepEqual(flags(startedFiles(h.paths, s.id)[0]!.args), [path.join(dir, 'crew-core'), path.join(dir, 'crew-java')]);
+      assert.ok(existsSync(path.join(dir, 'crew-core', 'skills', 'crew-core-skill', 'SKILL.md')));
+      // Nothing was written into the project.
+      assert.ok(!existsSync(path.join(work, '.claude')) && !existsSync(path.join(work, 'skills')));
+
+      // A resume renders them again (the folder was removed meanwhile) and passes them again.
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/stop`, {})).status, 200);
+      await eventually(async () => (await statusOf(h, s.id)) !== 'running');
+      rmSync(dir, { recursive: true, force: true });
+      h.coordinator.sessions.setConversationRef(s.id, { kind: 'claude', value: 'conv-packs' });
+      assert.equal((await h.api('POST', `/api/sessions/${s.id}/resume`, {})).status, 200);
+      await eventually(() => startedFiles(h.paths, s.id).length === 2);
+      assert.ok(existsSync(path.join(dir, 'crew-java', '.claude-plugin', 'plugin.json')));
+
+      const refused = async (body: Record<string, unknown>, status: number, pattern: RegExp) => {
+        const res = await h.api('POST', '/api/sessions', { kind: 'claude', cwd: work, ...body });
+        assert.equal(res.status, status, JSON.stringify(res.body));
+        if (status !== 400) assert.match((res.body['error'] as { message: string }).message, pattern);
+      };
+      await refused({ packs: ['crew-bad'] }, 422, /hooks/);
+      await refused({ packs: ['crew-nope'] }, 422, /no pack named crew-nope/);
+      await refused({ packs: ['../x'] }, 400, /./);
+      await refused({ packs: ['crew-core', 'crew-core'] }, 400, /./);
+      h.control.packNameConflict = 'your configuration already has an agent named "x"';
+      await refused({ packs: ['crew-java'] }, 422, /packs can't be applied: your configuration already has an agent named "x"/);
+      const card = ((await h.api('GET', '/api/packs')).body['packs'] as { name: string; lastRefusal?: string }[]).find((p) => p.name === 'crew-java')!;
+      assert.match(card.lastRefusal ?? '', /already has an agent named "x"/, 'the pack\'s card says why too');
+      delete h.control.packNameConflict;
+      h.control.packs = false;
+      await refused({ packs: ['crew-core'] }, 422, /fake: no packs/);
+      assert.deepEqual(((await h.api('GET', '/api/agents')).body['agents'] as { packs: unknown }[])[0]!.packs, { supported: false, reason: 'fake: no packs' });
+    } finally {
+      await h.close();
+    }
+  });
+
   it('launches the agent in the host, projects only the view, stops, resumes and removes it', async () => {
     const h = await harness();
     try {
@@ -206,7 +221,7 @@ describe('sessions: launch, stop, resume, remove', () => {
       assert.equal(view.name, 'first');
       assert.equal(view.cwd, work);
       assert.equal(view.resumable, false);
-      assert.deepEqual(Object.keys(view).sort(), ['attention', 'bucketId', 'colour', 'createdAt', 'cwd', 'exitCode', 'exitSignal', 'groupId', 'hooksSilent', 'id', 'kind', 'name', 'recreatedFromId', 'resumable', 'status', 'stoppedByHangar', 'hidden', 'spend', 'spendCap'].sort());
+      assert.deepEqual(Object.keys(view).sort(), ['attention', 'bucketId', 'colour', 'createdAt', 'cwd', 'exitCode', 'exitSignal', 'groupId', 'hooksSilent', 'id', 'kind', 'name', 'packs', 'recreatedFromId', 'resumable', 'status', 'stoppedByHangar', 'hidden', 'spend', 'spendCap'].sort());
       // The automatic bucket of a cwd outside any repository (case-folded on Windows, whose paths compare that way).
       assert.equal(view.groupId, bucketId(bucketKeyFor({ cwd: work, platform: process.platform })));
 

@@ -243,12 +243,17 @@ export function claudeAdapter(options: { platform?: NodeJS.Platform } = {}): Age
         args.push(`--resume=${input.resume.value}`);
       }
       if (input.model !== undefined) args.push(`--model=${input.model}`);
+      // Packs (section 9): each a plugin folder loaded for this session only, and their instructions appended to
+      // the system prompt; nothing in the project or ~/.claude changes. Verified at 2.1.358.
+      for (const folder of input.packs?.folders ?? []) args.push(`--plugin-dir=${folder}`);
+      if (input.packs?.instructionsFile !== undefined) args.push(`--append-system-prompt-file=${input.packs.instructionsFile}`);
       refuseUnsafeBatch('claude', 'Claude Code', input.install, args, platform);
       const script = statusLineScript(input.notifyCommand);
       const statusLine = script === undefined ? undefined : { script, cacheFile: path.join(input.sessionDir, 'statusline-last.json'), ...(input.env !== undefined && { own: readUserStatusLine(input.env) }) };
       writeFileSync(settingsFile, `${JSON.stringify(claudeSettings(input.notifyCommand, platform, statusLine), null, 2)}\n`, { mode: 0o600 });
       return { argv: [input.install.executable, ...args], env: {} };
     },
+    packs: () => ({ layout: { target: 'claude', oneFolder: false } }),
     parseHook: parseClaudeHook,
     account: claudeAccount,
   };

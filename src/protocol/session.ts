@@ -6,6 +6,7 @@
 import type { SessionAttention } from './inbox.ts';
 import { capUsed, type SpendCap, type SpendCapView, type SpendFigure, type SpendView } from './spend.ts';
 import type { AccountRef } from './usage.ts';
+import type { PackChoice } from './packs.ts';
 
 export const AGENT_KINDS = ['claude', 'codex', 'opencode', 'pi'] as const;
 export type AgentKind = (typeof AGENT_KINDS)[number];
@@ -91,6 +92,8 @@ export interface SessionRecord {
   account?: AccountRef;
   /** The agent's version at launch, when known (for readers verified only against some). */
   agentVersion?: string;
+  /** Packs applied to the session (section 9), in load order (requirements first), as data; applied again on each run. */
+  packs?: PackChoice[];
   status: SessionStatus;
   createdAt: string;
   recreatedFromId?: string;
@@ -134,6 +137,8 @@ export interface SessionView {
   /** Spend as the agent reported it (never for an agent whose figure is `none`). */
   spend: SpendView | null;
   spendCap: SpendCapView | null;
+  /** Packs applied to it, in load order; empty for none. */
+  packs: string[];
 }
 
 /**
@@ -147,7 +152,7 @@ export function statusUnknown(view: Pick<SessionView, 'hooksSilent' | 'attention
 
 export const SESSION_VIEW_FIELDS = [
   'id', 'name', 'kind', 'cwd', 'status', 'attention', 'groupId', 'bucketId', 'colour', 'hidden', 'resumable', 'exitCode', 'exitSignal',
-  'stoppedByHangar', 'hooksSilent', 'createdAt', 'recreatedFromId', 'spend', 'spendCap',
+  'stoppedByHangar', 'hooksSilent', 'createdAt', 'recreatedFromId', 'spend', 'spendCap', 'packs',
 ] as const satisfies readonly (keyof SessionView)[];
 
 /**
@@ -176,6 +181,7 @@ export function projectSessionView(record: SessionRecord, attention: SessionAtte
     createdAt: record.createdAt,
     recreatedFromId: record.recreatedFromId ?? null,
     spend: record.spend !== undefined && spendBy !== undefined && spendBy.figure !== 'none' ? { microUsd: record.spend.microUsd, figure: spendBy.figure, agent: spendBy.agent, ...(spendBy.figure === 'estimate' && record.account !== undefined && record.account.provider.kind !== 'plan' && { listPrice: true as const }) } : null,
+    packs: (record.packs ?? []).map((p) => p.name),
     spendCap: record.spendCap !== undefined ? { microUsd: record.spendCap.microUsd, usedMicroUsd: capUsed(record.spendCap, spent), reached: record.spendCap.reached === true, totalMicroUsd: record.spendCap.basisMicroUsd > 0 ? spent : null } : null,
   };
 }

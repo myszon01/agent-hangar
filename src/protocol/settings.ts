@@ -12,6 +12,18 @@ export interface Settings {
   terminal: { writable: boolean };
   ringBufferBytes: number;
   maxSessions: number;
+  /**
+   * A folder of pack folders to load instead of the pinned packs, for developing packs (section 9), e.g. a
+   * hangar-crew checkout's `packs/`. Absolute. Packs from it are labelled "development, not verified". Only from
+   * the user config, never from the dashboard.
+   */
+  developmentPacks: string | null;
+  /**
+   * Whether packs from `developmentPacks` may have skill scripts, which the agent may then run: the person's own
+   * code, not verified by Hangar. Off by default; a development pack with scripts is refused until it is on.
+   * Pinned first-party packs need no setting. Only from the user config.
+   */
+  runUnverifiedDevelopmentScripts: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = Object.freeze({
@@ -19,6 +31,8 @@ export const DEFAULT_SETTINGS: Settings = Object.freeze({
   terminal: Object.freeze({ writable: true }),
   ringBufferBytes: 2 * 1024 * 1024,
   maxSessions: 50,
+  developmentPacks: null,
+  runUnverifiedDevelopmentScripts: false,
 }) as Settings;
 
 export const SETTINGS_LIMITS = {
@@ -32,6 +46,14 @@ export interface SettingsLayer {
   terminal?: { writable?: boolean };
   ringBufferBytes?: number;
   maxSessions?: number;
+  developmentPacks?: string;
+  runUnverifiedDevelopmentScripts?: boolean;
+}
+
+/** An absolute path, bounded: `/…` or `C:\…`; a network path (`\\server\share`, `//server/share`) is refused. */
+function isAbsolutePath(value: unknown): value is string {
+  // eslint-disable-next-line no-control-regex
+  return typeof value === 'string' && value.length <= 4096 && !/[\u0000-\u001f]/.test(value) && ((value.startsWith('/') && !value.startsWith('//')) || /^[A-Za-z]:[\\/]/.test(value));
 }
 
 function isPort(value: unknown): value is number {
@@ -59,6 +81,8 @@ export function sanitizeSettingsLayer(raw: unknown): SettingsLayer {
   if (isRecord(raw.terminal) && typeof raw.terminal.writable === 'boolean') out.terminal = { writable: raw.terminal.writable };
   if (intIn(raw.ringBufferBytes, SETTINGS_LIMITS.ringBufferBytes)) out.ringBufferBytes = raw.ringBufferBytes;
   if (intIn(raw.maxSessions, SETTINGS_LIMITS.maxSessions)) out.maxSessions = raw.maxSessions;
+  if (isAbsolutePath(raw.developmentPacks)) out.developmentPacks = raw.developmentPacks;
+  if (typeof raw.runUnverifiedDevelopmentScripts === 'boolean') out.runUnverifiedDevelopmentScripts = raw.runUnverifiedDevelopmentScripts;
   return out;
 }
 
@@ -70,6 +94,8 @@ export function resolveSettings(user: unknown, flags: unknown = {}): Settings {
     terminal: { ...DEFAULT_SETTINGS.terminal },
     ringBufferBytes: DEFAULT_SETTINGS.ringBufferBytes,
     maxSessions: DEFAULT_SETTINGS.maxSessions,
+    developmentPacks: DEFAULT_SETTINGS.developmentPacks,
+    runUnverifiedDevelopmentScripts: DEFAULT_SETTINGS.runUnverifiedDevelopmentScripts,
   };
   for (const layer of layers) {
     if (layer.bind?.host !== undefined) result.bind.host = layer.bind.host;
@@ -77,6 +103,8 @@ export function resolveSettings(user: unknown, flags: unknown = {}): Settings {
     if (layer.terminal?.writable !== undefined) result.terminal.writable = layer.terminal.writable;
     if (layer.ringBufferBytes !== undefined) result.ringBufferBytes = layer.ringBufferBytes;
     if (layer.maxSessions !== undefined) result.maxSessions = layer.maxSessions;
+    if (layer.developmentPacks !== undefined) result.developmentPacks = layer.developmentPacks;
+    if (layer.runUnverifiedDevelopmentScripts !== undefined) result.runUnverifiedDevelopmentScripts = layer.runUnverifiedDevelopmentScripts;
   }
   return result;
 }

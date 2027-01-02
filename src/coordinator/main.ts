@@ -17,7 +17,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { readFileBounded } from '../platform/files.ts';
 import { ensurePrivateDir } from '../platform/ipc.ts';
-import type { HangarPaths } from '../platform/paths.ts';
+import { settingsFile, type HangarPaths } from '../platform/paths.ts';
 import { LockTimeoutError, acquireLock, processIdentity, type LockHandle } from '../platform/lock.ts';
 import { loadOrCreateSecret } from '../platform/secret.ts';
 import { DISCOVERY_SCHEMA_VERSION, HTTP_API_VERSION, HTTP_CAPABILITIES } from '../protocol/http.ts';
@@ -47,6 +47,8 @@ export function defaultAdapters(): AgentAdapters {
 }
 import { HostLink, HostNotRunningError, defaultHostConnector, tidyCopies, type HostConnector } from './hosts.ts';
 import { SessionManager } from './sessions.ts';
+import { PackStore, type PackStoreOptions, type TarballFetcher } from '../packs/store.ts';
+import { npmPackFetcher } from '../packs/fetch.ts';
 
 export interface CoordinatorOptions {
   version: string;
@@ -68,6 +70,9 @@ export interface CoordinatorOptions {
   distRoot?: string;
   /** The environment agents inherit. */
   agentEnv?: NodeJS.ProcessEnv;
+  /** For tests: the pack pins (fixture packs with their own hashes) and how their tarballs are fetched. */
+  packPins?: PackStoreOptions['pins'];
+  fetchTarball?: TarballFetcher;
 }
 
 export interface RunningCoordinator {
@@ -84,7 +89,7 @@ export interface RunningCoordinator {
 }
 
 function readUserSettings(paths: HangarPaths, log: (line: string) => void): unknown {
-  const file = path.join(paths.config, 'settings.json');
+  const file = settingsFile(paths);
   const read = readFileBounded(file, STORAGE_LIMITS.maxFileBytes);
   if (!read.ok) {
     if (read.reason !== 'missing') log(`ignoring ${file}: ${read.reason}`);
@@ -151,6 +156,17 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
   hookTokens.load();
   const usage = new UsageManager({ state: paths.state, events, log, warn: (id, signal) => inbox.apply(id, [signal]) });
   usage.load();
+  // Packs are read when first asked for (GET /api/packs, or a launch with packs), not at start.
+  const packs = new PackStore({
+    stateDir: paths.state,
+    developmentPacks: settings.developmentPacks,
+    runUnverifiedDevelopmentScripts: settings.runUnverifiedDevelopmentScripts,
+    settingsFile: settingsFile(paths),
+    log,
+    ...(options.packPins !== undefined && { pins: options.packPins }),
+    fetchTarball: options.fetchTarball ?? npmPackFetcher({ env: options.agentEnv ?? process.env }),
+  });
+  if (settings.developmentPacks !== null) log(`packs: loading the pack folders in ${settings.developmentPacks} (development, not verified) instead of the pinned packs${settings.runUnverifiedDevelopmentScripts ? '; their skill scripts are allowed (runUnverifiedDevelopmentScripts)' : '; a pack with scripts is refused unless runUnverifiedDevelopmentScripts is on'}`);
   // Known once the server listens; agents launched after that get it in AGENT_HANGAR_URL.
   const hook: { url?: string } = {};
   const sessions = new SessionManager({
@@ -166,6 +182,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
     adapters: options.adapters ?? defaultAdapters(),
     maxSessions: settings.maxSessions,
     log,
+    packs,
     ...(options.agentEnv !== undefined && { env: options.agentEnv }),
   });
   sessions.load();

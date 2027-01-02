@@ -373,6 +373,56 @@ type.
 5. **Afterwards**: `agent-hangar stop`, close the terminal (the PATH change was for it only) and delete the
    stand-ins folder.
 
+## 4d. Packs: Claude Code with crew-core from a local folder
+
+Packs add Hangar Crew's roles, commands and skills to one session. The packs aren't published yet, so try them
+from a local copy of hangar-crew, which Hangar labels **development, not verified**.
+
+1. Get the packs: `git clone https://github.com/myszon01/hangar-crew` somewhere outside the trial folder.
+2. Stop Hangar (`agent-hangar stop`). In the settings folder (section 5), create or edit `settings.json` so it
+   names the `packs` folder of that clone, as an absolute path:
+
+   ```json
+   { "developmentPacks": "/Users/you/src/hangar-crew/packs", "runUnverifiedDevelopmentScripts": true }
+   ```
+
+   The second line is needed because crew-core has skill scripts (`hangar-plan`'s `*.mjs`), and scripts from a
+   folder of yours are your own unverified code, so Hangar refuses them unless you turn this on. Without it,
+   crew-core's card lists its scripts and names the setting, and the language packs can't be chosen either.
+
+   On Windows write the path with `\\` or `/`, e.g. `"C:/Users/you/src/hangar-crew/packs"`. Start Hangar again;
+   its log says it is loading the pack folders there instead of the pinned packs.
+3. **New session**. Under **Packs (optional)** you see crew-core, crew-java, crew-terraform and crew-typescript,
+   each labelled **development, not verified**. Open **What crew-core adds**: it lists its skill, the `build` and
+   `plan` commands, the planner, tester, developer and reviewer agents, and under **Runs as code** "Your own
+   unverified scripts, allowed by runUnverifiedDevelopmentScripts in your settings" and the seven
+   `skills/hangar-plan/scripts/*.mjs` files. The language packs say "Nothing: no scripts, shell in its text, hooks or MCP servers."
+4. Tick **crew-java**: crew-core is ticked too, greyed, with "Added because a chosen pack requires it."
+   Untick crew-java, tick **crew-core** alone, pick **Claude Code** and your trial folder, and **Start session**.
+   The session header says **Packs: crew-core**.
+5. In Claude Code:
+   - type `/`: the list has crew-core's `plan` and `build` commands (Claude Code may show them as
+     `/crew-core:plan` and `/crew-core:build`);
+   - `/agents` lists planner, tester, developer and reviewer from the crew-core plugin;
+   - ask "Which skills do you have?": it names `hangar-plan`;
+   - `/plugin` shows crew-core loaded for this session only (from `--plugin-dir`), not installed.
+6. Check that nothing changed outside Hangar's folder: `git status` in the trial folder shows only what the agent
+   made, and `~/.claude` has no crew-core plugin. The rendered pack is in the session's folder
+   (`sessions/<id>/packs/`), and goes when you **Close & remove** the session.
+7. **Stop** the session and **Resume** it: the header still says **Packs: crew-core**, and `/plan` is still
+   there (Hangar renders the pack again for each run).
+8. Optional: **New session** with **Codex**: the Packs choice is off, and says Codex can't take a pack for one
+   session without changing your `~/.codex`. OpenCode and pi take packs too (OpenCode not if you have set
+   `OPENCODE_CONFIG_DIR` yourself; pi without the agents, which it doesn't have).
+9. Optional: the palette (Ctrl+K), then `>pack`: each pack has a **New session with pack …** entry.
+10. Optional, OpenCode offline: turn off your network and start an **OpenCode** session with crew-core. It
+    should show its prompt within a few seconds (not a minute), with `/plan` there. OpenCode's background install
+    of `@opencode-ai/plugin` fails, which is expected. To run the automated version instead, in the clone:
+    `AGENT_HANGAR_OPENCODE_BIN=$(command -v opencode) node --test test/agents/opencode-packs-offline.test.ts`
+    (it fakes "offline" with a closed proxy; it takes about 5 seconds).
+11. Remove `developmentPacks` from `settings.json` and restart Hangar: the packs then show
+    "isn't released yet", because this build has no published pack to pin.
+
 ## 5. What Hangar writes, and how to remove everything
 
 Hangar writes only into its own folders:
@@ -394,6 +444,10 @@ and, once the session ends, `last-output.json` with its last output:
 - Codex: nothing (Hangar's `notify` is passed on the command line with `-c`);
 - OpenCode: a plugin and a config file listing it, named by `OPENCODE_CONFIG`;
 - pi: an extension, passed with `--extension`.
+
+With packs (section 4d), the session folder also holds `packs/`: each pack rendered for the agent, and one
+`instructions.md`. The state folder's `packs/` keeps the checked copies of the packs (and, once packs are
+published, their downloaded tarballs).
 
 Hangar does **not** change your `~/.claude`, `~/.codex`, OpenCode or `~/.pi` settings, or your project. The only
 files in the trial folder are the ones the agent made.
@@ -453,6 +507,8 @@ collect this for you, comes in step 10.)
 - Each running session keeps the last 2 MiB of output for a tab that reconnects or reloads. Past that, a strip
   above the terminal says earlier output is no longer available, and Hangar asks the program to redraw its
   screen.
+- Packs: this build has no published pack to pin, so packs work only from a local folder (section 4d), labelled
+  not verified. Codex sessions take no packs.
 - Every command has `--help`. `agent-hangar status` and `doctor` aren't in this build (step 10).
 - On Windows, Claude Code's hooks have been tested only with recorded payloads, not with a live login. If the
   session shows **Status unknown: no Hangar hooks heard from this agent** on Windows, that is the likely cause; please report it. Paths containing `$` or a

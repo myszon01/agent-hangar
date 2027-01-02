@@ -18,7 +18,10 @@ import { constants as osConstants, homedir } from 'node:os';
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LaunchRefusedError, type AgentAdapter, type AgentAdapters, type LaunchSpec } from '../agents/adapter.ts';
+import { LaunchRefusedError, type AgentAdapter, type AgentAdapters, type LaunchInput, type LaunchSpec, type AgentInstall } from '../agents/adapter.ts';
+import { PackRefusedError } from '../packs/tarball.ts';
+import type { PackStore } from '../packs/store.ts';
+import type { PackChoice, PackView } from '../protocol/packs.ts';
 import { CAP_STOP_FAILED_TEXT, CAP_STOP_TEXT, capReached, capResumeRefusal, capStopFailedTitle, capStopTitle, capUsed, formatUsd } from '../protocol/spend.ts';
 import { readFileBounded, writeFileAtomic } from '../platform/files.ts';
 import type { HangarPaths } from '../platform/paths.ts';
@@ -95,6 +98,8 @@ export interface SessionManagerOptions {
   capStopWaitMs?: number;
   /** The launcher's git check (git-check.ts), replaceable in tests. */
   gitCheck?: typeof checkGit;
+  /** The packs (section 9); absent in tests that don't need them, and then a launch with packs is refused. */
+  packs?: PackStore;
 }
 
 /** `git rev-parse --git-common-dir`, as an argument array with a timeout; any failure means "not a repository". */
@@ -363,6 +368,14 @@ export class SessionManager {
     return (this.#o.gitCheck ?? checkGit)(cwd, { env: this.#env() });
   }
 
+  /** The packs there are (section 9), for the launcher and the palette; a development folder is read again. */
+  async packs(): Promise<PackView[]> {
+    const store = this.#o.packs;
+    if (store === undefined) return [];
+    await (store.development ? store.reload() : store.load());
+    return store.views();
+  }
+
   /** The agents this version supports and which are installed, for the launcher. */
   async agents(): Promise<AgentInfo[]> {
     const env = this.#env();
@@ -376,7 +389,9 @@ export class SessionManager {
       } catch (error) {
         this.#o.log(`could not check for ${adapter.kind}: ${error instanceof Error ? error.message : String(error)}`);
       }
-      list.push({ kind: adapter.kind, label: adapter.label, installed, model: { ...adapter.model }, notes, noResumeReason: adapter.noResumeReason, spend: { ...adapter.spend } });
+      const takes = adapter.packs(env);
+      const packs = 'none' in takes ? { supported: false as const, reason: takes.none } : { supported: true as const };
+      list.push({ kind: adapter.kind, label: adapter.label, installed, model: { ...adapter.model }, notes, noResumeReason: adapter.noResumeReason, spend: { ...adapter.spend }, packs });
     }
     return list;
   }
@@ -389,6 +404,11 @@ export class SessionManager {
     if (adapter === undefined) throw new SessionError('agent_not_found', `${request.kind} support is not available in this version yet`);
     // Only from a figure the agent itself reports (6.12); the reason is the adapter's own sentence.
     if (request.spendCapMicroUsd !== undefined && !adapter.spend.cap) throw new SessionError('launch_refused', `${adapter.label} takes no spend cap: ${adapter.spend.source}`);
+    if (request.packs !== undefined) {
+      const takes = adapter.packs(this.#env());
+      if ('none' in takes) throw new SessionError('launch_refused', takes.none);
+      if (this.#o.packs === undefined) throw new SessionError('launch_refused', 'this Hangar has no packs');
+    }
     // Counted and reserved synchronously, before the first await, so concurrent launches can't pass the cap.
     const running = [...this.#records.values()].filter((r) => r.status === 'running' || r.status === 'starting').length + this.#launching;
     if (running >= this.#o.maxSessions) throw new SessionError('too_many_sessions', `at most ${this.#o.maxSessions} sessions can run at once`);
@@ -411,6 +431,7 @@ export class SessionManager {
       bucketKey,
       ...(request.model !== undefined && { model: request.model }),
       ...(request.spendCapMicroUsd !== undefined && { spendCap: { microUsd: request.spendCapMicroUsd, basisMicroUsd: 0 } }),
+      ...(request.packs !== undefined && { packs: await this.#resolvePacks(request.packs) }),
       status: 'starting',
       createdAt: new Date(this.#now()).toISOString(),
     };
@@ -440,6 +461,44 @@ export class SessionManager {
     return this.#view(record);
   }
 
+  /** The chosen packs with the packs they require, requirements first, as data; refused when one can't be used. */
+  async #resolvePacks(chosen: string[]): Promise<PackChoice[]> {
+    const store = this.#o.packs!;
+    await store.load();
+    const resolved = store.choices(chosen);
+    if (!resolved.ok) throw new SessionError('launch_refused', resolved.error);
+    return resolved.choices;
+  }
+
+  /** Renders the session's packs into its folder for this run (section 9); a pack gone since is an error. */
+  async #applyPacks(record: SessionRecord, adapter: AgentAdapter, install: AgentInstall, sessionDir: string): Promise<LaunchInput['packs']> {
+    if (record.packs === undefined || record.packs.length === 0) return undefined;
+    const takes = adapter.packs(this.#env());
+    if ('none' in takes) throw new SessionError('launch_refused', takes.none);
+    const store = this.#o.packs;
+    if (store === undefined) throw new SessionError('launch_refused', 'this Hangar has no packs');
+    await store.load();
+    const chosen = record.packs.map((p) => p.name);
+    try {
+      // By name, as Hangar has each pack now (a new pin after an upgrade, an edited development folder); the
+      // record then says what this run got.
+      const applied = store.apply(chosen, takes.layout, sessionDir);
+      // The agent's own view of the person's config decides (OpenCode merges same-named items; section 9).
+      const conflict = await adapter.packNameConflict?.(applied.names, { cwd: record.cwd, env: this.#env(), install });
+      if (conflict !== undefined) throw new PackRefusedError(conflict);
+      record.packs = applied.choices;
+      store.noteLaunch(chosen, undefined);
+      return { folders: applied.folders, ...(applied.instructionsFile !== undefined && { instructionsFile: applied.instructionsFile }) };
+    } catch (error) {
+      if (error instanceof PackRefusedError) {
+        // The packs' cards say it too, not only the launcher (section 9).
+        store.noteLaunch(chosen, error.message);
+        throw new SessionError('launch_refused', `the session's packs can't be applied: ${error.message}`);
+      }
+      throw error;
+    }
+  }
+
   /** Starts the agent for `record` (new, or resumed) in the current host; throws without changing anything. */
   async #spawn(record: SessionRecord, resume: ConversationRef | undefined, cols: number = TERMINAL_SIZE.defaultCols, rows: number = TERMINAL_SIZE.defaultRows): Promise<void> {
     const adapter = this.#o.adapters.get(record.kind);
@@ -454,9 +513,10 @@ export class SessionManager {
     }
     const sessionDir = path.join(this.#o.paths.state, 'sessions', record.id);
     mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+    const packs = await this.#applyPacks(record, adapter, install, sessionDir);
     let spec: LaunchSpec;
     try {
-      spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, notifyCommand: this.#notifyCommand(host.info.versionId), ...(resume !== undefined && { resume }), ...(record.model !== undefined && { model: record.model }), env: this.#env() });
+      spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, notifyCommand: this.#notifyCommand(host.info.versionId), ...(resume !== undefined && { resume }), ...(record.model !== undefined && { model: record.model }), ...(packs !== undefined && { packs }), env: this.#env() });
     } catch (error) {
       if (error instanceof LaunchRefusedError) throw new SessionError(resume !== undefined ? 'not_resumable' : 'launch_refused', error.message);
       throw error;

@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { LaunchRefusedError } from '../../src/agents/adapter.ts';
-import { OPENCODE_CONFIG_FILE, OPENCODE_PLUGIN_FILE, opencodeAdapter, opencodePluginSource, parseOpencodeHook } from '../../src/agents/opencode.ts';
+import { OPENCODE_CONFIG_FILE, OPENCODE_PLUGIN_FILE, opencodeAdapter, opencodePluginSource, parseOpencodeHook, opencodeOfflineNpm } from '../../src/agents/opencode.ts';
+
+const NPM_BACKOFF = { npm_config_fetch_retry_mintimeout: '1000', npm_config_fetch_retry_maxtimeout: '3000' };
 import { envAfterLoad, importSource, recorder, waitForCalls } from './hook-script.ts';
 import { classifyRisk, type RiskRequest } from '../../src/protocol/risk.ts';
 
@@ -24,7 +27,7 @@ describe('OpenCode adapter (opencode-ai 1.19.6, section 6.5)', () => {
     const spec = adapter.buildLaunch(base);
     assert.deepEqual(spec.argv, ['/usr/bin/opencode']);
     const configFile = path.join(sessionDir, OPENCODE_CONFIG_FILE);
-    assert.deepEqual(spec.env, { OPENCODE_CONFIG: configFile });
+    assert.deepEqual(spec.env, { OPENCODE_CONFIG: configFile, ...NPM_BACKOFF });
     const config = JSON.parse(readFileSync(configFile, 'utf8')) as { $schema: string; plugin: string[] };
     assert.equal(config.$schema, 'https://opencode.ai/config.json', 'OpenCode rewrites a config without one');
     assert.deepEqual(config.plugin, [pathToFileURL(path.join(sessionDir, OPENCODE_PLUGIN_FILE)).href]);
@@ -38,12 +41,18 @@ describe('OpenCode adapter (opencode-ai 1.19.6, section 6.5)', () => {
     assert.throws(() => adapter.buildLaunch({ ...base, model: 'sonnet' }), /provider\/model/);
   });
 
+  it('shortens npm\'s retry backoff for OpenCode\'s background install, unless the person set npm\'s retry settings', () => {
+    assert.deepEqual(opencodeOfflineNpm({}), NPM_BACKOFF);
+    for (const key of ['npm_config_fetch_retries', 'NPM_CONFIG_FETCH_RETRY_MINTIMEOUT', 'npm_config_fetch-retry-maxtimeout']) assert.deepEqual(opencodeOfflineNpm({ [key]: '5' }), {}, key);
+    assert.deepEqual(opencodeOfflineNpm({ npm_config_registry: 'https://r.example' }), NPM_BACKOFF);
+  });
+
   it('keeps the user\'s own OPENCODE_CONFIG, and refuses rather than replace one of two', () => {
     const adapter = opencodeAdapter({ platform: 'linux' });
     const sessionDir = mkdtempSync(path.join(root, 's-'));
     const base = { install: { executable: '/usr/bin/opencode' }, sessionId: 's_x', cwd: root, sessionDir, notifyCommand: ['/n'] };
     const spec = adapter.buildLaunch({ ...base, env: { OPENCODE_CONFIG: '/home/u/my.json' } });
-    assert.deepEqual(Object.keys(spec.env), ['OPENCODE_CONFIG_CONTENT']);
+    assert.deepEqual(Object.keys(spec.env), ['OPENCODE_CONFIG_CONTENT', ...Object.keys(NPM_BACKOFF)]);
     assert.match(spec.env['OPENCODE_CONFIG_CONTENT']!, /opencode-plugin\.mjs/);
     assert.throws(() => adapter.buildLaunch({ ...base, env: { OPENCODE_CONFIG: '/a', OPENCODE_CONFIG_CONTENT: '{}' } }), LaunchRefusedError);
     assert.equal(adapter.notes!({ OPENCODE_CONFIG: '/a', OPENCODE_CONFIG_CONTENT: '{}' }).length, 1);
@@ -103,5 +112,28 @@ describe('OpenCode adapter (opencode-ai 1.19.6, section 6.5)', () => {
   it('the plugin takes Hangar\'s hook variables out of the agent\'s environment when it loads: tools and nested agents never get the token', () => {
     const dir = mkdtempSync(path.join(root, 'env-'));
     assert.deepEqual(envAfterLoad(dir, 'plugin.mjs', opencodePluginSource(['/n'])), { left: [], child: [] });
+  });
+
+  it('only OpenCode\'s own startup gets the npm backoff: the plugin takes it out when it loads, and the agent\'s tools never see it', () => {
+    const dir = mkdtempSync(path.join(root, 'npm-'));
+    const sessionDir = mkdtempSync(path.join(root, 's-'));
+    const spec = opencodeAdapter({ platform: 'linux' }).buildLaunch({ install: { executable: '/usr/bin/opencode' }, sessionId: 's_x', cwd: root, sessionDir, notifyCommand: ['/n'], env: {} });
+    const names = Object.keys(NPM_BACKOFF);
+    for (const n of names) assert.equal(spec.env[n], NPM_BACKOFF[n as keyof typeof NPM_BACKOFF], 'OpenCode starts with it');
+    const plugin = readFileSync(path.join(sessionDir, OPENCODE_PLUGIN_FILE), 'utf8');
+    const probe = path.join(dir, 'probe.mjs');
+    writeFileSync(path.join(dir, 'plugin.mjs'), plugin);
+    writeFileSync(probe, `await import('./plugin.mjs');
+const { execFileSync } = await import('node:child_process');
+const names = ${JSON.stringify(names)};
+const child = JSON.parse(execFileSync(process.execPath, ['-e', 'console.log(JSON.stringify(' + JSON.stringify(names) + '.filter((k) => k in process.env)))'], { encoding: 'utf8' }));
+console.log(JSON.stringify({ left: names.filter((k) => k in process.env), child, kept: process.env.npm_config_registry }));
+`);
+    const out = JSON.parse(execFileSync(process.execPath, [probe], { env: { ...process.env, ...spec.env, npm_config_registry: 'https://r.example/' }, encoding: 'utf8' })) as { left: string[]; child: string[]; kept: string };
+    assert.deepEqual(out, { left: [], child: [], kept: 'https://r.example/' }, 'gone after load; the person\'s own npm settings stay');
+    // When the person set npm's retry settings, Hangar adds nothing and the plugin removes nothing.
+    const own = opencodeAdapter({ platform: 'linux' }).buildLaunch({ install: { executable: '/usr/bin/opencode' }, sessionId: 's_x', cwd: root, sessionDir, notifyCommand: ['/n'], env: { npm_config_fetch_retries: '5' } });
+    assert.equal(Object.keys(own.env).some((k) => k.startsWith('npm_')), false);
+    assert.match(readFileSync(path.join(sessionDir, OPENCODE_PLUGIN_FILE), 'utf8'), /for \(const name of \[\]\)/);
   });
 });
