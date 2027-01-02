@@ -70,7 +70,9 @@ export function deniedEnvName(name: string): string | undefined {
 const RESERVED_NAMES = ['claude', 'claudecode', 'codex', 'opencode', 'pi', 'agenthangar', 'hangar'];
 
 function reservedName(text: string): boolean {
-  return RESERVED_NAMES.includes(text.toLowerCase().replace(/[^a-z0-9]+/g, ''));
+  // Letters that only look Latin (Cyrillic с in "сlaude") are not caught: a known limit, with the "third-party" line
+  // on every card as the backstop (§9).
+  return RESERVED_NAMES.includes(text.normalize('NFKC').replace(UNSAFE, '').toLowerCase().replace(/[^a-z0-9]+/g, ''));
 }
 
 /** What a pack's `bundle.json` says under `hangar.usageProviders`, checked. */
@@ -91,16 +93,17 @@ const SCRIPT_PATH = /^usage\/[A-Za-z0-9._-]{1,80}\.(?:mjs|cjs|js)$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f\u2028\u2029]/;
 /**
- * Control characters, line separators, zero-width and format characters, and the bidirectional marks and overrides:
- * anything that could make text read otherwise than it is, or hide part of it.
+ * Control characters, line separators, zero-width and format characters, the bidirectional marks and overrides,
+ * variation selectors and tag characters: anything that could make text read otherwise than it is, or hide part of
+ * it. Applied after NFKC, which folds compatibility forms (fullwidth letters, ligatures) into plain ones.
  */
-// eslint-disable-next-line no-control-regex
-const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]+/g;
+// eslint-disable-next-line no-control-regex, no-misleading-character-class
+const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]+/gu;
 
 /** One line of plain text, or undefined. */
 function line(value: unknown, max: number): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const text = value.replace(UNSAFE, ' ').replace(/ {2,}/g, ' ').trim();
+  const text = value.normalize('NFKC').replace(UNSAFE, ' ').replace(/ {2,}/g, ' ').trim();
   if (text === '') return undefined;
   const chars = [...text];
   return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : text;

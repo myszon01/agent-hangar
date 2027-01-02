@@ -1470,7 +1470,9 @@ provider that reports usage Hangar can't read itself, LiteLLM being the referenc
   `AGENT_HANGAR_*`, `GIT_*`, `SSH_*`, `OPENSSL_*`, `SSL_CERT_*`, `PYTHON*`, `PERL*`, `RUBY*`, `BASH_ENV`, `ENV`,
   `GCONV_PATH`, `*_PRELOAD`; checked again when the environment is built). Its id and label may not read like
   one of Hangar's own cards (claude, claude code, codex, opencode, pi, agent hangar, hangar, compared on letters
-  and digits). Nothing else is accepted (no env values, no shell, no binary),
+  and digits after NFKC and stripping, so fullwidth letters and hidden characters don't get past it; letters from
+  another script that only look Latin, such as a Cyrillic с, do, a known limit with the card's "third-party" line
+  as the backstop, [9](#9-packs-hangar-crew)). Nothing else is accepted (no env values, no shell, no binary),
   and a provider is named `<pack>/<id>`. It is code, so the pack policy ([9](#9-packs-hangar-crew)) treats the
   script as an executable: allowed where a pack's code is, listed in the launcher's "Runs as code", and any other
   file under `usage/` refuses the pack.
@@ -1488,13 +1490,15 @@ provider that reports usage Hangar can't read itself, LiteLLM being the referenc
 - **The answer**, one JSON object on stdout: `{protocol: "usage-provider/1", accounts: [{id, label, windows?:
   [{key, label?, usedPercent, resetsAt?, windowMinutes?}], spend?: {usd, budgetUsd?, resetsAt?}, limits?: {rpm?,
   tpm?}}], note?}`, or `{protocol, error}`. Up to 10 accounts and 6 windows each; percentages clamped to 0 to
-  1000, times in epoch seconds and only up to 40 days ahead, text stripped of control characters, zero-width and
-  format characters, and bidirectional marks and overrides, and cut, and the dashboard renders all of it as text. A
+  1000, times in epoch seconds and only up to 40 days ahead, text NFKC-normalized and stripped of control
+  characters, zero-width and format characters, bidirectional marks and overrides, variation selectors and tag
+  characters, and cut, and the dashboard renders all of it as text. A
   budget becomes a **Budget** window (spend over budget), so the warning reads it like any other window. What
   doesn't fit is dropped; an answer that isn't `usage-provider/1` is dropped whole, and its reason shown on the
   provider's row.
 - **Where it goes**: a card per account in Account usage, titled `<label>: <account>` and labelled "Reported by
-  <pack>, third-party". The warning threshold applies, once per window and period as for the agents' windows;
+  <pack>, third-party". The warning threshold applies, once per window and period as for the agents' windows
+  (kept across turning the provider off and on, so a toggle doesn't warn again);
   an extension's usage belongs to no session, so its warning goes to the inbox of the **most recently started
   running session**, and with none running the card alone shows "near limit" (the coordinator's log says so).
   It never feeds the per-session spend cap (display and warning only). Enabling goes through `PATCH
@@ -1796,7 +1800,9 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
   shell, with the Windows npm shim resolved as for agents ([10](#10-platform-notes)), run **in** that fresh empty
   folder, never in the coordinator's working directory, so a project's `.npmrc` can't point it elsewhere. The
   registry is named for the scope too, because a `@scope:registry` line in a user's `.npmrc` beats a plain
-  `--registry`, and registry settings in the environment are dropped. What npm prints is not read (a large pack's
+  `--registry`, and registry settings in the environment are dropped, as are the person's other `npm_config_*`
+  (Hangar sets its own) and `NODE_*` (`NODE_OPTIONS` could load code into npm), except `NODE_EXTRA_CA_CERTS`,
+  which a TLS-intercepting proxy needs. What npm prints is not read (a large pack's
   `--json` listing outgrows any cap): the tarball is the one `.tgz` npm wrote in that folder, so a pack with too many
   files is refused for that, by the reader. No npm lifecycle script runs, and nothing is installed. The tarball's bytes are
   checked against the pinned integrity **before anything in them is read**, then kept in
@@ -2016,7 +2022,9 @@ How each agent takes packs for one session, as verified against the pinned versi
     follows the same rule, and unlike a skill script it is code Hangar runs, only once the person turns that
     provider on in Account usage. A file under `usage/` that no provider declares refuses the pack. A pack that
     adds only usage providers isn't offered in the launcher or the palette. What it reports is shown and warns,
-    and never feeds the spend cap.
+    and never feeds the spend cap. **Known limit**: a provider's id or label is refused when it reads like one
+    of Hangar's own cards after NFKC and stripping, but confusables from other scripts (a Cyrillic с in
+    "сlaude") pass; every provider card says "Reported by <pack>, third-party", which is the backstop.
   - Third-party packs, and the review-and-approve flow for anything that runs code, are v0.3.
 
 **Pack management after v0.1** (planned, not built): Hangar manages packs in general, not only the first-party

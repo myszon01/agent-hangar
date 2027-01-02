@@ -24,8 +24,14 @@ export function npmPackFetcher(options: { env: NodeJS.ProcessEnv; platform?: Nod
     if (!SCOPED.test(pin.package) || !PACK_NAME.test(pin.package.split('/')[1]!) || !PACK_VERSION.test(pin.version)) {
       throw new PackRefusedError('its pin is not an exact npm package and version');
     }
+    // Not the person's NODE_* (NODE_OPTIONS can load code into npm) nor their npm_config_* (Hangar sets its own),
+    // except NODE_EXTRA_CA_CERTS, which a TLS-intercepting proxy needs and only adds trust the person chose.
     const env: NodeJS.ProcessEnv = {};
-    for (const [key, value] of Object.entries(options.env)) if (!key.startsWith('AGENT_HANGAR_')) env[key] = value;
+    for (const [key, value] of Object.entries(options.env)) {
+      const k = key.toUpperCase();
+      if (k.startsWith('AGENT_HANGAR_') || k.startsWith('NPM_CONFIG_') || (k.startsWith('NODE_') && k !== 'NODE_EXTRA_CA_CERTS')) continue;
+      env[key] = value;
+    }
     env['npm_config_ignore_scripts'] = 'true';
     env['npm_config_fund'] = 'false';
     env['npm_config_audit'] = 'false';

@@ -165,10 +165,12 @@ export class UsageManager {
     this.#publish();
   }
 
-  /** A provider turned off (or gone): its cards and last answer are forgotten. */
+  /**
+   * A provider turned off (or gone): its cards and last answer are forgotten. What it was warned about is kept
+   * (bounded), so turning it off and on again doesn't warn twice for the same window and period.
+   */
   forgetProvider(key: string): void {
     this.#providers.delete(key);
-    for (const k of [...this.#providerWarned.keys()]) if (k.startsWith(`${key}#`)) this.#providerWarned.delete(k);
   }
 
   get prefs(): UsagePrefs {

@@ -72,10 +72,14 @@ describe('usage-provider/1: the declaration', () => {
     for (const id of ['claude', 'codex', 'opencode', 'pi', 'agent-hangar', 'claude-code', 'hangar']) {
       assert.throws(() => parseUsageProviderDecls([{ id, label: 'X', command: ['usage/a.mjs'] }]), /reads like one of Hangar's own cards/, id);
     }
-    for (const label of ['Claude', 'Claude Code', 'claude-code', 'CODEX', 'OpenCode', 'Pi', 'Agent Hangar', 'Claude\u200bCode', 'Co\u2060dex']) {
+    // Fullwidth letters fold under NFKC; tag characters and variation selectors are stripped.
+    for (const label of ['Claude', 'Claude Code', 'claude-code', 'CODEX', 'OpenCode', 'Pi', 'Agent Hangar', 'Claude\u200bCode', 'Co\u2060dex', '\uff43\uff4c\uff41\uff55\uff44\uff45', 'cl\u{e0061}aude', 'co\ufe0fdex', 'pi\u{e0100}']) {
       assert.throws(() => parseUsageProviderDecls([{ id: 'a', label, command: ['usage/a.mjs'] }]), /reads like one of Hangar's own cards/, label);
     }
     assert.equal(parseUsageProviderDecls([{ id: 'claude-proxy', label: 'Claude proxy spend', command: ['usage/a.mjs'] }])[0]!.label, 'Claude proxy spend');
+    assert.equal(parseUsageProviderDecls([{ id: 'a', label: '\uff2c\uff49\uff54\uff45LLM', command: ['usage/a.mjs'] }])[0]!.label, 'LiteLLM', 'shown folded too');
+    // A known limit: letters from another script that only look Latin pass (the card's "third-party" line is the backstop).
+    assert.equal(parseUsageProviderDecls([{ id: 'a', label: '\u0441laude', command: ['usage/a.mjs'] }]).length, 1);
   });
 
   it('consent covers the pack\'s version and source', () => {
@@ -144,6 +148,7 @@ describe('usage-provider/1: the answer', () => {
     assert.deepEqual(parseProviderAnswer('{"protocol":"usage-provider/1","error":"key \\u202etxt.exe\\u2066 \\u200fok\\u0085"}', now), { ok: false, error: 'key txt.exe ok' });
     // Zero-width and format characters too: nothing hidden inside a word.
     assert.deepEqual(parseProviderAnswer('{"protocol":"usage-provider/1","error":"Cl\\u200bau\\u200dde\\u2060 \\ufeffx\\u00ady\\u2064z"}', now), { ok: false, error: 'Cl au de x y z' });
+    assert.deepEqual(parseProviderAnswer(JSON.stringify({ protocol: 'usage-provider/1', error: 'a\u{e0041}\u{e007f}b\ufe0fc\u{e01ef}d \uff58' }), now), { ok: false, error: 'a b c d x' });
     assert.match((parseProviderAnswer(`{"protocol":"usage-provider/1","accounts":[],"note":"${'x'.repeat(70_000)}"}`, now) as { error: string }).error, /over 64 KiB/);
   });
 

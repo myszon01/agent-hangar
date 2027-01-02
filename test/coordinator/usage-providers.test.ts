@@ -200,4 +200,18 @@ describe('usage providers (usage-provider/1)', () => {
     assert.equal(usage.view().providers[0]!.enabled, false);
     runner.stop();
   });
+
+  it('turning a provider off and on again does not warn twice for the same period', async () => {
+    const { packs, usage, runner, warnings, seenRuns } = setup('rewarn', { FAKE_ANSWER: 'ok' });
+    await packs.load();
+    for (let i = 0; i < 3; i++) {
+      usage.setPrefs({ providers: ['crew-usage-fake/fake'] });
+      await new Promise((r) => setTimeout(r, 50));
+      await runner.idle();
+      usage.setPrefs({ providers: [] });
+    }
+    assert.equal(seenRuns().length, 3, 'it ran each time it was turned on');
+    assert.equal(warnings.length, 1, 'one warning for the period, not one per toggle');
+    runner.stop();
+  });
 });
