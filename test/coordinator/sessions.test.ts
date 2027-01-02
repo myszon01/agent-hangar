@@ -91,7 +91,7 @@ async function harness(paths: Paths = fresh(), options: { version?: string; wrap
   const coordinator = await startCoordinator(paths, {
     version: options.version ?? '0.0.0',
     log: options.log ?? quiet,
-    flags: { bind: { port: 0 }, ...(options.developmentPacks !== undefined && { developmentPacks: options.developmentPacks }) },
+    flags: { bind: { port: 0 }, ...(options.developmentPacks !== undefined && { developmentPacks: options.developmentPacks, runUnverifiedDevelopmentScripts: true }) },
     adapters,
     ...(options.agentEnv !== undefined && { agentEnv: options.agentEnv }),
     ...(options.hookSilenceMs !== undefined && { hookSilenceMs: options.hookSilenceMs }),

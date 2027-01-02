@@ -383,14 +383,19 @@ from a local copy of hangar-crew, which Hangar labels **development, not verifie
    names the `packs` folder of that clone, as an absolute path:
 
    ```json
-   { "developmentPacks": "/Users/you/src/hangar-crew/packs" }
+   { "developmentPacks": "/Users/you/src/hangar-crew/packs", "runUnverifiedDevelopmentScripts": true }
    ```
+
+   The second line is needed because crew-core has skill scripts (`hangar-plan`'s `*.mjs`), and scripts from a
+   folder of yours are your own unverified code, so Hangar refuses them unless you turn this on. Without it,
+   crew-core's card lists its scripts and names the setting, and the language packs can't be chosen either.
 
    On Windows write the path with `\\` or `/`, e.g. `"C:/Users/you/src/hangar-crew/packs"`. Start Hangar again;
    its log says it is loading the pack folders there instead of the pinned packs.
 3. **New session**. Under **Packs (optional)** you see crew-core, crew-java, crew-terraform and crew-typescript,
    each labelled **development, not verified**. Open **What crew-core adds**: it lists its skill, the `build` and
-   `plan` commands, the planner, tester, developer and reviewer agents, and under **Runs as code** the seven
+   `plan` commands, the planner, tester, developer and reviewer agents, and under **Runs as code** "Your own
+   unverified scripts, allowed by runUnverifiedDevelopmentScripts in your settings" and the seven
    `skills/hangar-plan/scripts/*.mjs` files. The language packs say "Nothing: no scripts, hooks or MCP servers."
 4. Tick **crew-java**: crew-core is ticked too, greyed, with "Added because a chosen pack requires it."
    Untick crew-java, tick **crew-core** alone, pick **Claude Code** and your trial folder, and **Start session**.

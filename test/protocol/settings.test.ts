@@ -10,6 +10,7 @@ describe('settings', () => {
       ringBufferBytes: 2 * 1024 * 1024,
       maxSessions: 50,
       developmentPacks: null,
+      runUnverifiedDevelopmentScripts: false,
     });
     assert.ok(Object.isFrozen(DEFAULT_SETTINGS));
   });
@@ -27,6 +28,13 @@ describe('settings', () => {
     assert.deepEqual(sanitizeSettingsLayer({ ringBufferBytes: 1, maxSessions: 1.5, auth: false, remote: true }), {});
     assert.deepEqual(sanitizeSettingsLayer(null), {});
     assert.equal(resolveSettings({ bind: { host: '192.168.1.2' } }).bind.host, '127.0.0.1');
+  });
+
+  it('runs development packs\' scripts only when the person turns it on, with a boolean', () => {
+    assert.equal(resolveSettings({}).runUnverifiedDevelopmentScripts, false);
+    assert.equal(resolveSettings({ runUnverifiedDevelopmentScripts: true }).runUnverifiedDevelopmentScripts, true);
+    for (const v of ['true', 1, null]) assert.equal(resolveSettings({ runUnverifiedDevelopmentScripts: v }).runUnverifiedDevelopmentScripts, false, String(v));
+    assert.deepEqual(parseDashboardSettingsPatch({ runUnverifiedDevelopmentScripts: true }), { ok: false, error: 'not_editable' });
   });
 
   it('lets the dashboard change only the terminal switch', () => {

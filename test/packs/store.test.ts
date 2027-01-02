@@ -137,8 +137,21 @@ describe('pack store: development folders and applying to a session', () => {
   writeFixture(path.join(dev, 'crew-java'), fixturePack('crew-java', { requires: ['crew-core'] }));
   writeFixture(path.join(dev, 'crew-ts'), fixturePack('crew-ts', { requires: ['crew-core'] }));
 
-  it('loads a development folder, labelled not verified, scripts listed', async () => {
+  it('refuses a development pack with scripts by default, listing them and naming the setting; one without scripts loads', async () => {
     const store = new PackStore({ stateDir: fresh(), developmentPacks: dev });
+    await store.load();
+    const views = store.views();
+    assert.match(views[0]!.error!, /a script \(skills\/crew-core-skill\/scripts\/run\.mjs\): scripts from a development folder are your own unverified code; .*"runUnverifiedDevelopmentScripts": true/);
+    assert.match(views[1]!.error!, /crew-core/, 'a pack that requires it can\'t be used either');
+    const alone = path.join(root, 'dev-no-scripts');
+    writeFixture(path.join(alone, 'crew-core'), fixturePack('crew-core'));
+    const plain = new PackStore({ stateDir: fresh(), developmentPacks: alone });
+    await plain.load();
+    assert.equal(plain.views()[0]!.error, undefined);
+  });
+
+  it('loads a development folder, labelled not verified, scripts listed', async () => {
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev, runUnverifiedDevelopmentScripts: true });
     await store.load();
     const views = store.views();
     assert.deepEqual(views.map((v) => [v.name, v.error, v.verified, v.source.kind]), [['crew-core', undefined, false, 'development'], ['crew-java', undefined, false, 'development'], ['crew-ts', undefined, false, 'development']]);
@@ -147,7 +160,7 @@ describe('pack store: development folders and applying to a session', () => {
   });
 
   it('renders Claude Code plugin folders, one per pack, requirements first, and one instructions file', async () => {
-    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev });
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev, runUnverifiedDevelopmentScripts: true });
     await store.load();
     const session = fresh();
     const applied = store.apply(['crew-java'], { target: 'claude', oneFolder: false }, session);
@@ -168,7 +181,7 @@ describe('pack store: development folders and applying to a session', () => {
   });
 
   it('renders OpenCode into one folder, and pi without agents', async () => {
-    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev });
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev, runUnverifiedDevelopmentScripts: true });
     await store.load();
     const oc = fresh();
     const a = store.apply(['crew-java', 'crew-ts'], { target: 'opencode', oneFolder: true }, oc);

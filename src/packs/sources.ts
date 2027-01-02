@@ -27,6 +27,8 @@ export interface PackTrust {
   verified: boolean;
   /** Skill scripts may be applied (still listed in the launcher); code outside a skill never may. */
   mayRunCode: boolean;
+  /** When scripts may not be applied: why, and what would allow them, for the pack's card. */
+  noCodeReason?: string;
 }
 
 export interface PackSource<Artifact = unknown> {
@@ -103,7 +105,7 @@ export class NpmPinnedSource implements PackSource<Buffer> {
     const pin = this.#pin(candidate);
     if (integrityOf(tgz) !== pin.integrity) throw new PackRefusedError('the downloaded tarball doesn\'t match the integrity pinned in Hangar\'s source');
     // Every pin is first-party (the table holds nothing else in v0.1), so a verified one may ship skill scripts.
-    return { verified: true, mayRunCode: pin.firstParty === true };
+    return pin.firstParty === true ? { verified: true, mayRunCode: true } : { verified: true, mayRunCode: false, noCodeReason: 'Hangar allows scripts only for pinned first-party packs' };
   }
 
   read(_candidate: PackCandidate, tgz: Buffer): PackFile[] {
@@ -114,14 +116,18 @@ export class NpmPinnedSource implements PackSource<Buffer> {
 
 /**
  * `developmentPacks`: a folder of pack folders the person named in their own config (their checkout of
- * hangar-crew's `packs/`). Not verified, and labelled so; skill scripts are allowed because it is their own code.
+ * hangar-crew's `packs/`). Not verified, and labelled so. Skill scripts in it are the person's own unverified code:
+ * allowed only when they turned on `runUnverifiedDevelopmentScripts` in their own settings (off by default), and
+ * then listed on the pack's card like any other.
  */
 export class DevelopmentFolderSource implements PackSource<PackFile[]> {
   readonly kind = 'development' as const;
   readonly #root: string;
+  readonly #runScripts: boolean;
 
-  constructor(root: string) {
+  constructor(root: string, options: { runUnverifiedScripts: boolean }) {
     this.#root = root;
+    this.#runScripts = options.runUnverifiedScripts;
   }
 
   async resolve(): Promise<PackCandidate[]> {
@@ -143,7 +149,8 @@ export class DevelopmentFolderSource implements PackSource<PackFile[]> {
   }
 
   verify(): PackTrust {
-    return { verified: false, mayRunCode: true };
+    if (this.#runScripts) return { verified: false, mayRunCode: true };
+    return { verified: false, mayRunCode: false, noCodeReason: 'scripts from a development folder are your own unverified code; to let the agent run them, set "runUnverifiedDevelopmentScripts": true in config/settings.json and restart Hangar' };
   }
 
   read(_candidate: PackCandidate, files: PackFile[]): PackFile[] {

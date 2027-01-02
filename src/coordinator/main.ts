@@ -160,11 +160,12 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
   const packs = new PackStore({
     stateDir: paths.state,
     developmentPacks: settings.developmentPacks,
+    runUnverifiedDevelopmentScripts: settings.runUnverifiedDevelopmentScripts,
     log,
     ...(options.packPins !== undefined && { pins: options.packPins }),
     fetchTarball: options.fetchTarball ?? npmPackFetcher({ env: options.agentEnv ?? process.env }),
   });
-  if (settings.developmentPacks !== null) log(`packs: loading the pack folders in ${settings.developmentPacks} (development, not verified) instead of the pinned packs`);
+  if (settings.developmentPacks !== null) log(`packs: loading the pack folders in ${settings.developmentPacks} (development, not verified) instead of the pinned packs${settings.runUnverifiedDevelopmentScripts ? '; their skill scripts are allowed (runUnverifiedDevelopmentScripts)' : '; a pack with scripts is refused unless runUnverifiedDevelopmentScripts is on'}`);
   // Known once the server listens; agents launched after that get it in AGENT_HANGAR_URL.
   const hook: { url?: string } = {};
   const sessions = new SessionManager({

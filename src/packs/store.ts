@@ -21,6 +21,8 @@ export interface PackStoreOptions {
   stateDir: string;
   /** The settings' `developmentPacks`: a folder of pack folders, loaded instead of the pins. */
   developmentPacks: string | null;
+  /** The settings' `runUnverifiedDevelopmentScripts`: may development packs have skill scripts (default no). */
+  runUnverifiedDevelopmentScripts?: boolean;
   /** The pins; tests give fixture packs with their own hashes. */
   pins?: Readonly<Record<string, PackPin>>;
   fetchTarball?: TarballFetcher;
@@ -52,7 +54,7 @@ export class PackStore {
     this.#o = options;
     this.#source =
       options.developmentPacks !== null
-        ? new DevelopmentFolderSource(options.developmentPacks)
+        ? new DevelopmentFolderSource(options.developmentPacks, { runUnverifiedScripts: options.runUnverifiedDevelopmentScripts === true })
         : new NpmPinnedSource({ pins: options.pins ?? PACK_PINS, cacheDir: path.join(options.stateDir, 'packs', 'tarballs'), ...(options.fetchTarball !== undefined && { fetchTarball: options.fetchTarball }) });
   }
 
@@ -189,7 +191,7 @@ export class PackStore {
 
   async #fromFiles(candidate: PackCandidate, files: PackFile[], trust: PackTrust): Promise<Loaded> {
     const { name, source } = candidate;
-    const inspected = inspectPack(files, { name, ...(candidate.version !== undefined && { version: candidate.version }) }, trust.mayRunCode);
+    const inspected = inspectPack(files, { name, ...(candidate.version !== undefined && { version: candidate.version }) }, trust.mayRunCode, trust.noCodeReason);
     // Written, checked files only, to a folder named by their hash: agentic-bundle reads from there.
     const dir = path.join(this.#root, 'source', `${name}-${inspected.contentHash.slice(0, 16)}`);
     if (!existsSync(path.join(dir, '.complete'))) {

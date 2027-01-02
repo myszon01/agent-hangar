@@ -56,11 +56,14 @@ export function PackDetails({ pack }: { pack: PackView }) {
         {pack.executables.length === 0 ? (
           <dd>Nothing: no scripts, hooks or MCP servers.</dd>
         ) : (
-          pack.executables.map((e) => (
-            <dd key={e.path}>
-              <code>{e.path}</code> (a skill script the agent can run)
-            </dd>
-          ))
+          <>
+            {pack.source.kind === 'development' && <dd>Your own unverified scripts, allowed by runUnverifiedDevelopmentScripts in your settings:</dd>}
+            {pack.executables.map((e) => (
+              <dd key={e.path}>
+                <code>{e.path}</code> (a skill script the agent can run)
+              </dd>
+            ))}
+          </>
         )}
       </dl>
     </details>

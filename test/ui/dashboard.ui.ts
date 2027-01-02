@@ -1267,7 +1267,7 @@ describe('dashboard (browser)', () => {
     writeFixture(path.join(dev, 'crew-html'), fixturePack('crew-html', { manifest: { description: '<img src=x onerror="window.__packXss=1">' } }));
     writeFixture(path.join(dev, 'crew-bad'), fixturePack('crew-bad', { extra: { 'hooks/hooks.json': '{}' } }));
     mkdirSync(dir.config, { recursive: true });
-    writeFileSync(path.join(dir.config, 'settings.json'), JSON.stringify({ developmentPacks: dev }));
+    writeFileSync(path.join(dir.config, 'settings.json'), JSON.stringify({ developmentPacks: dev, runUnverifiedDevelopmentScripts: true }));
     const fake = fakeAdapters();
     const own = await startCoordinator(dir, { version: '0.0.0', log: () => {}, flags: { bind: { port: 0 } }, adapters: fake.adapters, hostConnector: defaultHostConnector(dir, { version: '0.0.0', log: () => {}, distRoot: SRC }) });
     const context = await browser.newContext();
@@ -1286,6 +1286,7 @@ describe('dashboard (browser)', () => {
       // What runs as code, listed by path.
       await packs.getByText('What crew-core adds').click();
       await packs.getByText('skills/crew-core-skill/scripts/run.mjs').waitFor();
+      await packs.getByText(/Your own unverified scripts, allowed by runUnverifiedDevelopmentScripts/).waitFor();
       const java = packs.locator('.pack').filter({ hasText: 'What crew-java adds' });
       await java.getByText('What crew-java adds').click();
       await java.getByText('Nothing: no scripts, hooks or MCP servers.').waitFor();

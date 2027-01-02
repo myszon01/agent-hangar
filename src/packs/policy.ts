@@ -73,7 +73,7 @@ const MCP_CONFIG_FILES: ReadonlySet<string> = new Set(['.mcp.json']);
  * pin, or its development folder) and, for a pinned pack, the version. `mayRunCode` is true for a verified
  * first-party pack or a development folder. Throws PackRefusedError with the reason otherwise.
  */
-export function inspectPack(files: readonly PackFile[], expected: { name: string; version?: string }, mayRunCode: boolean): InspectedPack {
+export function inspectPack(files: readonly PackFile[], expected: { name: string; version?: string }, mayRunCode: boolean, noCodeReason = 'Hangar allows scripts only for pinned first-party packs'): InspectedPack {
   const byPath = new Map(files.map((f) => [f.rel, f]));
   const manifestFile = byPath.get('bundle.json');
   if (manifestFile === undefined) throw new PackRefusedError('it has no bundle.json');
@@ -114,7 +114,11 @@ export function inspectPack(files: readonly PackFile[], expected: { name: string
   for (const e of executables) {
     if (!e.path.startsWith('skills/')) throw new PackRefusedError(`it has code outside a skill (${e.path})`);
   }
-  if (executables.length > 0 && !mayRunCode) throw new PackRefusedError(`it has scripts (${executables[0]!.path}), which Hangar allows only for pinned first-party packs`);
+  if (executables.length > 0 && !mayRunCode) {
+    const shown = executables.slice(0, 12).map((e) => e.path).join(', ');
+    const more = executables.length > 12 ? ` and ${executables.length - 12} more` : '';
+    throw new PackRefusedError(`it has ${executables.length === 1 ? 'a script' : `${executables.length} scripts`} (${shown}${more}): ${noCodeReason}`);
+  }
   return { name, version, requires, executables, contentHash: packContentHash(files) };
 }
 
