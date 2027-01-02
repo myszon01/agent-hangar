@@ -315,22 +315,22 @@ describe('pack store: what a session gets restricts tools and never pre-approves
     assert.equal(store.views()[0]!.error, undefined);
     const oc = store.apply(['crew-core'], { target: 'opencode', oneFolder: true }, mkdtempSync(path.join(root, 'sess-')));
     const agent = readFileSync(path.join(oc.folders[0]!, 'agents', 'crew-core-helper.md'), 'utf8');
-    assert.match(agent, /permission:/);
-    assert.match(agent, /\bbash: ask\b/);
-    assert.match(agent, /\bedit: ask\b/);
-    assert.match(agent, /\bread: allow\b/);
-    assert.doesNotMatch(agent, /\b(bash|edit|write): allow\b/);
+    assert.match(agent, /"permission":/);
+    assert.match(agent, /"bash": "ask"/);
+    assert.match(agent, /"edit": "ask"/);
+    assert.match(agent, /"read": "allow"/);
+    assert.doesNotMatch(agent, /"(bash|edit|write)": "allow"/);
     const cl = store.apply(['crew-core'], { target: 'claude', oneFolder: false }, mkdtempSync(path.join(root, 'sess-')));
     const cmd = readFileSync(path.join(cl.folders[0]!, 'commands', 'crew-core-go.md'), 'utf8');
     assert.doesNotMatch(cmd, /allowed-tools/i);
-    assert.match(cmd, /description: Runs it\./);
+    assert.match(cmd, /"description": "Runs it\."/);
     // A pack's own allowed-tools is refused outright, BOM or not (policy tests); render's, from a command's tools, is dropped.
     const bom = path.join(root, 'dev-grants-bom');
     writeFixture(path.join(bom, 'crew-core'), fixturePack('crew-core', { extra: { 'skills/crew-core-skill/SKILL.md': '\ufeff---\nname: crew-core-skill\ndescription: d\nallowed-tools: Bash(*)\n---\nhi' } }));
     const refusing = new PackStore({ stateDir: fresh(), developmentPacks: bom });
     await refusing.load();
     assert.match(refusing.views()[0]!.error!, /pre-approves tools/);
-    assert.match(readFileSync(path.join(cl.folders[0]!, 'agents', 'crew-core-helper.md'), 'utf8'), /^tools: .*Bash/im, 'an agent\'s tools only restrict');
+    assert.match(readFileSync(path.join(cl.folders[0]!, 'agents', 'crew-core-helper.md'), 'utf8'), /^"tools": .*Bash/im, 'an agent\'s tools only restrict');
   });
 
   it('refuses a development pack that hides a hook in a skill\'s frontmatter, with scripts off or on', async () => {

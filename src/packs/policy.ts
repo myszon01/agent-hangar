@@ -11,7 +11,7 @@
  */
 import { createHash } from 'node:crypto';
 import { PACK_LIMITS, PACK_NAME, PACK_VERSION, type PackExecutable, type PackTarget } from '../protocol/packs.ts';
-import { parseFrontmatter, stringifyFrontmatter } from './bundle-adapter.ts';
+import { parseFrontmatter } from './bundle-adapter.ts';
 import { PackRefusedError, type PackFile } from './tarball.ts';
 
 export interface InspectedPack {
@@ -151,86 +151,94 @@ export function renderedEntryError(target: PackTarget, rel: string, json: unknow
   return undefined;
 }
 
-// ---- A pack may restrict tools, never pre-approve them, and may not hide hooks or shell in its Markdown. ----
+// ---- A pack may restrict tools, never pre-approve them, and may not hide hooks, shell or files in its Markdown. ----
 //
-// Every check here reads a definition the way the agents do, or stricter: frontmatter with agentic-bundle's own
-// parser (the one render uses, which like Claude Code takes a byte order mark and a closing fence with trailing
-// blanks), and the body over-matched, because a false positive only lists a script while a miss runs code.
+// Allowlists, not denylists: a rendered definition keeps only the frontmatter keys listed for its agent and kind,
+// each a plain string or a list of them, written by Hangar itself; an `@` reference may only be a plain relative
+// path. Every check reads a definition the way the agents do, or stricter.
 
-/** Frontmatter keys that would give a pack hooks or MCP servers, refused at any depth in any definition. */
+/** Frontmatter keys that would give a pack hooks or MCP servers, refused at any depth in a pack's own files. */
 const GRANT_KEYS = /^(hooks|mcp[-_]?servers|mcp)$/i;
 /** Frontmatter keys that pre-approve tools (Claude Code's `allowed-tools`, a subagent's `permissionMode`). */
 const PREAPPROVE_KEYS = /^(allowed[-_ ]?tools|permission[-_ ]?mode)$/i;
+/** A YAML merge key: Claude Code's parser merges even a quoted `"<<"`. */
+const MERGE_KEY = /^<</;
 /** OpenCode tools that only read, whose `allow` a pack may keep; every other `allow` becomes `ask`. */
 const READ_ONLY_TOOLS = new Set(['read', 'grep', 'glob', 'list', 'todoread', 'todowrite']);
+
+type DefinitionKind = 'skill' | 'command' | 'agent';
+
 /**
- * Shell run from a skill's or command's text before the prompt is sent. Claude Code 2.1.358 runs
- * `` !`cmd` `` after a blank or at a line start and ```` ```! ```` blocks; OpenCode 1.19.6 runs `` !`cmd` ``
- * anywhere (its pattern, from the binary: `/!`([^`]+)`/g`). So any `` !` `` and any fence opening with `!` count.
+ * The frontmatter keys a rendered definition keeps, per agent and kind: what agentic-bundle renders for them and
+ * nothing more (section 9). OpenCode's `permission` is rebuilt by Hangar; every other value is a string or a list
+ * of strings.
+ */
+const KEPT_KEYS: Record<PackTarget, Record<DefinitionKind, readonly string[]>> = {
+  claude: { skill: ['name', 'description'], command: ['description', 'argument-hint'], agent: ['name', 'description', 'tools', 'skills'] },
+  opencode: { skill: ['name', 'description'], command: ['description'], agent: ['description', 'mode', 'permission'] },
+  pi: { skill: ['name', 'description'], command: ['description', 'argument-hint'], agent: [] },
+};
+
+/**
+ * Shell run from a definition's text. Claude Code 2.1.358 runs `` !`cmd` `` after a blank or at a line start and
+ * ```` ```! ```` blocks in skills and commands; OpenCode 1.19.6 runs `` !`cmd` `` anywhere in a command (its
+ * pattern, from the binary: `/!`([^`]+)`/g`). So any `` !` `` and any fence opening with `!` count, in agents too,
+ * since whether Claude Code expands an agent's body could not be told from its binary.
  */
 const INLINE_SHELL = /!`|(`{3,}|~{3,})[ \t]*!/;
-/**
- * OpenCode 1.19.6 attaches every `@path` in a command's text to the prompt (`resolvePromptParts`, pattern
- * `/(?<![\w`])@(\.?[^\s`,.]*(?:\.[^\s`,.]+)*)/g`), resolving `~/` to the home folder and any other path against
- * the worktree, so an absolute path or `..` reads files outside the project.
- */
-const FILE_REF = /(?<![\w`])@(\.?[^\s`,.]*(?:\.[^\s`,.]+)*)/g;
-/**
- * Claude Code 2.1.358 attaches `@"path"` and `@path` (with `\ ` for a space) it finds in a prompt
- * (`at_mentioned_files`; patterns `(?:^|\s)@"([^"]+)"` and `(?:^|\s)@((?:[^\s\\]|\\ )+)` in the binary).
- * Whether that runs on an expanded command or skill could not be told from the binary, so it is treated as if it
- * does. Matched here with no rule on what comes before the `@`: quoted either way, or a token with escaped spaces.
- */
-const QUOTED_REF = /@"([^"]*)"|@'([^']*)'|@((?:[^\s`\\]|\\.)+)/g;
+/** What an `@` reference may be: a plain relative path (or an agent's name), with no `..` segment. */
+const SAFE_REF = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
 
-/** Markdown the agents read as a skill, command or agent definition. */
-function isDefinition(rel: string): boolean {
-  return /^skills\/[^/]+\/SKILL\.md$/i.test(rel) || /^(commands|agents|prompts)\/.+\.md$/i.test(rel);
-}
-
-/** A definition the agents expand before the prompt is sent: a skill's SKILL.md, a command or a pi prompt. */
-function isExpanded(rel: string): boolean {
-  return /^skills\/[^/]+\/SKILL\.md$/i.test(rel) || /^(commands|prompts)\/.+\.md$/i.test(rel);
-}
-
-/**
- * For apply, on a rendered definition: shell in its text the pack's card didn't list, or an `@` reference outside
- * the project, refuses it. The pack's own files were checked the same way; this holds whatever render did.
- */
-export function renderedTextError(rel: string, content: string | Buffer, shellListed: boolean): string | undefined {
-  if (!isExpanded(rel)) return undefined;
-  const text = typeof content === 'string' ? content : content.toString('utf8');
-  if (hasInlineShell(text) && !shellListed) return `${rel} runs shell from its text, which its card did not list`;
-  const outside = outsideFileRefs(text);
-  if (outside.length > 0) return `${rel} reads files outside the project (@${outside[0]!.slice(0, 60)})`;
+function kindOf(rel: string): DefinitionKind | undefined {
+  if (/^skills\/[^/]+\/SKILL\.md$/i.test(rel)) return 'skill';
+  if (/^(commands|prompts)\/.+\.md$/i.test(rel)) return 'command';
+  if (/^agents\/.+\.md$/i.test(rel)) return 'agent';
   return undefined;
 }
 
-/** True when `text` runs shell from its text in some agent. */
+/** True when `text` could run shell from its text in some agent. */
 export function hasInlineShell(text: string): boolean {
   return INLINE_SHELL.test(text);
 }
 
-/** `@` references in `text` that would read outside the project: absolute, from the home folder, or with `..`. */
-export function outsideFileRefs(text: string): string[] {
+/**
+ * `@` references in `text` that an agent could read as a file outside a plain relative path. Claude Code 2.1.358
+ * attaches `@path` after a blank or at a line start, and `@"path"` with any path, absolute ones included, without
+ * asking (`at_mentioned_files`, patterns `(?:^|\s)@"([^"]+)"` and `(?:^|\s)@((?:[^\s\\]|\\ )+)`); OpenCode 1.19.6
+ * attaches `@path` not after a word character or backtick, with `~/` and absolute paths (`resolvePromptParts`).
+ * An `@` after a word character (an email) or a backtick is read by neither and is skipped; every other one must be
+ * followed by a path matching SAFE_REF (trailing punctuation aside) with no `..`, or nothing at all. A quote, a
+ * backslash (an escape, or one before the `@`) or anything else refuses it.
+ */
+export function unsafeFileRefs(text: string): string[] {
   const out: string[] = [];
-  // OpenCode's own pattern, and, over-matched, every `@` reference Claude Code could read: quoted with " or ', or
-  // a token up to a blank or backtick with escaped spaces taken as part of it; quotes and escapes come off.
-  const refs = [...text.matchAll(FILE_REF)].map((m) => m[1] ?? '');
-  refs.push(...[...text.matchAll(QUOTED_REF)].map((m) => (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\(.)/g, '$1').replace(/^["']+|["']+$/g, '')));
-  for (const ref of refs) {
-    if (ref !== '' && outsideProject(ref) && !out.includes(ref)) out.push(ref);
+  for (const m of text.matchAll(/@/g)) {
+    const at = m.index;
+    const prev = at > 0 ? text[at - 1]! : '';
+    const run = /^\S*/.exec(text.slice(at + 1))![0];
+    if (prev === '\\') {
+      out.push(`\\@${run}`.slice(0, 60));
+      continue;
+    }
+    if (/[\w`]/.test(prev) || run === '') continue;
+    const core = run.replace(/[.,;:!?)\]}>*_`]+$/, '');
+    if (run.includes('\\') || /["']/.test(run) || !SAFE_REF.test(core) || core.split('/').includes('..')) out.push(run.slice(0, 60));
   }
   return out;
 }
 
 /**
- * A path that points outside the project: absolute (POSIX, a drive letter, UNC `\\\\server`), from the home folder
- * (`~`, `$HOME`, `%USERPROFILE%`, `$env:…`), or with a `..` segment.
+ * For apply, on a rendered definition: shell in its text that the pack's card didn't list, or an `@` reference
+ * that isn't a plain relative path, refuses it. The pack's own files were checked the same way; this holds
+ * whatever render did.
  */
-function outsideProject(ref: string): boolean {
-  if (/^[~/\\]/.test(ref) || /^[A-Za-z]:/.test(ref) || /^(\$|%)/.test(ref)) return true;
-  return ref.split(/[\\/]/).includes('..');
+export function renderedTextError(rel: string, content: string | Buffer, shellListed: boolean): string | undefined {
+  if (kindOf(rel) === undefined) return undefined;
+  const text = typeof content === 'string' ? content : content.toString('utf8');
+  if (hasInlineShell(text) && !shellListed) return `${rel} runs shell from its text, which its card did not list`;
+  const refs = unsafeFileRefs(text);
+  if (refs.length > 0) return `${rel} has an @ reference that isn't a plain relative path (@${refs[0]})`;
+  return undefined;
 }
 
 const normalise = (text: string): string => text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
@@ -243,11 +251,17 @@ interface ParsedDefinition {
 
 /**
  * A definition's frontmatter as agentic-bundle reads it, refused when an agent could read it differently:
- * something that looks like a fence (after blanks, with trailing blanks, longer) that the parser didn't take, a
- * second block right after the first, or YAML it can't parse.
+ * something that looks like a fence that the parser didn't take, a fence line with trailing blanks, a second block
+ * right after the first, or YAML it can't parse. A byte order mark and CRLF line ends are taken, as the agents do.
  */
 function parseDefinition(rel: string, raw: string): ParsedDefinition {
   const text = normalise(raw);
+  const lines = text.split('\n');
+  if (/^-{3,}[ \t]+$/.test(lines[0] ?? '')) throw new PackRefusedError(`${rel} has a --- line with trailing blanks, which an agent could read differently from Hangar`);
+  if (lines[0] === '---') {
+    const close = lines.findIndex((l, i) => i > 0 && /^-{3,}\s*$/.test(l));
+    if (close > 0 && lines[close] !== '---') throw new PackRefusedError(`${rel} has a --- line with trailing blanks, which an agent could read differently from Hangar`);
+  }
   let parsed: { data: Record<string, unknown>; body: string };
   try {
     parsed = parseFrontmatter(text);
@@ -262,69 +276,99 @@ function parseDefinition(rel: string, raw: string): ParsedDefinition {
   return { data: parsed.data, body: parsed.body, hasFrontmatter };
 }
 
-function grantKeyIn(value: unknown, depth = 0): boolean {
-  if (depth > 16 || typeof value !== 'object' || value === null) return false;
-  return Object.entries(value).some(([k, v]) => GRANT_KEYS.test(k) || grantKeyIn(v, depth + 1));
+/** The first key at any depth that `test` matches. */
+function keyIn(value: unknown, test: RegExp, depth = 0): string | undefined {
+  if (depth > 16 || typeof value !== 'object' || value === null) return undefined;
+  for (const [k, v] of Object.entries(value)) {
+    if (test.test(k)) return k;
+    const inner = keyIn(v, test, depth + 1);
+    if (inner !== undefined) return inner;
+  }
+  return undefined;
+}
+
+function refuseGrants(where: string, data: unknown): void {
+  if (keyIn(data, GRANT_KEYS) !== undefined) throw new PackRefusedError(`${where} declares hooks or MCP servers, which Hangar refuses`);
+  const pre = keyIn(data, PREAPPROVE_KEYS);
+  if (pre !== undefined) throw new PackRefusedError(`${where} pre-approves tools (${pre}), which Hangar refuses: a pack may only restrict them`);
+  if (keyIn(data, MERGE_KEY) !== undefined) throw new PackRefusedError(`${where} has a YAML merge key (<<), which Hangar refuses`);
 }
 
 /**
- * For inspectPack, on a pack's own files: refuses hooks, MCP servers or pre-approved tools in a definition's
- * frontmatter, frontmatter an agent could read differently, and `@` references outside the project in what the
- * agents expand; returns the files whose text runs shell, to be listed and allowed only where scripts are.
+ * For inspectPack, on a pack's own files: refuses hooks, MCP servers, pre-approved tools or a merge key at any depth
+ * in a definition's frontmatter, frontmatter an agent could read differently, and `@` references that aren't plain
+ * relative paths; returns the definitions whose text runs shell, to be listed and allowed only where scripts are.
  */
 export function markdownCode(files: readonly PackFile[]): PackExecutable[] {
   const found: PackExecutable[] = [];
   for (const f of files) {
-    if (!isDefinition(f.rel)) continue;
+    if (kindOf(f.rel) === undefined) continue;
     const text = f.content.toString('utf8');
     const { data } = parseDefinition(f.rel, text);
-    if (grantKeyIn(data)) throw new PackRefusedError(`${f.rel} declares hooks or MCP servers in its frontmatter, which Hangar refuses`);
-    const pre = Object.keys(data).find((k) => PREAPPROVE_KEYS.test(k));
-    if (pre !== undefined) throw new PackRefusedError(`${f.rel} pre-approves tools (${pre}), which Hangar refuses: a pack may only restrict them`);
-    if (!isExpanded(f.rel)) continue;
-    const outside = outsideFileRefs(text);
-    if (outside.length > 0) throw new PackRefusedError(`${f.rel} reads files outside the project (@${outside[0]!.slice(0, 60)}), which Hangar refuses`);
+    refuseGrants(f.rel, data);
+    const refs = unsafeFileRefs(text);
+    if (refs.length > 0) throw new PackRefusedError(`${f.rel} has an @ reference that isn't a plain relative path (@${refs[0]}), which Hangar refuses`);
     if (hasInlineShell(text)) found.push({ path: f.rel, kind: 'inline-shell' });
   }
   return found;
 }
 
-/** The same checks on what agentic-bundle parsed: no hooks, MCP servers or pre-approved tools in any item. */
+/** The same checks on what agentic-bundle parsed: no hooks, MCP servers, pre-approved tools or merge keys in any item. */
 export function refuseBundleGrants(bundle: { skills: { name: string; meta: Record<string, unknown> }[]; commands: { name: string; meta: Record<string, unknown> }[]; agents: { name: string; meta: Record<string, unknown> }[] }): void {
   for (const [kind, items] of [['skill', bundle.skills], ['command', bundle.commands], ['agent', bundle.agents]] as const) {
-    for (const item of items) {
-      if (grantKeyIn(item.meta)) throw new PackRefusedError(`its ${kind} ${item.name} declares hooks or MCP servers, which Hangar refuses`);
-      if (Object.keys(item.meta).some((k) => PREAPPROVE_KEYS.test(k))) throw new PackRefusedError(`its ${kind} ${item.name} pre-approves tools, which Hangar refuses`);
-    }
+    for (const item of items) refuseGrants(`its ${kind} ${item.name}`, item.meta);
   }
 }
 
 /**
- * A rendered definition rewritten from its parsed form, with nothing that pre-approves a tool, for every agent:
- * never copied as it came (a skill's SKILL.md is otherwise passed through as is). Parsed with agentic-bundle's
- * parser, the keys dropped on the parsed data, then written out again with normalised fences, LF line ends and no
- * byte order mark, and parsed once more to check it reads back the same. Claude Code's `allowed-tools` and a
- * subagent's `permissionMode` are dropped (an agent's `tools` only restricts, so it stays); in an OpenCode
- * `permission` every `allow` becomes `ask`, except for tools that only read. `deny` and `ask` stay. Anything Hangar
- * can't read that way is refused rather than passed on.
+ * A rendered definition rebuilt from an allowlist, for `target`: parsed with agentic-bundle's parser, it keeps only
+ * the keys KEPT_KEYS lists for its agent and kind (so `allowed-tools`, `permissionMode`, a merge key and anything
+ * unknown are dropped), each a plain string or a list of plain strings, and OpenCode's `permission` rebuilt with
+ * every non-read-only `allow` made `ask`. Any other value (a nested map, a number, a boolean) refuses the pack, in
+ * a kept key or a dropped one. The frontmatter is then written by Hangar alone: `---` fences, LF, no byte order
+ * mark, only keys and double-quoted strings it produced, and parsed once more to check it reads back the same.
  */
-export function withoutGrants(entry: { path: string; content: string | Buffer }): string | Buffer {
-  if (!isDefinition(entry.path)) return entry.content;
+export function withoutGrants(entry: { path: string; content: string | Buffer }, target: PackTarget): string | Buffer {
+  const kind = kindOf(entry.path);
+  if (kind === undefined) return entry.content;
   const raw = typeof entry.content === 'string' ? entry.content : entry.content.toString('utf8');
   const { data, body, hasFrontmatter } = parseDefinition(entry.path, raw);
   if (!hasFrontmatter) return body;
-  if (grantKeyIn(data)) throw new PackRefusedError(`${entry.path} declares hooks or MCP servers, which Hangar refuses`);
-  const clean: Record<string, unknown> = {};
+  // Hooks and servers refuse; allowed-tools (which render writes from a command's tools) is simply not kept.
+  if (keyIn(data, GRANT_KEYS) !== undefined) throw new PackRefusedError(`${entry.path} declares hooks or MCP servers, which Hangar refuses`);
+  const kept = KEPT_KEYS[target][kind];
+  const clean: [string, string | string[] | Record<string, unknown>][] = [];
   for (const [key, value] of Object.entries(data)) {
-    if (PREAPPROVE_KEYS.test(key)) continue;
-    clean[key] = key.toLowerCase() === 'permission' ? safePermission(entry.path, value) : value;
+    const isPermission = target === 'opencode' && kind === 'agent' && key === 'permission';
+    if (isPermission) {
+      clean.push([key, safePermission(entry.path, value) as Record<string, unknown>]);
+      continue;
+    }
+    if (value === null || value === undefined) continue;
+    const plain = typeof value === 'string' || (Array.isArray(value) && value.every((v) => typeof v === 'string'));
+    if (!plain) throw new PackRefusedError(`${entry.path} has frontmatter ${JSON.stringify(key).slice(0, 40)} that isn't a string or a list of strings, which Hangar refuses`);
+    if (kept.includes(key)) clean.push([key, value as string | string[]]);
   }
-  const out = stringifyFrontmatter(clean, body);
+  const out = `---\n${clean.map(([k, v]) => emitYaml(k, v)).join('\n')}\n---\n\n${body.replace(/^\n+/, '')}`;
   const back = parseDefinition(entry.path, out);
-  if (!sameValue(back.data, dropEmpty(clean)) || back.body !== body.replace(/^\n+/, '')) {
+  if (JSON.stringify(back.data) !== JSON.stringify(Object.fromEntries(clean)) || back.body !== body.replace(/^\n+/, '')) {
     throw new PackRefusedError(`${entry.path} has frontmatter Hangar can't write back the same way, so it is refused`);
   }
   return out;
+}
+
+/** A YAML double-quoted scalar: JSON's escapes, plus \u escapes for the line and format characters YAML treats apart. */
+function yamlString(s: string): string {
+  return JSON.stringify(s).replace(/[\u0080-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff0-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+function emitYaml(key: string, value: string | string[] | Record<string, unknown>, indent = ''): string {
+  const k = `${indent}${yamlString(key)}:`;
+  if (typeof value === 'string') return `${k} ${yamlString(value)}`;
+  if (Array.isArray(value)) return value.length === 0 ? `${k} []` : `${k}\n${value.map((v) => `${indent}  - ${yamlString(v)}`).join('\n')}`;
+  const entries = Object.entries(value);
+  if (entries.length === 0) return `${k} {}`;
+  return `${k}\n${entries.map(([ik, iv]) => emitYaml(ik, iv as string | Record<string, unknown>, `${indent}  `)).join('\n')}`;
 }
 
 function action(rel: string, value: unknown, tool: string): string {
@@ -349,13 +393,4 @@ function safePermission(rel: string, value: unknown): unknown {
     out[tool] = patterns;
   }
   return out;
-}
-
-/** What stringifyFrontmatter keeps: it leaves out undefined and null values. */
-function dropEmpty(data: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(data).filter(([, v]) => v !== undefined && v !== null));
-}
-
-function sameValue(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
 }

@@ -130,7 +130,7 @@ export class PackStore {
       const entries = renderPack(bundle!, layout.target, dir, (m) => this.#o.log?.(`pack ${name}: ${m}`));
       for (const rendered of entries) {
         // A pack may restrict tools, never pre-approve them (withoutGrants, section 9).
-        const entry: Entry = { ...rendered, content: withoutGrants(rendered) };
+        const entry: Entry = { ...rendered, content: withoutGrants(rendered, layout.target) };
         const key = `${dir}\0${entry.path.toLowerCase()}`;
         if (written.has(key)) throw new PackRefusedError(`${name} writes ${entry.path}, which another chosen pack writes too`);
         written.add(key);
