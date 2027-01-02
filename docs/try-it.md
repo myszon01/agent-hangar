@@ -76,6 +76,17 @@ agent-hangar --version
 You should see `0.0.0`. If the command isn't found, close and reopen your terminal. With option A, run
 `npm link` again from the `agent-hangar` folder.
 
+Then check your machine:
+
+```
+agent-hangar doctor
+```
+
+Each line starts with `ok`, `warn` or `FAIL`, with what to do under each warn or FAIL. Agents you haven't
+installed are a `warn`, and so is "Packs: not released in this build". A `FAIL` needs fixing before you go on
+(for example Node older than 24, or a terminal module that doesn't load). `doctor` changes nothing and goes to no
+network.
+
 ## 3. Make a throwaway folder
 
 Use an **empty folder made only for this**, never a real project. Claude Code will be allowed to create files in
@@ -476,7 +487,8 @@ files in the trial folder are the ones the agent made.
 **To uninstall**:
 
 1. In the dashboard, stop every session. Then run `agent-hangar stop`.
-2. A background **session host** process may still be running (it is what keeps sessions alive). End it from
+2. A background **session host** process may still be running (it is what keeps sessions alive):
+   `agent-hangar status` says "A session host is still running" when it is. End it from
    Activity Monitor or Task Manager (a **node** process), or on macOS or Linux:
 
    ```sh
@@ -494,7 +506,8 @@ files in the trial folder are the ones the agent made.
 Please include:
 
 - what you did, what you expected, and what you saw;
-- `agent-hangar --version`, your OS and version, `node --version`, and the agent's `--version`;
+- the output of `agent-hangar doctor` (it has your home folder as `~`, and no file contents or environment
+  values; still have a look before you paste it);
 - the coordinator's output from the terminal where you ran `agent-hangar start`;
 - the session host log: `logs/host-v1.log` in the state folder (table above).
 

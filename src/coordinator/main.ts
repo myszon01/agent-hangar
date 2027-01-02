@@ -90,7 +90,8 @@ export interface RunningCoordinator {
   close(): Promise<void>;
 }
 
-function readUserSettings(paths: HangarPaths, log: (line: string) => void): unknown {
+/** config/settings.json as read, or {} when it is missing or unreadable (the reason goes to `log`). Reads only. */
+export function readUserSettings(paths: HangarPaths, log: (line: string) => void): unknown {
   const file = settingsFile(paths);
   const read = readFileBounded(file, STORAGE_LIMITS.maxFileBytes);
   if (!read.ok) {
@@ -160,7 +161,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
   let warnLatest: (signal: AttentionSignal) => boolean = () => false;
   const usage = new UsageManager({ state: paths.state, events, log, warn: (id, signal) => inbox.apply(id, [signal]), warnLatest: (signal) => warnLatest(signal) });
   usage.load();
-  // Packs are read when first asked for (GET /api/packs, or a launch with packs), not at start.
+  // Packs are read once at start (below, after the provider runner follows them) and again when asked for.
   const packs = new PackStore({
     stateDir: paths.state,
     developmentPacks: settings.developmentPacks,

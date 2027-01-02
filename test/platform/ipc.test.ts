@@ -3,7 +3,8 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, syml
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
-import { UnsafeDirectoryError, ensurePrivateDir, hostEndpoint } from '../../src/platform/ipc.ts';
+import { UnsafeDirectoryError, ensurePrivateDir, existingHostEndpoint, hostEndpoint } from '../../src/platform/ipc.ts';
+import { existsSync } from 'node:fs';
 import { HOST_SECRET_BYTES, SecretFileError, loadOrCreateHostSecret } from '../../src/platform/secret.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'ah-ipc-test-'));
@@ -68,6 +69,25 @@ describe('hostEndpoint', () => {
     assert.match(pipe, /^\\\\\.\\pipe\\agent-hangar-[0-9a-f]{32}-host-v1$/);
     assert.equal(hostEndpoint(paths, 1, 'win32'), pipe);
     assert.equal(hostEndpoint(paths, 2, 'win32'), pipe.replace(/v1$/, 'v2'));
+  });
+
+  it('existingHostEndpoint names the same endpoint, and creates nothing when there is none yet', () => {
+    const win = pathsUnder(path.join(root, 'win-existing'));
+    assert.equal(existingHostEndpoint(win, 1, 'win32'), undefined);
+    assert.equal(existsSync(win.state), false, 'nothing created');
+    assert.equal(existingHostEndpoint(win, 1, 'win32'), undefined);
+    assert.equal(existingHostEndpoint(win, 1, 'win32') ?? hostEndpoint(win, 1, 'win32'), hostEndpoint(win, 1, 'win32'));
+    assert.equal(existingHostEndpoint(win, 1, 'win32'), hostEndpoint(win, 1, 'win32'));
+    if (!unix) return;
+    const deep = pathsUnder(path.join(root, 'z'.repeat(60), 'w'.repeat(60)));
+    assert.equal(existingHostEndpoint(deep), undefined, 'a long runtime path with no recorded folder yet');
+    assert.equal(existsSync(deep.state), false);
+    const made = hostEndpoint(deep);
+    assert.equal(existingHostEndpoint(deep), made);
+    rmSync(path.dirname(made), { recursive: true });
+    const short = pathsUnder(mkdtempSync('/tmp/ah-'));
+    assert.equal(existingHostEndpoint(short), path.join(short.runtime, 'host-v1.sock'));
+    assert.equal(existsSync(short.runtime), false, 'the runtime folder is not made');
   });
 });
 

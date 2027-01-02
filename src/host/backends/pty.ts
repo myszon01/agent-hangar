@@ -58,6 +58,16 @@ export function ptyLoadFailureMessage(error: unknown, platform: NodeJS.Platform 
 
 let cached: PtyModule | undefined;
 
+/** Why the PTY module doesn't load on this machine (ptyLoadFailureMessage), or undefined when it does: for doctor. */
+export function ptyLoadError(): string | undefined {
+  try {
+    loadPty();
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
 function loadPty(): PtyModule {
   if (cached !== undefined) return cached;
   try {

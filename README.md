@@ -30,12 +30,18 @@ Later: a shared browser for you and your agents, a phone app, connectors and a p
 
 ## Usage
 
-Not published yet: to run it from a clone, follow [docs/try-it.md](docs/try-it.md). Once released, it will
-start with:
+Not published yet: to run it from a clone, follow [docs/try-it.md](docs/try-it.md). Once released:
 
 ```bash
-npx agent-hangar
+npm install -g agent-hangar     # or run it once with: npx agent-hangar start
+agent-hangar doctor             # checks Node, the terminal module, your agents and folders; changes nothing
+agent-hangar start              # starts Hangar and opens the dashboard
 ```
+
+`agent-hangar status` says whether it is running; `agent-hangar stop` stops it (sessions keep running).
+
+`agent-hangar doctor` goes to no network and prints no file contents or environment values, with your home
+folder as `~`: paste its output (or `doctor --json`) into a bug report.
 
 ## Development
 
@@ -54,9 +60,21 @@ model. Contributor notes for humans and coding agents are in [AGENTS.md](AGENTS.
 
 ### Releasing
 
-Releases are done by the maintainer. `package.json` stays `"private": true` until the packaging step (delivery
-step 10 in [docs/architecture.md](docs/architecture.md#14-delivery-plan)) makes the package publishable and
-settles its npm name; until then a release tag fails at the Release workflow's first step.
+Releases are done by the maintainer. The npm package name is `package.json`'s `name` alone; the command is always
+`agent-hangar`. (A scoped name such as `@myszon01/agent-hangar` would also need `"publishConfig": {"access":
+"public"}`.) Hangar Crew is released **first**: Agent Hangar pins each crew pack by the sha512 of its published
+tarball (`src/packs/pins.ts`), so those pins are filled in after the crew packages are live on npm.
+
+**Release steps** (in this order):
+
+1. Merge the version pull request (it sets `version` in `package.json` and `npm-shrinkwrap.json`) into `main`.
+2. Only then create the tag, **on `main`**, from a fresh pull: `git switch main && git pull && git tag v0.1.0 &&
+   git push origin v0.1.0`. Never tag the pull request's branch, or tag before the merge.
+3. The Release workflow checks that the tag is `v` plus `package.json`'s version and that its commit is on
+   `main`, tests, packs, runs the pack smoke test, and stages the tarball on npm.
+4. Approve it with 2FA: `npm run approve`.
+5. A wrong tag: delete it (`git push origin :refs/tags/v0.1.0`, then `git tag -d v0.1.0`) and tag again.
+   **Deleting a GitHub release does not delete its tag**, and a tag that stays can start the workflow again.
 
 `main` only accepts pull requests, so a release is a version PR followed by a tag:
 

@@ -46,6 +46,27 @@ async function getJson(url: string, init: RequestInit = {}, timeoutMs = 2000): P
   }
 }
 
+/** What a health check of the recorded coordinator found, reading only its discovery file (doctor, status). */
+export type CoordinatorHealth =
+  | { state: 'none' | 'stale' }
+  | { state: 'answers'; pid: number; port: number; url: string; version: string; startedAt: string }
+  | { state: 'other-protocol' | 'not-answering'; pid: number; port: number };
+
+/**
+ * The recorded coordinator's health, without the control handshake: reads coordinator.json and sends one
+ * `GET /api/health` to the loopback address it names. It reads no secret and writes nothing.
+ */
+export async function coordinatorHealth(paths: HangarPaths): Promise<CoordinatorHealth> {
+  const discovery = readDiscovery(paths);
+  if (discovery === undefined) return { state: 'none' };
+  if (holderIsGone({ pid: discovery.pid, nonce: '', ...(discovery.identity !== undefined && { identity: discovery.identity }) })) return { state: 'stale' };
+  const health = await withRetry(() => getJson(`${dashboardUrl(discovery)}api/health`));
+  const { pid, port } = discovery;
+  if (health === undefined) return { state: 'not-answering', pid, port };
+  if (parseHealthResponse(health.body)?.protocol !== HTTP_API_VERSION) return { state: 'other-protocol', pid, port };
+  return { state: 'answers', pid, port, url: dashboardUrl(discovery), version: discovery.version, startedAt: discovery.startedAt };
+}
+
 /** A coordinator that proved it holds the control secret, with the challenge it answered (used once). */
 export interface VerifiedCoordinator {
   discovery: DiscoveryFile;

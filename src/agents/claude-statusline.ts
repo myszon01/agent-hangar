@@ -76,7 +76,8 @@ export function statusLineShell(command: string, env: NodeJS.ProcessEnv, platfor
   return bash !== undefined ? [bash, '-c', command] : ['powershell.exe', '-NoProfile', '-Command', command];
 }
 
-function gitBash(env: NodeJS.ProcessEnv): string | undefined {
+/** Git Bash, as Claude Code finds it on Windows: CLAUDE_CODE_GIT_BASH_PATH, else next to git.exe on PATH. */
+export function gitBash(env: NodeJS.ProcessEnv): string | undefined {
   const configured = env['CLAUDE_CODE_GIT_BASH_PATH'];
   if (configured !== undefined && path.win32.isAbsolute(configured) && existsSync(configured)) return configured;
   for (const dir of (env['Path'] ?? env['PATH'] ?? '').split(';')) {

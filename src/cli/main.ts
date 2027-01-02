@@ -7,7 +7,8 @@ import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { CoordinatorRunningError, defaultAdapters, runCoordinator } from '../coordinator/main.ts';
 import { runHost } from '../host/main.ts';
-import { CoordinatorUnreachableError, DashboardOpenError, findCoordinator, openDashboard, stopCoordinator } from './dashboard.ts';
+import { coordinatorHealth, CoordinatorUnreachableError, DashboardOpenError, findCoordinator, openDashboard, stopCoordinator } from './dashboard.ts';
+import { defaultDoctorInputs, hostListening, renderReport, runDoctor } from './doctor.ts';
 import { HangarPathError, resolveHangarPaths, type HangarPaths } from '../platform/paths.ts';
 
 /** "Claude Code, Codex, OpenCode and pi": the agents this build launches, from the adapter registry. */
@@ -26,6 +27,8 @@ Commands:
   open        Open the dashboard of the running coordinator (--print as above)
   stop        Stop the coordinator; sessions keep running in the session host
                 --logout      also sign out every dashboard (revokes all credentials)
+  status      Say whether the coordinator is running, and where (--json)
+  doctor      Check what Hangar needs on this machine, changing nothing (--json)
   paths       Print the state, runtime and config directories
   host        Run the session host in the foreground (normally started by the coordinator)
   --version   Print the version
@@ -167,6 +170,20 @@ Open the dashboard of the running coordinator.
 Stop the coordinator. Sessions keep running in the session host; \`agent-hangar start\` picks them up again.
   --logout      also sign out every dashboard (revokes all credentials)
 `,
+  status: `Usage: agent-hangar status [--json]
+
+Say whether the coordinator is running (its pid, version and dashboard address) and the session host. Exits 0 when it runs,
+1 when it doesn't.
+  --json        print it as JSON
+`,
+  doctor: `Usage: agent-hangar doctor [--json]
+
+Check what Hangar needs on this machine: Node.js, the terminal module, its folders, the coordinator, the agents
+and npm on PATH, and the packs. It changes nothing and goes to no network; it runs only \`<agent> --version\` and
+\`npm --version\`. The output has no file contents or environment values, and your home folder as ~, so you can
+paste it into a bug report. Exits 1 when a check fails.
+  --json        print it as JSON
+`,
   paths: `Usage: agent-hangar paths
 
 Print the state, runtime and config directories.
@@ -218,6 +235,30 @@ export async function runAsync(argv: readonly string[], io: Io): Promise<number>
       return 1;
     }
   }
+  if (argv[0] === 'doctor' || argv[0] === 'status') {
+    const extra = argv.slice(1).filter((a) => a !== '--json');
+    if (extra.length > 0) {
+      io.err(`agent-hangar ${argv[0]}: unknown option "${extra[0]}"\n`);
+      return 2;
+    }
+    const json = argv.includes('--json');
+    if (argv[0] === 'doctor') {
+      const inputs = defaultDoctorInputs(readVersion(), defaultAdapters());
+      const report = await runDoctor(inputs);
+      io.out(renderReport(report, json, inputs.home, inputs.platform));
+      return report.checks.some((c) => c.status === 'fail') ? 1 : 0;
+    }
+    const resolved = paths(io);
+    if (resolved === undefined) return 1;
+    const health = await coordinatorHealth(resolved);
+    const host = await hostListening(resolved);
+    if (json) io.out(`${JSON.stringify({ ...health, host })}\n`);
+    else if (health.state === 'answers') io.out(`Running: pid ${health.pid}, version ${health.version}, since ${health.startedAt}\nDashboard: ${health.url} (\`agent-hangar open\` signs you in)\nSession host: ${host ? 'running' : 'not running'}\n`);
+    else if (health.state === 'none' || health.state === 'stale') io.out(`Not running. \`agent-hangar start\` starts it.${host ? '\nA session host is still running (it keeps sessions alive until the next start).' : ''}\n`);
+    else if (health.state === 'not-answering') io.out(`The coordinator (pid ${health.pid}) is running but doesn't answer on port ${health.port}.\n`);
+    else if (health.state === 'other-protocol') io.out(`Something on port ${health.port} answers, but not as this version of Agent Hangar.\n`);
+    return health.state === 'answers' ? 0 : 1;
+  }
   if (argv[0] === 'host') {
     if (argv.length > 1) {
       io.err('agent-hangar: host takes no arguments\n');
@@ -254,10 +295,6 @@ export function run(argv: readonly string[], io: Io): number {
       io.out(`${JSON.stringify(resolved, null, 2)}\n`);
       return 0;
     }
-    case 'status':
-    case 'doctor':
-      io.err(`agent-hangar ${command}: not in this build yet (planned for step 10). For now, \`agent-hangar open\` shows the dashboard and \`agent-hangar paths\` where Hangar keeps its files.\n`);
-      return 2;
     default:
       io.err(`agent-hangar: unknown command "${command}"\n\n${HELP}`);
       return 2;
