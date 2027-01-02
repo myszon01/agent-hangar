@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -60,6 +60,13 @@ describe('pack tarballs', () => {
     refused(() => readPackTarball(Buffer.alloc(PACK_LIMITS.maxTarballBytes + 1)), /over/);
     refused(() => readPackTarball(Buffer.from('not gzip')), /gzip/);
   });
+
+  it('names the file cap, not the unpacked size, for a tarball of 50,000 files', () => {
+    const entries = Array.from({ length: 50_000 }, (_, i) => ({ name: `package/f/${i}.md`, content: '' }));
+    const tgz = tarball(entries);
+    assert.ok(tgz.length <= PACK_LIMITS.maxTarballBytes, `packed ${tgz.length} bytes`);
+    refused(() => readPackTarball(tgz), new RegExp(`more than ${PACK_LIMITS.maxFiles} files`));
+  });
 });
 
 describe('pack folders (development)', () => {
@@ -97,5 +104,13 @@ describe('pack folders (development)', () => {
       return;
     }
     refused(() => readPackFolder(path.join(root, 'links', 'crew-c')), /link|folder/);
+  });
+
+  it('refuses a hard link, as a tarball does (NTFS hard links too)', () => {
+    const dir = writeFixture(path.join(root, 'hard', 'crew-h'), fixturePack('crew-h'));
+    const outside = path.join(root, 'hard', 'outside.md');
+    writeFileSync(outside, 'outside');
+    linkSync(outside, path.join(dir, 'notes.md'));
+    refused(() => readPackFolder(dir), /hard link \(notes\.md\)/);
   });
 });

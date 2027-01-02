@@ -1,7 +1,8 @@
 /**
  * Reads a pack from a local folder, for development (docs/architecture.md, section 9): the same checks as a
  * tarball's, on what is on disk. A link of any kind (a symbolic link, a Windows junction) is refused rather than
- * followed, and so is anything that isn't a plain file or folder. Nothing is written.
+ * followed, and so is a hard link (a file with more than one name) or anything that isn't a plain file or folder.
+ * Nothing is written.
  *
  * Against a swap between the check and the read: each file is opened without following a link where the system
  * has O_NOFOLLOW, and the open handle must be the file `lstat` saw (same device and inode, still a plain file);
@@ -37,6 +38,9 @@ export function readPackFolder(root: string): PackFile[] {
         continue;
       }
       if (!stat.isFile()) throw new PackRefusedError(`the folder holds something other than files and folders (${rel})`);
+      // A hard link, as a tarball's is: the same file reachable from outside the pack. Windows reports NTFS hard
+      // links in nlink too.
+      if (stat.nlink > 1) throw new PackRefusedError(`the folder holds a hard link (${rel})`);
       if (stat.size > PACK_LIMITS.maxFileBytes) throw new PackRefusedError(`${rel} is over ${PACK_LIMITS.maxFileBytes} bytes`);
       total += stat.size;
       if (total > PACK_LIMITS.maxTotalBytes) throw new PackRefusedError(`the pack's files are over ${PACK_LIMITS.maxTotalBytes} bytes in all`);
@@ -70,7 +74,7 @@ function readChecked(abs: string, rel: string, seen: Stats): Buffer {
   }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || !same(seen, st)) throw new PackRefusedError(`${rel} changed while it was read`);
+    if (!st.isFile() || st.nlink > 1 || !same(seen, st)) throw new PackRefusedError(`${rel} changed while it was read`);
     const buf = Buffer.alloc(Math.min(st.size, PACK_LIMITS.maxFileBytes) + 1);
     let n = 0;
     while (n < buf.length) {

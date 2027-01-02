@@ -3,7 +3,7 @@
  * argument array with no shell, no install and no script run, into a fresh folder. Only the bytes come back; the
  * store checks them against the integrity pinned in Hangar's source before anything in them is read.
  */
-import { statSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { PACK_LIMITS, PACK_NAME, PACK_VERSION } from '../protocol/packs.ts';
 import { runBounded } from '../platform/process.ts';
@@ -40,7 +40,6 @@ export function npmPackFetcher(options: { env: NodeJS.ProcessEnv; platform?: Nod
       ...(npm.prefixArgs ?? []),
       'pack',
       `${pin.package}@${pin.version}`,
-      '--json',
       '--ignore-scripts',
       `--registry=${PACK_REGISTRY}`,
       `--${scope}:registry=${PACK_REGISTRY}`,
@@ -48,18 +47,18 @@ export function npmPackFetcher(options: { env: NodeJS.ProcessEnv; platform?: Nod
       into,
     ];
     for (const key of Object.keys(env)) if (/^npm_config_(registry|.*:registry)$/i.test(key) || /^npm_config_@/i.test(key)) delete env[key];
-    const out = await runBounded(npm.executable, args, { env, cwd: into, timeoutMs: NPM_TIMEOUT_MS, maxBytes: 256 * 1024 });
+    // What npm prints is not read: without --json it prints only the file name on stdout (its listing goes to
+    // stderr, which is dropped), and with --json the listing of a large pack outgrows any sensible cap. The tarball is
+    // the one file npm wrote in the empty folder, and the reader's caps then give the real reason for a large pack.
+    if (readdirSync(into).length !== 0) throw new PackRefusedError('the download folder is not empty');
+    const out = await runBounded(npm.executable, args, { env, cwd: into, timeoutMs: NPM_TIMEOUT_MS, maxBytes: 1024 * 1024 });
     if (out === undefined) throw new PackRefusedError(`npm pack ${pin.package}@${pin.version} failed or took longer than ${NPM_TIMEOUT_MS / 1000} s`);
-    let filename: unknown;
-    try {
-      const parsed: unknown = JSON.parse(out);
-      filename = Array.isArray(parsed) && parsed.length === 1 && typeof parsed[0] === 'object' && parsed[0] !== null ? (parsed[0] as Record<string, unknown>)['filename'] : undefined;
-    } catch {
-      filename = undefined;
-    }
-    if (typeof filename !== 'string' || !/^[A-Za-z0-9@._-]+\.tgz$/.test(filename)) throw new PackRefusedError('npm pack did not say which file it wrote');
-    const file = path.join(into, filename);
-    const size = statSync(file).size;
+    const written = readdirSync(into);
+    if (written.length !== 1 || !/^[A-Za-z0-9@._-]+\.tgz$/.test(written[0]!)) throw new PackRefusedError('npm pack did not write exactly one tarball');
+    const file = path.join(into, written[0]!);
+    const stat = lstatSync(file);
+    if (!stat.isFile()) throw new PackRefusedError('npm pack did not write a plain file');
+    const size = stat.size;
     if (size > PACK_LIMITS.maxTarballBytes) throw new PackRefusedError(`its tarball is larger than ${PACK_LIMITS.maxTarballBytes / 1024 / 1024} MiB`);
     return readFileSync(file);
   };

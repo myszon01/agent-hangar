@@ -1738,12 +1738,14 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
     (a checkout of hangar-crew's `packs/`). It replaces the pins, and every pack from it is labelled
     "development, not verified" in the launcher and the palette. It is read again each time the dashboard asks, so
     edits show without a restart. Its skill scripts are **off by default** (below).
-- **Fetch** (npm): `npm pack <package>@<exact version> --json --ignore-scripts --registry=https://registry.npmjs.org/
+- **Fetch** (npm): `npm pack <package>@<exact version> --ignore-scripts --registry=https://registry.npmjs.org/
   --@<scope>:registry=https://registry.npmjs.org/ --pack-destination <fresh folder>`, an argument array with no
   shell, with the Windows npm shim resolved as for agents ([10](#10-platform-notes)), run **in** that fresh empty
   folder, never in the coordinator's working directory, so a project's `.npmrc` can't point it elsewhere. The
   registry is named for the scope too, because a `@scope:registry` line in a user's `.npmrc` beats a plain
-  `--registry`, and registry settings in the environment are dropped. No npm lifecycle script runs, and nothing is installed. The tarball's bytes are
+  `--registry`, and registry settings in the environment are dropped. What npm prints is not read (a large pack's
+  `--json` listing outgrows any cap): the tarball is the one `.tgz` npm wrote in that folder, so a pack with too many
+  files is refused for that, by the reader. No npm lifecycle script runs, and nothing is installed. The tarball's bytes are
   checked against the pinned integrity **before anything in them is read**, then kept in
   `<state>/packs/tarballs/` and checked again at each load.
 - **Read** (`src/packs/tarball.ts`, `src/packs/folder.ts`): only plain files and folders under npm's `package/`.
@@ -1751,7 +1753,8 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
   absolute paths, drive letters, `..`, `.`, backslashes, control characters, Windows-reserved names and
   characters, a path twice (also differing only in case), and a file that is also a folder. Caps: 400 files,
   512 KiB a file, 4 MiB unpacked, 2 MiB packed, 200 characters and 8 levels a path (`PACK_LIMITS`). A
-  development folder is walked with `lstat`, and a link anywhere in it (or a junction) is refused. Each file is
+  development folder is walked with `lstat`, and a link anywhere in it (or a junction) is refused, a hard link
+  (a file with more than one name, which Windows reports for NTFS too) included. Each file is
   then opened with `O_NOFOLLOW` where the system has it, and the open handle must be the file `lstat` saw (same
   device and inode, still a plain file, read through that handle up to the size cap); a folder must be the same
   before and after it is listed. A folder swapped and swapped back while it is listed is a **known limit of

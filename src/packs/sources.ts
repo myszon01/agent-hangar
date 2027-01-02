@@ -124,10 +124,12 @@ export class DevelopmentFolderSource implements PackSource<PackFile[]> {
   readonly kind = 'development' as const;
   readonly #root: string;
   readonly #runScripts: boolean;
+  readonly #settingsFile: string;
 
-  constructor(root: string, options: { runUnverifiedScripts: boolean }) {
+  constructor(root: string, options: { runUnverifiedScripts: boolean; settingsFile?: string }) {
     this.#root = root;
     this.#runScripts = options.runUnverifiedScripts;
+    this.#settingsFile = options.settingsFile ?? 'your Hangar settings.json';
   }
 
   async resolve(): Promise<PackCandidate[]> {
@@ -150,7 +152,7 @@ export class DevelopmentFolderSource implements PackSource<PackFile[]> {
 
   verify(): PackTrust {
     if (this.#runScripts) return { verified: false, mayRunCode: true };
-    return { verified: false, mayRunCode: false, noCodeReason: 'scripts from a development folder are your own unverified code; to let the agent run them, set "runUnverifiedDevelopmentScripts": true in config/settings.json and restart Hangar' };
+    return { verified: false, mayRunCode: false, noCodeReason: `scripts from a development folder are your own unverified code; to let the agent run them, set "runUnverifiedDevelopmentScripts": true in ${this.#settingsFile} and restart Hangar` };
   }
 
   read(_candidate: PackCandidate, files: PackFile[]): PackFile[] {

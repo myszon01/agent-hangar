@@ -68,13 +68,30 @@ function parsePax(data: Buffer): Map<string, string> {
  */
 export function readPackTarball(tgz: Buffer): PackFile[] {
   if (tgz.length > PACK_LIMITS.maxTarballBytes) throw new PackRefusedError(`the tarball is over ${PACK_LIMITS.maxTarballBytes} bytes`);
+  // The cap holds the unpacked size too, with room for headers and padding: every allowed pack fits.
+  const cap = PACK_LIMITS.maxTotalBytes + (PACK_LIMITS.maxFiles * 3 + 2) * BLOCK;
   let tar: Buffer;
   try {
-    // The cap holds the unpacked size too, with room for headers and padding.
-    tar = gunzipSync(tgz, { maxOutputLength: PACK_LIMITS.maxTotalBytes + (PACK_LIMITS.maxFiles * 3 + 2) * BLOCK });
+    tar = gunzipSync(tgz, { maxOutputLength: cap });
   } catch {
+    // Over the cap (or not gzip). Unpacked again, to a larger hard cap, only to name the reason (too many files,
+    // too many bytes): nothing from this copy is ever accepted.
+    let wide: Buffer | undefined;
+    try {
+      wide = gunzipSync(tgz, { maxOutputLength: REASON_CAP });
+    } catch {
+      wide = undefined;
+    }
+    if (wide !== undefined) parseTar(wide);
     throw new PackRefusedError('the tarball is not valid gzip, or unpacks to more than the limit');
   }
+  return parseTar(tar);
+}
+
+/** How far an over-size tarball is unpacked just to say why it is refused. */
+const REASON_CAP = 32 * 1024 * 1024;
+
+function parseTar(tar: Buffer): PackFile[] {
   const files: PackFile[] = [];
   const seen = new Set<string>();
   let total = 0;

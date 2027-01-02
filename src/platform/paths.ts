@@ -18,6 +18,11 @@ export interface PathInputs {
 
 const APP = 'agent-hangar';
 
+/** The user settings file, as the coordinator and host read it (section 8.3). */
+export function settingsFile(paths: Pick<HangarPaths, 'config'>): string {
+  return path.join(paths.config, 'settings.json');
+}
+
 /** Thrown when an explicit override is unusable; the CLI reports it instead of guessing another directory. */
 export class HangarPathError extends Error {
   override name = 'HangarPathError';

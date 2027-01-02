@@ -3,10 +3,9 @@
  * 4.1). The coordinator starts it detached with its output going to a log file; it can also be run by hand for
  * debugging. It exits when told to (SIGINT/SIGTERM), terminating its sessions first.
  */
-import path from 'node:path';
 import { readFileBounded } from '../platform/files.ts';
 import { hostEndpoint } from '../platform/ipc.ts';
-import type { HangarPaths } from '../platform/paths.ts';
+import { settingsFile, type HangarPaths } from '../platform/paths.ts';
 import { loadOrCreateHostSecret } from '../platform/secret.ts';
 import { checkPtyBackend, ptyBackend } from './backends/pty.ts';
 import { DEFAULT_SETTINGS } from '../protocol/settings.ts';
@@ -21,7 +20,7 @@ export interface HostCommandIo {
 
 /** The ring buffer size from `config/settings.json` (`ringBufferBytes`), read when the host starts. */
 function ringBytes(paths: HangarPaths, log: (line: string) => void): number {
-  const file = path.join(paths.config, 'settings.json');
+  const file = settingsFile(paths);
   const read = readFileBounded(file, STORAGE_LIMITS.maxFileBytes);
   if (!read.ok) return DEFAULT_SETTINGS.ringBufferBytes;
   const loaded = loadSettingsFile(read.text);

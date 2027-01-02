@@ -17,7 +17,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { readFileBounded } from '../platform/files.ts';
 import { ensurePrivateDir } from '../platform/ipc.ts';
-import type { HangarPaths } from '../platform/paths.ts';
+import { settingsFile, type HangarPaths } from '../platform/paths.ts';
 import { LockTimeoutError, acquireLock, processIdentity, type LockHandle } from '../platform/lock.ts';
 import { loadOrCreateSecret } from '../platform/secret.ts';
 import { DISCOVERY_SCHEMA_VERSION, HTTP_API_VERSION, HTTP_CAPABILITIES } from '../protocol/http.ts';
@@ -89,7 +89,7 @@ export interface RunningCoordinator {
 }
 
 function readUserSettings(paths: HangarPaths, log: (line: string) => void): unknown {
-  const file = path.join(paths.config, 'settings.json');
+  const file = settingsFile(paths);
   const read = readFileBounded(file, STORAGE_LIMITS.maxFileBytes);
   if (!read.ok) {
     if (read.reason !== 'missing') log(`ignoring ${file}: ${read.reason}`);
@@ -161,6 +161,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
     stateDir: paths.state,
     developmentPacks: settings.developmentPacks,
     runUnverifiedDevelopmentScripts: settings.runUnverifiedDevelopmentScripts,
+    settingsFile: settingsFile(paths),
     log,
     ...(options.packPins !== undefined && { pins: options.packPins }),
     fetchTarball: options.fetchTarball ?? npmPackFetcher({ env: options.agentEnv ?? process.env }),

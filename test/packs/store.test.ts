@@ -138,9 +138,11 @@ describe('pack store: development folders and applying to a session', () => {
   writeFixture(path.join(dev, 'crew-ts'), fixturePack('crew-ts', { requires: ['crew-core'] }));
 
   it('refuses a development pack with scripts by default, listing them and naming the setting; one without scripts loads', async () => {
-    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev });
+    const settings = path.join(root, 'config', 'settings.json');
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev, settingsFile: settings });
     await store.load();
     const views = store.views();
+    assert.ok(views[0]!.error!.includes(`true in ${settings} and restart`), 'names the real settings file');
     assert.match(views[0]!.error!, /a script \(skills\/crew-core-skill\/scripts\/run\.mjs\): scripts from a development folder are your own unverified code; .*"runUnverifiedDevelopmentScripts": true/);
     assert.match(views[1]!.error!, /crew-core/, 'a pack that requires it can\'t be used either');
     const alone = path.join(root, 'dev-no-scripts');

@@ -24,6 +24,8 @@ export interface PackStoreOptions {
   developmentPacks: string | null;
   /** The settings' `runUnverifiedDevelopmentScripts`: may development packs have skill scripts (default no). */
   runUnverifiedDevelopmentScripts?: boolean;
+  /** The absolute path of the user settings file, named where a setting is what's missing. */
+  settingsFile?: string;
   /** The pins; tests give fixture packs with their own hashes. */
   pins?: Readonly<Record<string, PackPin>>;
   fetchTarball?: TarballFetcher;
@@ -55,7 +57,7 @@ export class PackStore {
     this.#o = options;
     this.#source =
       options.developmentPacks !== null
-        ? new DevelopmentFolderSource(options.developmentPacks, { runUnverifiedScripts: options.runUnverifiedDevelopmentScripts === true })
+        ? new DevelopmentFolderSource(options.developmentPacks, { runUnverifiedScripts: options.runUnverifiedDevelopmentScripts === true, ...(options.settingsFile !== undefined && { settingsFile: options.settingsFile }) })
         : new NpmPinnedSource({ pins: options.pins ?? PACK_PINS, cacheDir: path.join(options.stateDir, 'packs', 'tarballs'), ...(options.fetchTarball !== undefined && { fetchTarball: options.fetchTarball }) });
   }
 
