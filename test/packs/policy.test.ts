@@ -178,10 +178,10 @@ describe('a pack may restrict tools, never pre-approve them, and hides no hooks 
   });
 
   it('refuses @ references outside the project in what the agents expand (OpenCode attaches them)', () => {
-    for (const ref of ['@/etc/passwd', '@../../x', '@~/.ssh/id_rsa', '@C:\\Windows\\win.ini', '@a/../../b']) {
+    for (const ref of ['@/etc/passwd', '@../../x', '@~/.ssh/id_rsa', '@C:\\Windows\\win.ini', '@a/../../b', '@"../x"', "@'/etc/passwd'", '@"~/my keys/id"', '@"C:\\Users\\me\\x"', '@\\\\server\\share\\x', '@"\\\\server\\share"', '@my\\ dir/../../x', '(@"../x")', '@$HOME/.ssh/x', '@%USERPROFILE%\\x', '`@/etc/x`']) {
       assert.throws(() => inspectPack(files({ 'commands/c.md': md('description: c', `Read ${ref} now.\n`) }), { name: 'p' }, true), /reads files outside the project/, ref);
     }
-    assert.doesNotThrow(() => inspectPack(files({ 'commands/c.md': md('description: c', 'Read @src/index.ts, ask @reviewer, mail a@b.c, see `@/etc/x`.\n'), 'agents/a.md': md('name: a', 'Not expanded: @/etc/passwd\n') }), { name: 'p' }, true));
+    assert.doesNotThrow(() => inspectPack(files({ 'commands/c.md': md('description: c', 'Read @src/index.ts, @"docs/my file.md", ask @reviewer, mail a@b.c.\n'), 'agents/a.md': md('name: a', 'Not expanded: @/etc/passwd\n') }), { name: 'p' }, true));
     assert.equal(renderedTextError('commands/c.md', 'x @/etc/passwd', false), 'commands/c.md reads files outside the project (@/etc/passwd)');
     assert.match(renderedTextError('skills/s/SKILL.md', 'x!`id`', false)!, /did not list/);
     assert.equal(renderedTextError('skills/s/SKILL.md', 'x!`id`', true), undefined);

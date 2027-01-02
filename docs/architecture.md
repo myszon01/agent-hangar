@@ -1849,8 +1849,15 @@ How each agent takes packs for one session, as verified against the pinned versi
     prompt (`SessionPrompt.resolvePromptParts`, pattern ``/(?<![\w`])@(\.?[^\s`,.]*(?:\.[^\s`,.]+)*)/g``),
     resolving `~/` to the home folder and any other path against the worktree, so `@/etc/passwd`, `@~/.ssh/…` and
     `@../../x` read files outside the project into the prompt (checked in the binary). An absolute, drive-letter,
-    `~` or `..` `@` reference in a skill, command or prompt refuses the pack (matched with OpenCode's pattern and,
-    over-matched, every `@` token); `@src/x` and `@agent-name` stay.
+    `~` or `..` `@` reference in a skill, command or prompt refuses the pack; `@src/x` and `@agent-name` stay.
+    Claude Code 2.1.358 attaches `@"path"` and `@path` (with `\ ` for a space) from a prompt
+    (`at_mentioned_files`, patterns `(?:^|\s)@"([^"]+)"` and ``(?:^|\s)@((?:[^\s\\]|\\ )+)`` in the binary), and
+    its documentation describes `@` file references in custom commands; whether that runs on an expanded plugin
+    command or skill could not be told from the binary, so Hangar treats it as if it does. The references are
+    matched with OpenCode's pattern and, over-matched with nothing required before the `@`, quoted with `"` or `'`
+    or as a token with escaped spaces; quotes and escapes come off before the same rules apply (absolute, drive
+    letter, UNC, `~`, `$HOME`, `%…%`, `..`). A code span such as `` `@/etc/x` `` is refused too: over-matching costs
+    a reworded line, a miss reads the person's files.
   - Skill scripts (crew-core's `skills/hangar-plan/scripts/*.mjs`) are allowed **only for first-party packs**
     whose tarball matched the integrity shipped in Agent Hangar's own source. The one exception is explicit: the
     person's own development folder, and only when they set `runUnverifiedDevelopmentScripts: true` in their own

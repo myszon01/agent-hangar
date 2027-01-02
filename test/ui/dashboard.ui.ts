@@ -827,7 +827,11 @@ describe('dashboard (browser)', () => {
       await page.getByLabel('New group name').fill('Launched');
       await page.getByLabel(/^Folder/).fill(path.join(dir, 'missing'));
       await page.getByRole('button', { name: 'Start session' }).click();
-      await page.getByRole('alert').filter({ hasText: /folder|directory|exist/i }).waitFor();
+      // The refusal shows inside the launcher's modal dialog, announced, and describes Start; nothing behind it.
+      const refusal = page.locator('dialog[open]').getByRole('alert').filter({ hasText: /^Not started: .*(folder|directory|exist)/i });
+      await refusal.waitFor();
+      assert.equal(await page.getByRole('button', { name: 'Start session' }).getAttribute('aria-describedby'), 'launch-error');
+      assert.equal(await page.locator('main > .error').count(), 0, 'no banner behind the dialog');
       assert.equal(coordinator.sessions.groups.groups.some((g) => g.name === 'Launched'), false, 'no empty group left');
       await page.getByLabel(/^Folder/).fill(dir);
       await page.getByRole('button', { name: 'Start session' }).click();

@@ -279,6 +279,8 @@ export function App() {
     }
   }, [confirmRemove]);
   const [error, setError] = useState<string | undefined>();
+  // A launch's refusal is shown inside the launcher's modal dialog, where the person is (the page behind it is inert).
+  const [launchError, setLaunchError] = useState<string | undefined>();
   const [launching, setLaunching] = useState(false);
   // Packs chosen before the launcher opens (the palette's pack entries); cleared when it closes.
   const [launchPacks, setLaunchPacks] = useState<string[]>([]);
@@ -624,30 +626,32 @@ export function App() {
             {error} <button type="button" onClick={() => setError(undefined)}>Dismiss</button>
           </div>
         )}
-        {launching && state !== undefined && <Launcher groups={state.groups} initialPacks={launchPacks} onCancel={() => {
+        {launching && state !== undefined && <Launcher groups={state.groups} initialPacks={launchPacks} error={launchError} onCancel={() => {
           // Cancel stops waiting for a launch on its way: that frees Start for the next launcher, and its answer,
           // if it still comes, closes nothing (the session may still start, and then shows in the sidebar).
           launchAbort.current?.abort();
           launchAbort.current = undefined;
+          setLaunchError(undefined);
           setLaunching(false);
           setLaunchPacks([]);
           restoreFocus();
         }} onLaunch={(body) => start('launch', async () => {
           const abort = new AbortController();
           launchAbort.current = abort;
-          setError(undefined);
+          setLaunchError(undefined);
           try {
             // A new group goes with the launch: the coordinator makes it only once the session has started.
             const res = await api<{ session: SessionView; launchToken?: string }>('POST', '/api/sessions', body, undefined, { signal: abort.signal, timeoutMs: REQUEST_TIMEOUT_MS });
             launchedHere.current.set(res.session.id, Promise.resolve(res.launchToken));
             // Only the launcher that asked closes: a newer one (this one cancelled and another opened) stays.
             if (launchAbort.current !== abort) return;
+            setLaunchError(undefined);
             setLaunching(false);
             setLaunchPacks([]);
             setSelected(res.session.id);
           } catch (e) {
             if (isAborted(e)) return;
-            if (launchAbort.current === abort) setError(e instanceof ApiError && e.code === 'timeout' ? `${e.message} The session may still start: check the sidebar.` : e instanceof Error ? e.message : String(e));
+            if (launchAbort.current === abort) setLaunchError(e instanceof ApiError && e.code === 'timeout' ? `${e.message} The session may still start: check the sidebar.` : e instanceof Error ? e.message : String(e));
           } finally {
             if (launchAbort.current === abort) launchAbort.current = undefined;
             await refresh();
@@ -773,7 +777,7 @@ type LaunchBody = { kind: AgentKind; cwd: string; name?: string; model?: string;
 const AUTO_GROUP = '';
 const NEW_GROUP = 'new';
 
-function Launcher(props: { groups: GroupModel; initialPacks: string[]; onCancel: () => void; onLaunch: (body: LaunchBody) => Promise<void> }) {
+function Launcher(props: { groups: GroupModel; initialPacks: string[]; error: string | undefined; onCancel: () => void; onLaunch: (body: LaunchBody) => Promise<void> }) {
   // One launch at a time: while its request is on its way, Start does nothing (a held Enter, a double click).
   const { pending: launchPending, start: launchOnce } = usePending();
   const starting = launchPending('launch');
@@ -955,8 +959,13 @@ function Launcher(props: { groups: GroupModel; initialPacks: string[]; onCancel:
         {agent === undefined ? '' : capAllowed ? `${CAP_NOTE} ${agent.label}: ${agent.spend.source}` : agent.spend.source}
       </p>
       <PackPicker packs={packs} chosen={chosenPacks} onChange={setChosenPacks} unsupported={packsUnsupported} agentLabel={agent?.label ?? 'agent'} />
+      {props.error !== undefined && (
+        <p id="launch-error" className="note warn" role="alert">
+          Not started: {props.error}
+        </p>
+      )}
       <div className="row">
-        <button type="submit" aria-disabled={starting || undefined}>{starting ? 'Starting…' : 'Start session'}</button>
+        <button type="submit" aria-disabled={starting || undefined} aria-describedby={props.error !== undefined ? 'launch-error' : undefined}>{starting ? 'Starting…' : 'Start session'}</button>
         <button type="button" onClick={props.onCancel}>
           Cancel
         </button>

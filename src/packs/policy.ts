@@ -175,6 +175,13 @@ const INLINE_SHELL = /!`|(`{3,}|~{3,})[ \t]*!/;
  * the worktree, so an absolute path or `..` reads files outside the project.
  */
 const FILE_REF = /(?<![\w`])@(\.?[^\s`,.]*(?:\.[^\s`,.]+)*)/g;
+/**
+ * Claude Code 2.1.358 attaches `@"path"` and `@path` (with `\ ` for a space) it finds in a prompt
+ * (`at_mentioned_files`; patterns `(?:^|\s)@"([^"]+)"` and `(?:^|\s)@((?:[^\s\\]|\\ )+)` in the binary).
+ * Whether that runs on an expanded command or skill could not be told from the binary, so it is treated as if it
+ * does. Matched here with no rule on what comes before the `@`: quoted either way, or a token with escaped spaces.
+ */
+const QUOTED_REF = /@"([^"]*)"|@'([^']*)'|@((?:[^\s`\\]|\\.)+)/g;
 
 /** Markdown the agents read as a skill, command or agent definition. */
 function isDefinition(rel: string): boolean {
@@ -207,14 +214,23 @@ export function hasInlineShell(text: string): boolean {
 /** `@` references in `text` that would read outside the project: absolute, from the home folder, or with `..`. */
 export function outsideFileRefs(text: string): string[] {
   const out: string[] = [];
-  // OpenCode's own pattern, and, over-matched, every `@` token up to a blank or backtick.
+  // OpenCode's own pattern, and, over-matched, every `@` reference Claude Code could read: quoted with " or ', or
+  // a token up to a blank or backtick with escaped spaces taken as part of it; quotes and escapes come off.
   const refs = [...text.matchAll(FILE_REF)].map((m) => m[1] ?? '');
-  refs.push(...[...text.matchAll(/(?<![\w`])@([^\s`]+)/g)].map((m) => m[1] ?? ''));
+  refs.push(...[...text.matchAll(QUOTED_REF)].map((m) => (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\(.)/g, '$1').replace(/^["']+|["']+$/g, '')));
   for (const ref of refs) {
-    if (ref === '') continue;
-    if ((/^[~/\\]/.test(ref) || /^[A-Za-z]:/.test(ref) || ref.split(/[\\/]/).includes('..')) && !out.includes(ref)) out.push(ref);
+    if (ref !== '' && outsideProject(ref) && !out.includes(ref)) out.push(ref);
   }
   return out;
+}
+
+/**
+ * A path that points outside the project: absolute (POSIX, a drive letter, UNC `\\\\server`), from the home folder
+ * (`~`, `$HOME`, `%USERPROFILE%`, `$env:…`), or with a `..` segment.
+ */
+function outsideProject(ref: string): boolean {
+  if (/^[~/\\]/.test(ref) || /^[A-Za-z]:/.test(ref) || /^(\$|%)/.test(ref)) return true;
+  return ref.split(/[\\/]/).includes('..');
 }
 
 const normalise = (text: string): string => text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
