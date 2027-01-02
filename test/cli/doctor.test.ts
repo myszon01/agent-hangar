@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -74,7 +74,8 @@ describe('agent-hangar doctor', () => {
     assert.deepEqual(seen.args, ['--version']);
     for (const name of ['PLANTED_SECRET', 'NODE_OPTIONS', 'GITHUB_TOKEN', 'AGENT_HANGAR_HOME']) assert.ok(!seen.names.includes(name), `${name} not passed to --version`);
     assert.ok(seen.names.includes('PATH'));
-    assert.equal(path.resolve(seen.cwd), path.resolve(tmpdir()), 'run outside any project');
+    // macOS: the temporary folder is behind /var → /private/var, so compare real paths.
+    assert.equal(realpathSync(seen.cwd), realpathSync(tmpdir()), 'run outside any project');
 
     for (const json of [true, false]) {
       const out = renderReport(report, json, home, process.platform);
