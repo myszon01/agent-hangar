@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -111,5 +112,28 @@ describe('OpenCode adapter (opencode-ai 1.19.6, section 6.5)', () => {
   it('the plugin takes Hangar\'s hook variables out of the agent\'s environment when it loads: tools and nested agents never get the token', () => {
     const dir = mkdtempSync(path.join(root, 'env-'));
     assert.deepEqual(envAfterLoad(dir, 'plugin.mjs', opencodePluginSource(['/n'])), { left: [], child: [] });
+  });
+
+  it('only OpenCode\'s own startup gets the npm backoff: the plugin takes it out when it loads, and the agent\'s tools never see it', () => {
+    const dir = mkdtempSync(path.join(root, 'npm-'));
+    const sessionDir = mkdtempSync(path.join(root, 's-'));
+    const spec = opencodeAdapter({ platform: 'linux' }).buildLaunch({ install: { executable: '/usr/bin/opencode' }, sessionId: 's_x', cwd: root, sessionDir, notifyCommand: ['/n'], env: {} });
+    const names = Object.keys(NPM_BACKOFF);
+    for (const n of names) assert.equal(spec.env[n], NPM_BACKOFF[n as keyof typeof NPM_BACKOFF], 'OpenCode starts with it');
+    const plugin = readFileSync(path.join(sessionDir, OPENCODE_PLUGIN_FILE), 'utf8');
+    const probe = path.join(dir, 'probe.mjs');
+    writeFileSync(path.join(dir, 'plugin.mjs'), plugin);
+    writeFileSync(probe, `await import('./plugin.mjs');
+const { execFileSync } = await import('node:child_process');
+const names = ${JSON.stringify(names)};
+const child = JSON.parse(execFileSync(process.execPath, ['-e', 'console.log(JSON.stringify(' + JSON.stringify(names) + '.filter((k) => k in process.env)))'], { encoding: 'utf8' }));
+console.log(JSON.stringify({ left: names.filter((k) => k in process.env), child, kept: process.env.npm_config_registry }));
+`);
+    const out = JSON.parse(execFileSync(process.execPath, [probe], { env: { ...process.env, ...spec.env, npm_config_registry: 'https://r.example/' }, encoding: 'utf8' })) as { left: string[]; child: string[]; kept: string };
+    assert.deepEqual(out, { left: [], child: [], kept: 'https://r.example/' }, 'gone after load; the person\'s own npm settings stay');
+    // When the person set npm's retry settings, Hangar adds nothing and the plugin removes nothing.
+    const own = opencodeAdapter({ platform: 'linux' }).buildLaunch({ install: { executable: '/usr/bin/opencode' }, sessionId: 's_x', cwd: root, sessionDir, notifyCommand: ['/n'], env: { npm_config_fetch_retries: '5' } });
+    assert.equal(Object.keys(own.env).some((k) => k.startsWith('npm_')), false);
+    assert.match(readFileSync(path.join(sessionDir, OPENCODE_PLUGIN_FILE), 'utf8'), /for \(const name of \[\]\)/);
   });
 });

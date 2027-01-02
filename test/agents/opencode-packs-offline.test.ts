@@ -8,10 +8,11 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { opencodeAdapter } from '../../src/agents/opencode.ts';
 import { PackStore } from '../../src/packs/store.ts';
 import { fixturePack, writeFixture } from '../packs/fixture-packs.ts';
@@ -36,7 +37,21 @@ describe('OpenCode with packs, offline (real binary)', { skip: BIN === undefined
     const spec = opencodeAdapter().buildLaunch({ install: { executable: BIN! }, sessionId: 's_x', cwd: project, sessionDir, notifyCommand: [process.execPath, '-e', ''], env: base, packs: { folders: applied.folders, instructionsFile: applied.instructionsFile! } });
     // Offline: every proxy and the npm registry point at a closed port.
     const dead = 'http://127.0.0.1:9';
-    const env = { ...base, ...spec.env, HTTPS_PROXY: dead, HTTP_PROXY: dead, https_proxy: dead, http_proxy: dead, NO_PROXY: '', npm_config_registry: `${dead}/`, OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1' };
+    // A second plugin, loaded after Hangar's, records what OpenCode's process and a child it spawns (as a tool
+    // would) still have of the npm backoff Hangar set for the startup install.
+    const probeOut = path.join(root, 'probe.json');
+    const probe = path.join(root, 'probe-plugin.mjs');
+    writeFileSync(probe, `import { execFileSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+const names = ${JSON.stringify(Object.keys(spec.env).filter((k) => k.startsWith('npm_config_')))};
+// Inside OpenCode process.execPath is OpenCode itself, so the child is this test's node.
+export const Probe = async () => {
+  const child = JSON.parse(execFileSync(${JSON.stringify(process.execPath)}, ['-e', 'console.log(JSON.stringify(' + JSON.stringify(names) + '.filter((k) => k in process.env)))'], { encoding: 'utf8', env: process.env }));
+  writeFileSync(${JSON.stringify(probeOut)}, JSON.stringify({ names, left: names.filter((k) => k in process.env), child }));
+  return {};
+};
+`);
+    const env = { ...base, ...spec.env, OPENCODE_CONFIG_CONTENT: JSON.stringify({ plugin: [pathToFileURL(probe).href] }), HTTPS_PROXY: dead, HTTP_PROXY: dead, https_proxy: dead, http_proxy: dead, NO_PROXY: '', npm_config_registry: `${dead}/`, OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1' };
     const started = Date.now();
     const run = spawnSync(BIN!, ['debug', 'config', '--print-logs', '--log-level', 'WARN'], { cwd: project, env, encoding: 'utf8', timeout: 180_000 });
     assert.equal(run.status, 0, run.stderr);
@@ -49,5 +64,8 @@ describe('OpenCode with packs, offline (real binary)', { skip: BIN === undefined
     assert.ok(config.agent?.['crew-java-helper'] !== undefined, 'the packs\' agents loaded');
     assert.ok(config.instructions?.includes(applied.instructionsFile!), 'the instructions are in');
     assert.deepEqual(readdirSync(project), [], 'nothing in the project');
+    const seen = JSON.parse(readFileSync(probeOut, 'utf8')) as { names: string[]; left: string[]; child: string[] };
+    assert.equal(seen.names.length, 2, 'Hangar set the backoff for the startup install');
+    assert.deepEqual({ left: seen.left, child: seen.child }, { left: [], child: [] }, 'gone once plugins load: the agent\'s tools never get it');
   });
 });

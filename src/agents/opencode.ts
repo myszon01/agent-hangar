@@ -35,9 +35,16 @@ export const OPENCODE_CONFIG_FILE = 'opencode-config.json';
 export const OPENCODE_SESSION_PATTERN = /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/;
 const REQUEST_PATTERN = /^per_[0-9A-Za-z]{1,60}$/;
 
-/** The plugin OpenCode loads. Its only export is the plugin: OpenCode treats every export as one. */
-export function opencodePluginSource(notifyCommand: readonly string[]): string {
+/**
+ * The plugin OpenCode loads. Its only export is the plugin: OpenCode treats every export as one. `unsetOnLoad`
+ * names variables Hangar set only for OpenCode's own startup (opencodeOfflineNpm); the plugin takes them out of
+ * process.env when it loads, which is after those installs read them, so the agent's tools don't get them.
+ */
+export function opencodePluginSource(notifyCommand: readonly string[], unsetOnLoad: readonly string[] = []): string {
   return `${notifySender('opencode', notifyCommand)}
+// Set by Hangar only for OpenCode's own background install, which has read them by now (it finishes before
+// plugins load); taken out so the agent's tools and their npm keep the person's own settings.
+for (const name of ${JSON.stringify(unsetOnLoad)}) delete process.env[name];
 const children = new Set();
 let main;
 const costs = new Map();
@@ -185,8 +192,9 @@ export function opencodeAdapter(options: { platform?: NodeJS.Platform } = {}): A
         throw new LaunchRefusedError('OPENCODE_CONFIG and OPENCODE_CONFIG_CONTENT are both set, and Hangar would have to replace one to add its plugin; unset one of them');
       }
       refuseUnsafeBatch('opencode', 'OpenCode', input.install, args, platform);
+      const npmBackoff = opencodeOfflineNpm(env);
       const plugin = path.join(input.sessionDir, OPENCODE_PLUGIN_FILE);
-      writeFileSync(plugin, opencodePluginSource(input.notifyCommand), { mode: 0o600 });
+      writeFileSync(plugin, opencodePluginSource(input.notifyCommand, Object.keys(npmBackoff)), { mode: 0o600 });
       // $schema is included because OpenCode rewrites an OPENCODE_CONFIG file that lacks it.
       const config: Record<string, unknown> = { $schema: 'https://opencode.ai/config.json', plugin: [pathToFileURL(plugin).href] };
       // Packs (section 9): one folder that OPENCODE_CONFIG_DIR adds to the person's own config folders (at 1.19.6 it
@@ -204,7 +212,7 @@ export function opencodeAdapter(options: { platform?: NodeJS.Platform } = {}): A
         added = { OPENCODE_CONFIG: file };
       }
       if (packFolder !== undefined) added['OPENCODE_CONFIG_DIR'] = packFolder;
-      Object.assign(added, opencodeOfflineNpm(env));
+      Object.assign(added, npmBackoff);
       return { argv: [input.install.executable, ...(input.install.prefixArgs ?? []), ...args], env: added };
     },
     packs: (env) => (env['OPENCODE_CONFIG_DIR'] ? { none: OPENCODE_PACKS_REFUSED } : { layout: { target: 'opencode', oneFolder: true } }),
@@ -217,8 +225,10 @@ export function opencodeAdapter(options: { platform?: NodeJS.Platform } = {}): A
  * because Hangar's hook plugin is listed, it waits for those installs before loading plugins
  * (plugin/index.ts: `if (plugins.length) yield* config.waitForDependencies()`). Offline, npm's default retry backoff
  * (10 s, then up to 60 s) kept the TUI on its logo for about 72 s, packs or not (measured; section 9). A shorter
- * backoff keeps npm's retries and brings that to about 5 s. It also reaches npm run from the agent's shell; npm
- * retry settings the person set (any case, either prefix) are kept. RE-CHECK AT THE OpenCode 2 BUMP.
+ * backoff keeps npm's retries and brings that to about 5 s. Only OpenCode's own startup gets it: the plugin
+ * (opencodePluginSource) takes both variables out of process.env when it loads, after those installs have read
+ * them and before any tool runs, so npm run from the agent's shell keeps the person's settings. npm retry settings
+ * the person set (any case, either prefix) are kept and nothing is added. RE-CHECK AT THE OpenCode 2 BUMP.
  */
 export function opencodeOfflineNpm(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
   if (Object.keys(env).some((k) => /^npm_config_fetch[_-]retr/i.test(k))) return {};
