@@ -238,7 +238,8 @@ describe('pack store: development folders and applying to a session', () => {
     assert.ok(!existsSync(path.join(dir, 'agents', 'deployer.md')) && !existsSync(path.join(dir, 'commands', 'review.md')));
     assert.match(readFileSync(path.join(dir, 'skills', 'crew-java-conventions', 'SKILL.md'), 'utf8'), /^"name": "crew-java-conventions"$/m);
     const agent = readFileSync(path.join(dir, 'agents', 'crew-java-deployer.md'), 'utf8');
-    assert.ok(agent.includes(path.join(dir, 'skills', 'crew-java-conventions').replaceAll('\\', '/')) || agent.includes(path.join(dir, 'skills', 'crew-java-conventions')), agent);
+    // agentic-bundle joins the skill's path with "/" onto the folder, so on Windows the separators are mixed.
+    assert.match(agent, /packs[\\/]opencode[\\/]skills[\\/]crew-java-conventions[\\/]SKILL\.md`/);
     assert.doesNotMatch(agent, /"name":/, 'OpenCode names an agent by its file, which a name: would override');
     assert.ok(existsSync(path.join(dir, 'commands', 'crew-java-review.md')));
     const pi = store.apply(['crew-java'], { target: 'pi', oneFolder: false }, fresh());
