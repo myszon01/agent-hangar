@@ -1809,7 +1809,10 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
   (agentic-bundle's way of saying "only these tools") becomes an explicit `deny` for each of OpenCode's own tools
   the agent doesn't name (`bash`, `edit`, `write`, `patch`, `apply_patch`, `read`, `grep`, `glob`, `list`, `lsp`,
   `task`, `skill`, `question`, `todoread`, `todowrite`, `webfetch`, `websearch`, `codesearch`), since a `"*"` would
-  also deny the ones it names. MCP and plugin tools it doesn't name then follow the person's rules: a restriction
+  also deny the ones it names. Naming `edit` covers `write`, `patch` and `apply_patch`; `todoread` and `todowrite` go
+  together (agentic-bundle's `todo` is `todowrite` alone); and `skill` is left to the person's rules whenever the
+  pack ships skills or an agent names some, or its agents couldn't load their own (checked with 1.19.6:
+  crew-core's developer may load `crew-core-hangar-plan`, following OpenCode's default). MCP and plugin tools it doesn't name then follow the person's rules: a restriction
   lost, never a grant. So is `external_directory`, which the old `"*"` denied: a listed `read` of a file outside
   the project now follows the person's rule, whose default is `ask`. Hangar can't deny it, because a pack agent
   reads its skills from the session's pack folder, outside the project (the skill line agentic-bundle writes
@@ -1819,8 +1822,9 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
   `permission` from the agent's `tools` alone, so the restriction is lost, never turned into a grant (the
   pack-author notes in hangar-crew's README say so). Checked with OpenCode 1.19.6's `debug agent`: with the person's `read *.env: deny` and
   `bash: deny`, a pack agent listing `read` and `bash` is denied both on `.env` and `bash`; with no rules of theirs,
-  `.env` asks; unlisted tools are denied. A pack's OpenCode agent must be a `subagent` (`primary` or `all` is
-  refused; with no `mode` Hangar writes `subagent`, since OpenCode's default `all` would make it a primary agent),
+  `.env` asks; unlisted tools are denied. A pack's OpenCode agent must be a `subagent` (`primary` or `all`, plain or
+  as `{ opencode: … }`, refuses the pack when it loads, so its card says so, and an agent that sets `mode` gets a
+  card note that only OpenCode reads it; with no `mode` Hangar writes `subagent`, since OpenCode's default `all` would make it a primary agent),
   and **no pack agent may take a built-in agent's name**, by file or by `name:`, compared without case: OpenCode
   1.19.6's `build`, `plan`, `general`, `explore`, `compaction`, `title` and `summary` (a config agent of the same
   name is merged into the built-in one, so `agents/build.md` would replace the default agent), and Claude Code

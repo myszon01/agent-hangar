@@ -161,9 +161,11 @@ export class PackStore {
       names.commands.push(...source.commands.map((c) => c.name));
       if (layout.target !== 'pi') names.agents.push(...source.agents.map((a) => a.name));
       const entries = renderPack(source, layout.target, dir, (m) => this.#o.log?.(`pack ${name}: ${m}`));
+      // OpenCode's skill tool follows the person's rules for a pack that ships skills or an agent that names some.
+      const usesSkills = source.skills.length > 0 || source.agents.some((a) => a.meta['skills'] !== undefined);
       for (const rendered of entries) {
         // A pack may restrict tools, never pre-approve them (withoutGrants, section 9).
-        const entry: Entry = { ...rendered, content: withoutGrants(rendered, layout.target) };
+        const entry: Entry = { ...rendered, content: withoutGrants(rendered, layout.target, { usesSkills }) };
         const key = `${dir}\0${entry.path.toLowerCase()}`;
         if (written.has(key)) throw new PackRefusedError(`${name} writes ${entry.path}, which another chosen pack writes too`);
         written.add(key);
@@ -257,7 +259,7 @@ export class PackStore {
       requires: inspected.requires,
       skills: bundle.skills.map(item),
       commands: bundle.commands.map(item),
-      agents: bundle.agents.map(item),
+      agents: bundle.agents.map((a) => ({ ...item(a), ...(a.meta['mode'] !== undefined && { note: 'Its mode applies in OpenCode only (always subagent); Claude Code and pi ignore it.' }) })),
       executables: inspected.executables,
       contentHash: inspected.contentHash,
       source,

@@ -208,6 +208,15 @@ function kindOf(rel: string): DefinitionKind | undefined {
   return undefined;
 }
 
+/** Refuses, at load, a pack agent whose OpenCode mode (plain or `{ opencode: … }`, as agentic-bundle reads it) isn't subagent. */
+function refuseOpencodeMode(rel: string, data: Record<string, unknown>): void {
+  if (kindOf(rel) !== 'agent' || data.mode === undefined) return;
+  const mode = isObject(data.mode) ? (data.mode.opencode ?? data.mode.default) : data.mode;
+  if (mode !== undefined && mode !== 'subagent') {
+    throw new PackRefusedError(`${rel} is an OpenCode ${JSON.stringify(mode).slice(0, 20)} agent, which Hangar refuses: a pack's agents run only as subagents`);
+  }
+}
+
 /** Refuses a pack agent that would take a built-in agent's name. */
 function refuseBuiltinAgent(rel: string, data: Record<string, unknown>): void {
   if (kindOf(rel) !== 'agent') return;
@@ -328,6 +337,7 @@ export function markdownCode(files: readonly PackFile[]): PackExecutable[] {
     const { data } = parseDefinition(f.rel, text);
     refuseGrants(f.rel, data);
     refuseBuiltinAgent(f.rel, data);
+    refuseOpencodeMode(f.rel, data);
     const refs = unsafeFileRefs(text);
     if (refs.length > 0) throw new PackRefusedError(`${f.rel} has an @ reference that isn't a plain relative path (@${refs[0]}), which Hangar refuses`);
     if (hasInlineShell(text)) found.push({ path: f.rel, kind: 'inline-shell' });
@@ -351,7 +361,7 @@ export function refuseBundleGrants(bundle: { skills: { name: string; meta: Recor
  * a kept key or a dropped one. The frontmatter is then written by Hangar alone: `---` fences, LF, no byte order
  * mark, only keys and double-quoted strings it produced, and parsed once more to check it reads back the same.
  */
-export function withoutGrants(entry: { path: string; content: string | Buffer }, target: PackTarget): string | Buffer {
+export function withoutGrants(entry: { path: string; content: string | Buffer }, target: PackTarget, options: { usesSkills?: boolean } = {}): string | Buffer {
   const kind = kindOf(entry.path);
   if (kind === undefined) return entry.content;
   const raw = typeof entry.content === 'string' ? entry.content : entry.content.toString('utf8');
@@ -368,7 +378,7 @@ export function withoutGrants(entry: { path: string; content: string | Buffer },
   const clean: [string, string | string[] | Record<string, unknown>][] = [];
   for (const [key, value] of Object.entries(data)) {
     if (opencodeAgent && key === 'permission') {
-      const rules = denyOnly(entry.path, value);
+      const rules = denyOnly(entry.path, value, options.usesSkills === true);
       if (Object.keys(rules).length > 0) clean.push([key, rules]);
       continue;
     }
@@ -424,7 +434,7 @@ function readAction(rel: string, value: unknown): 'allow' | 'ask' | 'deny' {
  * `"*"` would also deny the tools it lists. MCP and plugin tools the agent doesn't list then follow the person's
  * rules: a restriction lost, never a grant.
  */
-function denyOnly(rel: string, value: unknown): Record<string, unknown> {
+function denyOnly(rel: string, value: unknown, usesSkills: boolean): Record<string, unknown> {
   const rules: Record<string, unknown> = isObject(value) ? value : { '*': value };
   const out: Record<string, unknown> = {};
   let denyRest = false;
@@ -445,6 +455,10 @@ function denyOnly(rel: string, value: unknown): Record<string, unknown> {
   if (denyRest) {
     const named = new Set(Object.keys(rules).map((t) => t.toLowerCase()));
     if (named.has('edit')) ['write', 'patch', 'apply_patch'].forEach((t) => named.add(t));
+    // agentic-bundle's `todo` is todowrite alone; OpenCode's two todo tools go together.
+    if (named.has('todoread') || named.has('todowrite')) ['todoread', 'todowrite'].forEach((t) => named.add(t));
+    // A pack whose agents use skills needs the skill tool, which then follows the person's rules like a listed tool.
+    if (usesSkills) named.add('skill');
     for (const tool of OPENCODE_TOOLS) if (!named.has(tool)) out[tool] = 'deny';
   }
   return out;

@@ -111,6 +111,8 @@ export function sanitizePackChoice(raw: unknown, maxPathChars: number): PackChoi
 export interface PackItem {
   name: string;
   description: string;
+  /** Something the card says about the item, e.g. that a setting applies to one agent only. */
+  note?: string;
 }
 
 /** A file in a pack that runs as code: a skill's script. Listed so the person sees what the agent may run. */

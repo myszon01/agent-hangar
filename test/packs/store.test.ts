@@ -225,15 +225,17 @@ describe('pack store: development folders and applying to a session', () => {
     writeFixture(path.join(dev2, 'crew-java'), fixturePack('crew-java', {
       extra: {
         'skills/conventions/SKILL.md': '---\nname: conventions\ndescription: c\n---\n\nRules.\n',
-        'agents/deployer.md': '---\nname: deployer\ndescription: Deploys.\ntools: [bash]\nskills: [conventions]\n---\n\nDeploy.\n',
+        'agents/deployer.md': '---\nname: deployer\ndescription: Deploys.\nmode: subagent\ntools: [bash]\nskills: [conventions]\n---\n\nDeploy.\n',
         'commands/review.md': '---\ndescription: Reviews.\n---\n\nReview.\n',
       },
     }));
     const store = new PackStore({ stateDir: fresh(), developmentPacks: dev2 });
     await store.load();
     assert.equal(store.views()[0]!.error, undefined);
+    assert.match(store.views()[0]!.agents.find((a) => a.name === 'deployer')!.note!, /OpenCode only.*Claude Code and pi ignore it/, 'the card says where mode counts');
     const oc = store.apply(['crew-java'], { target: 'opencode', oneFolder: true }, fresh());
     const dir = oc.folders[0]!;
+    assert.doesNotMatch(readFileSync(path.join(dir, 'agents', 'crew-java-deployer.md'), 'utf8'), /"skill":/, 'a pack with skills leaves the skill tool to the person\'s rules');
     assert.ok(oc.names.agents.includes('crew-java-deployer') && oc.names.commands.includes('crew-java-review') && oc.names.skills.includes('crew-java-conventions'), JSON.stringify(oc.names));
     assert.ok(!existsSync(path.join(dir, 'agents', 'deployer.md')) && !existsSync(path.join(dir, 'commands', 'review.md')));
     assert.match(readFileSync(path.join(dir, 'skills', 'crew-java-conventions', 'SKILL.md'), 'utf8'), /^"name": "crew-java-conventions"$/m);

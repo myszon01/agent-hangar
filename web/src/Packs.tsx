@@ -37,6 +37,7 @@ function Items({ title, items, pack, agents }: { title: string; items: PackView[
               </>
             )}
             {i.description !== '' && ` — ${i.description}`}
+            {i.note !== undefined && <span className="note"> {i.note}</span>}
           </dd>
         );
       })}

@@ -133,10 +133,25 @@ describe('a pack may restrict tools, never pre-approve them, and hides no hooks,
     assert.doesNotMatch(rewrite('agents/dev.md', md('description: x\npermission: allow'), 'opencode'), /permission/);
     assert.deepEqual(Object.keys(permission(rewrite('agents/dev.md', md('description: x\npermission: deny'), 'opencode'))), denyRest);
     assert.match(rewrite('agents/dev.md', md('description: x'), 'opencode'), /"mode": "subagent"/, 'no mode would make it a primary agent too');
+    // todoread and todowrite go together; the skill tool stays with the person's rules when the pack uses skills.
+    const todo = permission(rewrite('agents/dev.md', md('description: x\npermission:\n  "*": deny\n  todowrite: allow'), 'opencode'));
+    assert.equal(todo.todoread, undefined);
+    assert.equal(todo.todowrite, undefined);
+    assert.equal(todo.skill, 'deny');
+    const skills = permission(String(withoutGrants({ path: 'agents/dev.md', content: md('description: x\npermission:\n  "*": deny\n  read: allow') }, 'opencode', { usesSkills: true })));
+    assert.equal(skills.skill, undefined);
+    assert.equal(skills.bash, 'deny');
     for (const bad of ['permission:\n  bash: yes', 'permission:\n  bash:\n    git:\n      x: allow', 'permission: [allow]', 'mode: primary', 'mode: all']) {
       assert.throws(() => rewrite('agents/dev.md', md(`description: x\n${bad}`), 'opencode'), PackRefusedError, bad);
     }
     assert.throws(() => rewrite('agents/dev.md', md('permission:\n  bash: allow'), 'claude'), /isn't a string or a list of strings/, 'a map is only rebuilt for OpenCode agents');
+  });
+
+  it('refuses a pack agent that isn\'t an OpenCode subagent at load, plain or per target', () => {
+    for (const front of ['mode: primary', 'mode: all', 'mode:\n  opencode: primary', 'mode:\n  default: all']) {
+      refusesPack({ 'agents/a.md': md(`name: a\n${front}`) }, /OpenCode .* agent, which Hangar refuses/, front);
+    }
+    assert.doesNotThrow(() => inspectPack(files({ 'agents/a.md': md('name: a\nmode: subagent'), 'agents/b.md': md('name: b\nmode:\n  claude: whatever\n  opencode: subagent') }), { name: 'p' }, true));
   });
 
   it('refuses a pack agent named like a built-in agent of OpenCode or Claude Code, by file or by name', () => {
