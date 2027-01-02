@@ -20,7 +20,7 @@ import { Palette, ShortcutsDialog, type PaletteEntry } from './Palette.tsx';
 import { announce, type AnnounceState } from './announce.ts';
 import { usePending } from './pending.ts';
 import { PackPicker, packChoice } from './Packs.tsx';
-import type { PackView } from '../../src/protocol/packs.ts';
+import { forSessions, type PackView } from '../../src/protocol/packs.ts';
 import { SHORTCUTS, globalAction, shortcutKeys, shortcutsAllowedAt, type GlobalAction } from './shortcuts.ts';
 
 /** The rule the shortcuts follow, as the help dialog and try-it state it. */
@@ -475,7 +475,7 @@ export function App() {
       focusLater('.sidebar [data-session][aria-current="true"], .sidebar button');
     } },
     // Each pack: a new session with it chosen (a pack that can't be used says why, and opens the launcher too).
-    ...palettePacks.map((p) => ({
+    ...palettePacks.filter(forSessions).map((p) => ({
       id: `pack:${p.name}`,
       label: `New session with pack ${p.name} ${p.version}`,
       hint: p.error !== undefined ? "can't be used" : p.source.kind === 'development' ? 'development, not verified' : p.verified ? 'verified' : '',

@@ -120,7 +120,7 @@ export interface PackExecutable {
   /** Path inside the pack, e.g. `skills/hangar-plan/scripts/plan.mjs`. */
   path: string;
   /** A script in a skill, or a skill or command whose text runs shell before the prompt (`` !`…` ``, ```` ```! ````). */
-  kind: 'skill-script' | 'inline-shell';
+  kind: 'skill-script' | 'inline-shell' | 'usage-provider';
 }
 
 export interface PackView {
@@ -138,6 +138,8 @@ export interface PackView {
   source: PackSourceRef;
   /** The tarball matched the integrity pinned in Hangar's source. Always false for a development folder. */
   verified: boolean;
+  /** Usage providers it declares (usage-provider/1, section 6.13): Hangar runs one only once the person turns it on. */
+  usageProviders: { id: string; label: string; script: string; args: string[]; intervalSeconds: number; env: string[] }[];
   /** Set when the pack can't be used; the dashboard shows it on the pack's card, and the launcher won't offer it. */
   error?: string;
   /** Why the last launch or resume with this pack was refused (e.g. its names clash with the person's OpenCode config); cleared by one that works. */
@@ -156,6 +158,11 @@ export function namespacedName(pack: string, name: string): string {
   // crew-typescript's typescript-tester is crew-typescript-tester, not crew-typescript-typescript-tester.
   const last = prefix.slice(prefix.lastIndexOf('-') + 1);
   return lower.startsWith(`${last}-`) && lower.length > last.length + 1 ? `${prefix}-${name.slice(last.length + 1)}` : `${prefix}-${name}`;
+}
+
+/** Whether a session can take the pack: one that only adds usage providers (section 6.13) isn't offered in the launcher. */
+export function forSessions(pack: Pick<PackView, 'skills' | 'commands' | 'agents' | 'usageProviders'>): boolean {
+  return pack.skills.length + pack.commands.length + pack.agents.length > 0 || pack.usageProviders.length === 0;
 }
 
 /** Whether `target` gets namespaced names (namespacedName). */

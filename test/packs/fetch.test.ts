@@ -20,7 +20,7 @@ describe('npm pack for a pinned pack', { skip: process.platform === 'win32' }, (
 const fs = require('node:fs'), path = require('node:path');
 const args = process.argv.slice(2);
 const into = args[args.indexOf('--pack-destination') + 1];
-const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /registry/i.test(k)));
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /registry|^node_|^npm_config_|^x_/i.test(k)));
 fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({ cwd: process.cwd(), args, env }));
 fs.writeFileSync(path.join(into, 'myszon01-crew-core-0.1.0.tgz'), 'tarball');
 process.stderr.write('npm notice '.repeat(Number(process.env.NOTICE_REPEAT || 0)));
@@ -29,13 +29,14 @@ if (process.env.SECOND_TGZ) fs.writeFileSync(path.join(into, 'other.tgz'), 'x');
 `);
     chmodSync(npm, 0o755);
     const into = mkdtempSync(path.join(root, 'into-'));
-    const fetcher = npmPackFetcher({ env: { PATH: bin, NOTICE_REPEAT: '100000', npm_config_registry: 'https://evil.example/', 'npm_config_@myszon01:registry': 'https://evil.example/', AGENT_HANGAR_HOME: '/nope' }, platform: 'linux' });
+    const fetcher = npmPackFetcher({ env: { PATH: bin, NOTICE_REPEAT: '100000', npm_config_registry: 'https://evil.example/', 'npm_config_@myszon01:registry': 'https://evil.example/', AGENT_HANGAR_HOME: '/nope', NODE_OPTIONS: '--require=/tmp/x.js', NODE_PATH: '/x', node_options: '--require=/y', npm_config_userconfig: '/x/.npmrc', NPM_CONFIG_GLOBALCONFIG: '/x', NODE_EXTRA_CA_CERTS: '/ca.pem', X_KEPT: '1' }, platform: 'linux' });
     const bytes = await fetcher({ package: '@myszon01/crew-core', version: '0.1.0', integrity: null, firstParty: true }, into);
     assert.equal(bytes.toString(), 'tarball');
     const seen = JSON.parse(readFileSync(record, 'utf8')) as { cwd: string; args: string[]; env: Record<string, string> };
     assert.equal(realpathSync(seen.cwd), realpathSync(into));
     assert.deepEqual(seen.args, ['pack', '@myszon01/crew-core@0.1.0', '--ignore-scripts', `--registry=${PACK_REGISTRY}`, `--@myszon01:registry=${PACK_REGISTRY}`, '--pack-destination', into]);
-    assert.deepEqual(seen.env, {}, 'no registry from the environment');
+    // No registry, no NODE_* that loads code, and no npm_config_* but Hangar's own; a CA bundle and the rest stay.
+    assert.deepEqual(seen.env, { NODE_EXTRA_CA_CERTS: '/ca.pem', X_KEPT: '1', npm_config_ignore_scripts: 'true', npm_config_fund: 'false', npm_config_audit: 'false', npm_config_update_notifier: 'false' });
   });
 
   it('takes the one tarball npm wrote, whatever it prints, and refuses anything else in the folder', async () => {

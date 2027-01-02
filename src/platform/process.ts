@@ -90,47 +90,90 @@ export function killTree(pid: number | undefined): void {
   }
 }
 
+/** How a bounded run ended (runBoundedDetailed). */
+export type BoundedResult =
+  | { kind: 'ok'; stdout: string }
+  | { kind: 'failed'; code: number | null }
+  | { kind: 'timeout' }
+  | { kind: 'too-big' }
+  | { kind: 'not-started' }
+  | { kind: 'aborted' };
+
 /**
  * Runs a short command off the event loop, as an argument array: its own process group (its tree on Windows), its
  * stdout kept up to `maxBytes`, and the whole group ended at `timeoutMs` or once that much output arrived. Resolves
  * to its stdout, or undefined if it failed, timed out or could not start; never rejects.
  */
-export function runBounded(file: string, args: readonly string[], options: { env: NodeJS.ProcessEnv; cwd?: string; timeoutMs: number; maxBytes: number }): Promise<string | undefined> {
+export async function runBounded(file: string, args: readonly string[], options: { env: NodeJS.ProcessEnv; cwd?: string; timeoutMs: number; maxBytes: number }): Promise<string | undefined> {
+  const result = await runBoundedDetailed(file, args, { ...options, overflow: 'truncate' });
+  return result.kind === 'ok' ? result.stdout : undefined;
+}
+
+/**
+ * runBounded, saying how it ended, with optional text on stdin (then closed) and an AbortSignal that ends the
+ * group at once. With `overflow: 'refuse'`, output past `maxBytes` ends the group and is `too-big`; with
+ * `'truncate'` the first `maxBytes` are the answer. Never rejects.
+ */
+export function runBoundedDetailed(
+  file: string,
+  args: readonly string[],
+  options: { env: NodeJS.ProcessEnv; cwd?: string; timeoutMs: number; maxBytes: number; input?: string; signal?: AbortSignal; overflow?: 'truncate' | 'refuse' },
+): Promise<BoundedResult> {
   return new Promise((resolve) => {
+    if (options.signal?.aborted === true) return resolve({ kind: 'aborted' });
     let out = '';
     let bytes = 0;
     let settled = false;
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(file, [...args], { env: options.env, ...(options.cwd !== undefined && { cwd: options.cwd }), stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32', windowsHide: true });
+      child = spawn(file, [...args], { env: options.env, ...(options.cwd !== undefined && { cwd: options.cwd }), stdio: [options.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32', windowsHide: true });
     } catch {
-      return resolve(undefined);
+      return resolve({ kind: 'not-started' });
     }
-    const finish = (value: string | undefined) => {
+    const onAbort = () => {
+      killTree(child.pid);
+      finish({ kind: 'aborted' });
+    };
+    const finish = (value: BoundedResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+      // A grandchild that left the group (setsid) can hold the pipes open past the kill: close our ends, so no
+      // descriptor outlives the run.
+      child.stdout?.destroy();
+      child.stdin?.destroy();
       resolve(value);
     };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       killTree(child.pid);
-      finish(undefined);
+      finish({ kind: 'timeout' });
     }, options.timeoutMs);
+    if (options.input !== undefined) {
+      child.stdin!.on('error', () => {});
+      child.stdin!.end(options.input);
+    }
     child.stdout!.on('data', (chunk: Buffer) => {
-      if (bytes >= options.maxBytes) return;
+      if (settled) return;
+      if (bytes + chunk.length > options.maxBytes && options.overflow === 'refuse') {
+        killTree(child.pid);
+        finish({ kind: 'too-big' });
+        return;
+      }
       const part = chunk.subarray(0, options.maxBytes - bytes);
       bytes += part.length;
       out += part.toString('utf8');
-      if (bytes >= options.maxBytes) {
+      if (bytes >= options.maxBytes && options.overflow !== 'refuse') {
         killTree(child.pid);
-        finish(out);
+        finish({ kind: 'ok', stdout: out });
       }
     });
-    child.once('error', () => finish(undefined));
+    child.once('error', () => finish({ kind: 'not-started' }));
     child.once('close', (code) => {
       // A grandchild may outlive the command: end the group either way.
       killTree(child.pid);
-      finish(code === 0 ? out : undefined);
+      finish(code === 0 ? { kind: 'ok', stdout: out } : { kind: 'failed', code });
     });
   });
 }

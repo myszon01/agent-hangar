@@ -1270,6 +1270,12 @@ describe('dashboard (browser)', () => {
     // Markup in a pack's text stays text.
     writeFixture(path.join(dev, 'crew-html'), fixturePack('crew-html', { manifest: { description: '<img src=x onerror="window.__packXss=1">' } }));
     writeFixture(path.join(dev, 'crew-bad'), fixturePack('crew-bad', { extra: { 'hooks/hooks.json': '{}' } }));
+    // A pack that only adds a usage provider (usage-provider/1): not offered in the launcher, turned on in Account usage.
+    writeFixture(path.join(dev, 'crew-usage-fake'), fixturePack('crew-usage-fake', {
+      bare: true,
+      manifest: { hangar: { requires: [], usageProviders: [{ id: 'fake', label: 'Fake proxy', command: ['usage/fake.mjs'], env: ['FAKE_PROXY_URL'] }] } },
+      extra: { 'usage/fake.mjs': "process.stdout.write(JSON.stringify({ protocol: 'usage-provider/1', note: 'Key from FAKE_KEY (less safe) \u202e<b>x</b>', accounts: [{ id: 'team-a', label: 'key team-a', spend: { usd: 12.5, budgetUsd: 50, resetsAt: Math.round(Date.now() / 1000) + 3600 }, limits: { rpm: 60 } }] }));\n" },
+    }));
     mkdirSync(dir.config, { recursive: true });
     writeFileSync(path.join(dir.config, 'settings.json'), JSON.stringify({ developmentPacks: dev, runUnverifiedDevelopmentScripts: true }));
     const fake = fakeAdapters();
@@ -1279,6 +1285,12 @@ describe('dashboard (browser)', () => {
       const page = await context.newPage();
       const { errors } = await watch(page);
       await page.goto((await openDashboard(dir, (await findCoordinator(dir))!, { print: true })).codeUrl!);
+      // The packs load when the coordinator starts: Account usage lists the provider before New session is opened.
+      {
+        const panel = page.locator('.usage-panel');
+        if ((await panel.getByRole('button', { name: /Account usage/ }).getAttribute('aria-expanded')) !== 'true') await panel.getByRole('button', { name: /Account usage/ }).click();
+        await panel.getByRole('checkbox', { name: 'Fake proxy (from crew-usage-fake, third-party)' }).waitFor();
+      }
       await page.getByRole('button', { name: 'New session' }).click();
       const packs = page.getByRole('group', { name: 'Packs (optional)' });
       await packs.getByRole('checkbox', { name: /crew-core 0\.1\.0/ }).waitFor();
@@ -1327,6 +1339,25 @@ describe('dashboard (browser)', () => {
       assert.ok(await packs.getByRole('checkbox', { name: /crew-java/ }).isChecked());
       assert.ok(await packs.getByRole('checkbox', { name: /crew-core/ }).isChecked());
       await page.getByRole('button', { name: 'Cancel' }).click();
+      assert.equal(await page.getByRole('option', { name: /crew-usage-fake/ }).count(), 0);
+
+      // The provider-only pack: in Account usage, off until turned on, then its card, labelled third-party.
+      const usagePanel = page.locator('.usage-panel');
+      if ((await usagePanel.getByRole('button', { name: /Account usage/ }).getAttribute('aria-expanded')) !== 'true') await usagePanel.getByRole('button', { name: /Account usage/ }).click();
+      const toggle = usagePanel.getByRole('checkbox', { name: 'Fake proxy (from crew-usage-fake, third-party)' });
+      await toggle.waitFor();
+      assert.equal(await toggle.isChecked(), false, 'never on by itself');
+      await usagePanel.getByText(/Third-party code: Hangar runs its script usage\/fake\.mjs every 60 s once you turn it on\. It gets your PATH, home, locale and proxy settings and FAKE_PROXY_URL, none of your other environment/).waitFor();
+      await toggle.check();
+      const card = usagePanel.getByRole('region', { name: 'Fake proxy: key team-a usage' });
+      await card.getByText('Reported by crew-usage-fake, third-party').waitFor();
+      await card.getByText('25%').waitFor();
+      await card.getByText('Rate limits: 60 requests/min.').waitFor();
+      // Its text is text: markup shown as typed, the bidi override gone.
+      await card.getByText('From the extension: Key from FAKE_KEY (less safe) <b>x</b>', { exact: false }).waitFor();
+      assert.equal(await card.locator('b').count(), 0);
+      await toggle.uncheck();
+      await card.waitFor({ state: 'detached' });
       assert.deepEqual(errors, []);
     } finally {
       await context.close();

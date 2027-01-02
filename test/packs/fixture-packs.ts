@@ -8,7 +8,7 @@ import { gzipSync } from 'node:zlib';
 
 export type FixtureFiles = Record<string, string | { content: string; mode: number }>;
 
-export function fixturePack(name: string, options: { requires?: string[]; scripts?: boolean; version?: string; extra?: FixtureFiles; manifest?: Record<string, unknown> } = {}): FixtureFiles {
+export function fixturePack(name: string, options: { requires?: string[]; scripts?: boolean; version?: string; extra?: FixtureFiles; manifest?: Record<string, unknown>; bare?: boolean } = {}): FixtureFiles {
   const files: FixtureFiles = {
     'bundle.json': JSON.stringify({
       name,
@@ -25,6 +25,8 @@ export function fixturePack(name: string, options: { requires?: string[]; script
     [`commands/${name}-go.md`]: `---\ndescription: Runs ${name}.\n---\n\nGo.\n`,
     'mcp.json': '{"servers":{}}\n',
   };
+  // A pack with only its manifest and instructions (say, one that only adds a usage provider).
+  if (options.bare === true) for (const key of Object.keys(files)) if (key.startsWith('skills/') || key.startsWith('agents/') || key.startsWith('commands/') || key === 'mcp.json') delete files[key];
   if (options.scripts === true) files[`skills/${name}-skill/scripts/run.mjs`] = { content: 'console.log("hi");\n', mode: 0o755 };
   return { ...files, ...options.extra };
 }

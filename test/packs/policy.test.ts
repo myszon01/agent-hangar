@@ -26,6 +26,16 @@ describe('pack policy', () => {
     refused(() => inspectPack(asFiles(fixturePack('crew-x', { extra: { 'skills/crew-x-skill/tool.py': 'print(1)' } })), { name: 'crew-x' }, false), /scripts/);
     // Outside a skill, code is refused even for a first-party pack.
     refused(() => inspectPack(asFiles(fixturePack('crew-x', { extra: { 'bin/run.sh': { content: 'echo', mode: 0o755 } } })), { name: 'crew-x' }, true), /outside a skill/);
+    // A usage provider's script (usage-provider/1) is code too: allowed as declared, where code is.
+    const provider = { manifest: { hangar: { requires: [], usageProviders: [{ id: 'u', label: 'U', command: ['usage/u.mjs'] }] } }, extra: { 'usage/u.mjs': 'console.log(1)', 'usage/lib.mjs': 'export {}' } };
+    refused(() => inspectPack(asFiles(fixturePack('crew-x', provider)), { name: 'crew-x' }, true), /usage\/lib\.mjs.*no usage provider/);
+    const ok = inspectPack(asFiles(fixturePack('crew-x', { ...provider, extra: { 'usage/u.mjs': 'console.log(1)' } })), { name: 'crew-x' }, true);
+    assert.deepEqual(ok.executables.filter((e) => e.kind === 'usage-provider').map((e) => e.path), ['usage/u.mjs']);
+    assert.deepEqual(ok.usageProviders.map((p) => p.id), ['u']);
+    refused(() => inspectPack(asFiles(fixturePack('crew-x', { ...provider, extra: { 'usage/u.mjs': 'console.log(1)' } })), { name: 'crew-x' }, false), /script/);
+    refused(() => inspectPack(asFiles(fixturePack('crew-x', { manifest: provider.manifest })), { name: 'crew-x' }, true), /usage\/u\.mjs isn't in the pack/);
+    refused(() => inspectPack(asFiles(fixturePack('crew-x', { manifest: { hangar: { usageProviders: [{ id: 'u', label: 'U', command: ['/bin/sh'] }] } } })), { name: 'crew-x' }, true), /must start with a script under usage/);
+    refused(() => inspectPack(asFiles(fixturePack('crew-x', { extra: { 'usage/notes.txt': 'x' } })), { name: 'crew-x' }, true), /under usage\//);
   });
 
   it('refuses hooks in any form', () => {
@@ -83,7 +93,7 @@ describe('rendered entries, per agent', () => {
 describe('pack pins', () => {
   it('pins every first-party pack, at an exact version, under its own npm name', () => {
     // hangar-crew's packs/ (crew-core, and the language packs that require it).
-    assert.deepEqual(Object.keys(PACK_PINS).sort(), ['crew-core', 'crew-java', 'crew-terraform', 'crew-typescript']);
+    assert.deepEqual(Object.keys(PACK_PINS).sort(), ['crew-core', 'crew-java', 'crew-terraform', 'crew-typescript', 'crew-usage-litellm']);
     for (const [name, pin] of Object.entries(PACK_PINS)) {
       assert.equal(pin.package, `@myszon01/${name}`);
       assert.match(pin.version, PACK_VERSION);

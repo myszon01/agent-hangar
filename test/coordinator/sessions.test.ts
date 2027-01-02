@@ -2134,7 +2134,20 @@ describe('account usage (section 6.13)', () => {
       await h.close();
       h = await harness(paths);
       const after = await usage();
-      assert.deepEqual(after.prefs, { warnPercent: 80, codexPlanLimits: true });
+      assert.deepEqual(after.prefs, { warnPercent: 80, codexPlanLimits: true, providers: [] });
+      // Usage providers (usage-provider/1): only <pack>/<id> keys; one whose pack isn't loaded is listed, to turn off.
+      assert.equal((await h.api('PATCH', '/api/usage/prefs', { providers: ['../x'] })).status, 400);
+      // Turning one on is a state change: the credential and the dashboard's own Origin, as every other.
+      const port = h.coordinator.port;
+      const body = JSON.stringify({ providers: ['crew-gone/x'] });
+      assert.equal((await raw(port, { method: 'PATCH', path: '/api/usage/prefs', headers: { 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${port}` }, body })).status, 401);
+      assert.equal((await h.api('PATCH', '/api/usage/prefs', { providers: ['crew-gone/x'] }, { Origin: 'http://evil.example' })).status, 403);
+      assert.deepEqual(h.coordinator.usage.prefs.providers, [], 'neither turned it on');
+      const on = await h.api('PATCH', '/api/usage/prefs', { providers: ['crew-gone/x'] });
+      assert.equal(on.status, 200);
+      const gone = (on.body['providers'] as { key: string; enabled: boolean; unavailable?: string }[]).find((p) => p.key === 'crew-gone/x')!;
+      assert.ok(gone.enabled && /isn't loaded/.test(gone.unavailable ?? ''));
+      assert.equal((await h.api('PATCH', '/api/usage/prefs', { providers: [] })).status, 200);
       assert.deepEqual(after.cards[0]!.windows.map((w) => [w.key, w.usedPercent]), [['five_hour', 95]]);
     } finally {
       await h.close();

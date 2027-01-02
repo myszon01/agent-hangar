@@ -11,6 +11,7 @@
  */
 import { createHash } from 'node:crypto';
 import { PACK_LIMITS, PACK_NAME, PACK_VERSION, type PackExecutable, type PackTarget } from '../protocol/packs.ts';
+import { parseUsageProviderDecls, type UsageProviderDecl } from '../protocol/usage-provider.ts';
 import { parseFrontmatter } from './bundle-adapter.ts';
 import { PackRefusedError, type PackFile } from './tarball.ts';
 
@@ -19,6 +20,8 @@ export interface InspectedPack {
   version: string;
   requires: string[];
   executables: PackExecutable[];
+  /** Usage providers it declares (usage-provider/1, section 6.13); their scripts are in `executables`. */
+  usageProviders: UsageProviderDecl[];
   contentHash: string;
 }
 
@@ -94,6 +97,14 @@ export function inspectPack(files: readonly PackFile[], expected: { name: string
     throw new PackRefusedError('its bundle.json "hangar.requires" is not a list of pack names');
   }
   if (requires.includes(name)) throw new PackRefusedError('it requires itself');
+  let usageProviders: UsageProviderDecl[];
+  try {
+    usageProviders = parseUsageProviderDecls(hangar.usageProviders);
+  } catch (error) {
+    throw new PackRefusedError(`its bundle.json ${error instanceof Error ? error.message : 'has bad usage providers'}`);
+  }
+  const providerScripts = new Set(usageProviders.map((p) => p.script));
+  for (const script of providerScripts) if (!byPath.has(script)) throw new PackRefusedError(`its usage provider's script ${script} isn't in the pack`);
 
   // Hooks, in any form agentic-bundle or an agent would read.
   if (manifest['hooks'] !== undefined) throw new PackRefusedError('its bundle.json declares hooks, which Hangar refuses');
@@ -109,10 +120,13 @@ export function inspectPack(files: readonly PackFile[], expected: { name: string
   }
 
   const executables: PackExecutable[] = files
-    .filter((f) => /^skills\/[^/]+\/scripts\//.test(f.rel) || f.executable || SCRIPT_EXTENSIONS.test(f.rel))
-    .map((f) => ({ path: f.rel, kind: 'skill-script' as const }))
+    .filter((f) => /^skills\/[^/]+\/scripts\//.test(f.rel) || f.executable || SCRIPT_EXTENSIONS.test(f.rel) || f.rel.startsWith('usage/'))
+    .map((f) => ({ path: f.rel, kind: providerScripts.has(f.rel) ? ('usage-provider' as const) : ('skill-script' as const) }))
     .sort((a, b) => (a.path < b.path ? -1 : 1));
   for (const e of executables) {
+    // A usage provider's script is the one other place code may be, and only as declared (usage-provider/1).
+    if (e.kind === 'usage-provider') continue;
+    if (e.path.startsWith('usage/')) throw new PackRefusedError(`it has a file under usage/ (${e.path}) that no usage provider in its bundle.json runs`);
     if (!e.path.startsWith('skills/')) throw new PackRefusedError(`it has code outside a skill (${e.path})`);
   }
   // Shell in a skill's or command's text is code too, listed and allowed where scripts are.
@@ -123,7 +137,7 @@ export function inspectPack(files: readonly PackFile[], expected: { name: string
     const more = executables.length > 12 ? ` and ${executables.length - 12} more` : '';
     throw new PackRefusedError(`it has ${executables.length === 1 ? 'a script' : `${executables.length} scripts`} (${shown}${more}): ${noCodeReason}`);
   }
-  return { name, version, requires, executables, contentHash: packContentHash(files) };
+  return { name, version, requires, executables, usageProviders, contentHash: packContentHash(files) };
 }
 
 /**
