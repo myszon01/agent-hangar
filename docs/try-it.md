@@ -1,10 +1,9 @@
 # Try Agent Hangar on your own machine
 
-This checklist is for trying the **step 7a** build: the dashboard with **Claude Code, Codex, OpenCode and pi**,
-their terminals, and the attention inbox. Section 4 walks through Claude Code; section 4b does the same for the
-other three; section 4c runs all four with stand-ins, without installing any agent. The command palette,
-settings and `doctor` come in later steps. Anything below that doesn't work yet
-says so.
+This checklist is for trying the **v0.1** build: the dashboard with **Claude Code, Codex, OpenCode and pi**,
+their terminals, the attention inbox, packs, account usage, and the `doctor` and `status` commands. Section 4
+walks through Claude Code; section 4b does the same for the other three; section 4c runs all four with
+stand-ins, without installing any agent. Anything below that doesn't work yet says so.
 
 Each section says what you should see, and what to do if you don't.
 
@@ -60,12 +59,27 @@ npm install -g ./agent-hangar-0.0.0.tgz
 
 (On Windows: `npm install -g .\agent-hangar-0.0.0.tgz`.)
 
+To run it once without installing, give `npx` the tarball as a package: `npx --yes
+--package=./agent-hangar-0.0.0.tgz agent-hangar doctor` (or `--package=file:/full/path/agent-hangar-0.0.0.tgz`).
+Passing the tarball's path as the command itself (`npx /full/path/agent-hangar-0.0.0.tgz`) fails with
+"Permission denied".
+
+**Node.js older than 24**: npm only *warns* about package.json's `engines` and installs anyway. Every
+`agent-hangar` command (except `--help` and `--version`) then stops at once with "Agent Hangar needs Node.js 24
+or newer; this is v…", exit code 1.
+
 **A warning you can ignore**: newer npm versions may say that the install scripts of
 `@homebridge/node-pty-prebuilt-multiarch` (the terminal library) were skipped. That's fine: Hangar uses the prebuilt binaries that ship in the package, and
 needs no install script.
 
-**Not supported yet**: installing straight from a git URL (`npm install -g git+https://…`). It fails partway and can
-leave a broken `agent-hangar` link behind (remove it with `npm uninstall -g agent-hangar`). Use A or B.
+**Not a supported route**: installing straight from a git URL (`npm install -g git+https://…`). npm fails with
+"git dep preparation failed" and leaves a broken `agent-hangar` link behind. Clean up with:
+
+```
+npm uninstall -g agent-hangar
+```
+
+and check that `agent-hangar --version` now says the command isn't found. Then use A or B.
 
 **Check it worked**:
 
@@ -75,6 +89,18 @@ agent-hangar --version
 
 You should see `0.0.0`. If the command isn't found, close and reopen your terminal. With option A, run
 `npm link` again from the `agent-hangar` folder.
+
+Then check your machine:
+
+```
+agent-hangar doctor
+```
+
+Each line starts with `ok`, `warn` or `FAIL`, with what to do under each warn or FAIL. Each supported agent you
+haven't installed is a `warn`, as long as at least one is installed; with **none** of them installed, `doctor`
+adds "Agents: FAIL" and exits with 1, because Hangar has nothing to launch. "Packs: not released in this build"
+is a `warn`. A `FAIL` needs fixing before you go on (for example no agent at all, a file where a Hangar folder
+should be, or a terminal module that doesn't load). `doctor` changes nothing and goes to no network.
 
 ## 3. Make a throwaway folder
 
@@ -476,7 +502,8 @@ files in the trial folder are the ones the agent made.
 **To uninstall**:
 
 1. In the dashboard, stop every session. Then run `agent-hangar stop`.
-2. A background **session host** process may still be running (it is what keeps sessions alive). End it from
+2. A background **session host** process may still be running (it is what keeps sessions alive):
+   `agent-hangar status` says "A session host is still running" when it is. End it from
    Activity Monitor or Task Manager (a **node** process), or on macOS or Linux:
 
    ```sh
@@ -488,19 +515,23 @@ files in the trial folder are the ones the agent made.
    end it with `kill <pid>`, using the number it printed. (A `stop --all` command comes later.)
 3. Remove the command: `npm unlink -g agent-hangar` (option A) or `npm uninstall -g agent-hangar` (option B).
 4. Delete the folders in the table above, the trial folder, and the cloned `agent-hangar` folder (option A).
+5. Optional: npm keeps a copy of what it downloaded in its cache (`~/.npm/_cacache`, or
+   `%LocalAppData%\npm-cache` on Windows). `npm cache clean --force` empties it; it's shared with everything else
+   you install with npm, and nothing in it runs.
 
 ## 6. Reporting a problem
 
 Please include:
 
 - what you did, what you expected, and what you saw;
-- `agent-hangar --version`, your OS and version, `node --version`, and the agent's `--version`;
+- the output of `agent-hangar doctor` (it has your home folder as `~`, and no file contents or environment
+  values; still have a look before you paste it);
 - the coordinator's output from the terminal where you ran `agent-hangar start`;
 - the session host log: `logs/host-v1.log` in the state folder (table above).
 
 **Before you send logs, read them** and replace your username, home folder, machine name and any project paths
-with placeholders. Logs never contain tokens, but they can contain paths. (`agent-hangar doctor`, which will
-collect this for you, comes in step 10.)
+with placeholders. Logs never contain tokens, but they can contain paths. `agent-hangar doctor`'s output already
+has them replaced.
 
 ## 7. Known gaps in this build
 
@@ -532,7 +563,7 @@ collect this for you, comes in step 10.)
   screen.
 - Packs: this build has no published pack to pin, so packs work only from a local folder (section 4d), labelled
   not verified. Codex sessions take no packs.
-- Every command has `--help`. `agent-hangar status` and `doctor` aren't in this build (step 10).
+- Every command has `--help`. `agent-hangar status` shows no session counts; the dashboard has them.
 - On Windows, Claude Code's hooks have been tested only with recorded payloads, not with a live login. If the
   session shows **Status unknown: no Hangar hooks heard from this agent** on Windows, that is the likely cause; please report it. Paths containing `$` or a
   backtick are refused for now.

@@ -46,7 +46,7 @@ export function processIdentity(pid: number, platform: NodeJS.Platform = process
       return fields[19] !== undefined && /^\d+$/.test(fields[19]) ? `linux:${fields[19]}` : undefined;
     }
     if (platform === 'win32') return undefined;
-    const started = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
     return started === '' ? undefined : `ps:${started}`;
   } catch {
     return undefined;
@@ -80,7 +80,7 @@ function processIsZombie(pid: number, platform: NodeJS.Platform = process.platfo
   try {
     if (platform === 'linux') return statSaysExited(readFileSync(`/proc/${pid}/stat`, 'utf8'));
     if (platform === 'win32') return false;
-    const state = execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const state = execFileSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
     return state.startsWith('Z');
   } catch {
     return false;

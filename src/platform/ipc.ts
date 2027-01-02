@@ -72,6 +72,21 @@ export function socketDirectory(paths: HangarPaths, platform: NodeJS.Platform = 
   return fresh;
 }
 
+/**
+ * The host's endpoint as hostEndpoint would name it, but only when that needs nothing created (doctor, status):
+ * undefined when no host can have been started here yet. Reads only; makes no folder and writes no record.
+ */
+export function existingHostEndpoint(paths: HangarPaths, major = 1, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (platform === 'win32') {
+    const id = readSmallFile(path.join(paths.state, 'pipe-id'));
+    return id !== undefined && /^[0-9a-f]{32}$/.test(id) ? `\\\\.\\pipe\\agent-hangar-${id}-host-v${major}` : undefined;
+  }
+  const name = `host-v${major}.sock`;
+  if (Buffer.byteLength(path.join(paths.runtime, 'host-v1.sock')) <= MAX_SOCKET_PATH_BYTES) return path.join(paths.runtime, name);
+  const recorded = readSmallFile(path.join(paths.state, 'run-dir'));
+  return recorded !== undefined && path.isAbsolute(recorded) ? path.join(recorded, name) : undefined;
+}
+
 /** The host's endpoint for a protocol major version: a socket path on Unix, a pipe name on Windows. */
 export function hostEndpoint(paths: HangarPaths, major = 1, platform: NodeJS.Platform = process.platform): string {
   if (platform === 'win32') {

@@ -76,7 +76,8 @@ export function statusLineShell(command: string, env: NodeJS.ProcessEnv, platfor
   return bash !== undefined ? [bash, '-c', command] : ['powershell.exe', '-NoProfile', '-Command', command];
 }
 
-function gitBash(env: NodeJS.ProcessEnv): string | undefined {
+/** Git Bash, as Claude Code finds it on Windows: CLAUDE_CODE_GIT_BASH_PATH, else next to git.exe on PATH. */
+export function gitBash(env: NodeJS.ProcessEnv): string | undefined {
   const configured = env['CLAUDE_CODE_GIT_BASH_PATH'];
   if (configured !== undefined && path.win32.isAbsolute(configured) && existsSync(configured)) return configured;
   for (const dir of (env['Path'] ?? env['PATH'] ?? '').split(';')) {
@@ -152,6 +153,13 @@ export function runUserStatusLine(line: UserStatusLine, input: Buffer | string, 
   return new Promise((resolve) => {
     let settled = false;
     let grace: NodeJS.Timeout | undefined;
+    // The handlers go in before the command starts: until a listener exists, SIGTERM's default action kills the
+    // wrapper at once, and a cancel in the moment after spawn (on a loaded machine) would leave the command's
+    // process group running. A handler runs from the event loop, after this whole setup, so `child` is set.
+    const onTerm = () => end({ code: 143, signal: 'SIGTERM' });
+    const onInt = () => end({ code: 130, signal: 'SIGINT' });
+    process.once('SIGTERM', onTerm);
+    process.once('SIGINT', onInt);
     const child = spawn(file!, args, { env: userCommandEnv(env), stdio: ['pipe', 'pipe', 'inherit'], detached: process.platform !== 'win32', windowsHide: true });
     const done = (result: UserStatusLineResult) => {
       if (settled) return;
@@ -172,12 +180,8 @@ export function runUserStatusLine(line: UserStatusLine, input: Buffer | string, 
       killTree(child.pid);
       grace = setTimeout(() => done(result), 500);
     };
+    // Claude Code cancels a status line that a newer update overtakes (onTerm): end the person's command, then exit.
     const timer = setTimeout(() => end({ code: 1 }), limits.userCommandMs);
-    // Claude Code cancels a status line that a newer update overtakes: end the person's command, then exit.
-    const onTerm = () => end({ code: 143, signal: 'SIGTERM' });
-    const onInt = () => end({ code: 130, signal: 'SIGINT' });
-    process.once('SIGTERM', onTerm);
-    process.once('SIGINT', onInt);
     let written = 0;
     child.stdout.on('data', (chunk: Buffer) => {
       const room = limits.maxOutputBytes - written;

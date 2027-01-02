@@ -1,7 +1,6 @@
 {
   "name": "agent-hangar",
   "version": "0.0.0",
-  "private": true,
   "description": "Run, watch and steer real terminal coding agents (Claude Code, Codex, OpenCode, pi) from one local dashboard.",
   "license": "MIT",
   "type": "module",
@@ -14,6 +13,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "docs",
     "LICENSE",
     "README.md",

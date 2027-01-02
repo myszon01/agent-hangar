@@ -244,6 +244,14 @@ function CopyCommand({ command }: { command: string }) {
   );
 }
 
+/** The first-run card's line: which supported agents are on PATH (`agent-hangar doctor` has their versions). */
+function FoundAgents({ agents }: { agents: readonly AgentInfo[] }) {
+  const found = agents.filter((a) => a.installed).map((a) => a.label);
+  const missing = agents.filter((a) => !a.installed).map((a) => a.label);
+  if (found.length === 0) return <p className="note warn">None of {missing.join(', ')} was found on PATH. Install one, or start Hangar from a terminal where it is on PATH; `agent-hangar doctor` checks.</p>;
+  return <p className="note">✓ Found: {found.join(', ')}.{missing.length > 0 ? ` Not found: ${missing.join(', ')}.` : ''}</p>;
+}
+
 export function App() {
   const [phase, setPhase] = useState<Phase>('signing-in');
   const [state, setState] = useState<DashboardState | undefined>();
@@ -665,6 +673,7 @@ export function App() {
               <section className="state-card" aria-labelledby="first-run">
                 <h2 id="first-run">No sessions yet</h2>
                 <p>Pick a folder and an agent: Hangar starts it in a terminal here, with its hooks, and tells you when it needs you.</p>
+                {agents !== undefined && <FoundAgents agents={agents} />}
                 <div className="actions">
                   <button type="button" className="primary" onClick={() => openDialog(() => setLaunching(true))}>Start your first session</button>
                 </div>
@@ -819,7 +828,8 @@ function Launcher(props: { groups: GroupModel; initialPacks: string[]; error: st
     let current = true;
     const timer = setTimeout(() => {
       void api<{ git: GitCheck }>('POST', '/api/git-check', { cwd: folder })
-        .then((r) => current && setGit({ cwd: folder, text: gitCheckText(r.git), warn: r.git.state === 'changes' || r.git.state === 'no_folder' }))
+        // Any answer but no_folder means the folder is there (the coordinator resolved it first).
+        .then((r) => current && setGit({ cwd: folder, text: `${r.git.state === 'no_folder' ? '' : '✓ Folder exists. '}${gitCheckText(r.git)}`, warn: r.git.state === 'changes' || r.git.state === 'no_folder' }))
         .catch((e: unknown) => current && setGit({ cwd: folder, text: e instanceof Error ? e.message : String(e), warn: true }));
     }, 400);
     return () => {
@@ -886,6 +896,7 @@ function Launcher(props: { groups: GroupModel; initialPacks: string[]; error: st
         </select>
       </label>
       {agent !== undefined && !agent.installed && <p className="note warn">{agent.label} was not found on PATH. Install it, or start Hangar from a terminal where it is on PATH.</p>}
+      {agent?.installed === true && <p className="note">✓ {agent.label} found on PATH. Hangar's hooks are added at launch, for this session only.</p>}
       {agent?.notes.map((note) => (
         <p key={note} className="note warn">
           {note}

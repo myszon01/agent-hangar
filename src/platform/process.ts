@@ -39,7 +39,7 @@ export function parsePsGroup(text: string): { pgid: number; state: string } | un
 
 function ps(pid: number): Promise<string | undefined> {
   return new Promise((resolve) => {
-    execFile('ps', ['-o', 'pgid=,stat=', '-p', String(pid)], { timeout: 2000 }, (error, stdout) => resolve(error ? undefined : stdout));
+    execFile('/bin/ps', ['-o', 'pgid=,stat=', '-p', String(pid)], { timeout: 2000 }, (error, stdout) => resolve(error ? undefined : stdout));
   });
 }
 

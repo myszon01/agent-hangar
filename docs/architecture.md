@@ -83,9 +83,9 @@ One npm bin with subcommands:
 | `agent-hangar notify <agent>:<event>` | The hook entry point. Reads the session from the environment, posts one event, exits 0. Never prints to stdout. See [6.2](#62-the-notify-cli). |
 | `agent-hangar host` | Runs the session host daemon (normally started by the coordinator, detached). |
 | `agent-hangar open` | Mints a one-time launch code and opens the dashboard in a new tab ([5.6](#56-dashboard-authentication)). |
-| `agent-hangar status` | Reads the discovery file and reports whether the coordinator and host are up. |
+| `agent-hangar status` | Reads the discovery file and reports whether the coordinator (one `GET /api/health` to the loopback address it names) and the session host (whether its endpoint listens) are up; `--json`. Exits 0 when the coordinator runs, else 1; state it can't read is one redacted line (`"state": "unreadable"` with `--json`), never a stack. Every command but `--help` and `--version` first refuses a Node.js older than 24 (npm's `engines` only warns). |
 | `agent-hangar stop` | Stops the coordinator; sessions keep running in the host and the next coordinator adopts them. `--logout` also revokes every dashboard credential. (`--all`, which also ends every session after a confirmation, is not in v0.1 yet.) |
-| `agent-hangar doctor` | Checks node-pty loads, agents are on PATH and their versions, state directory permissions. |
+| `agent-hangar doctor` | Checks what Hangar needs, changing nothing (`src/cli/doctor.ts`): Node ≥ 24, the PTY module loads (`ptyLoadFailureMessage`) and, on macOS, its `spawn-helper` is executable; the state, runtime and config folders (exists, plain, writable, private where they must be); the coordinator and session host; each agent on PATH and its version; Git Bash on Windows (Claude Code's hook shell); a snap or Flatpak default browser on Linux; npm; the pack pins, development packs and the usage extensions turned on. `--json`; exits 1 when a check fails. **Read-only and offline**: it makes no folder, file or secret (the host endpoint is found with `existingHostEndpoint`, never created), opens no connection but the coordinator's loopback health check, and runs only `<agent> --version`, `npm --version` and (Linux) `xdg-settings get default-web-browser`, each as an argument array, no shell, 5 s and 4 KiB at most, in `/` (the system drive's root on Windows), with the usage providers' environment allowlist ([6.13](#613-account-usage)) and only PATH's absolute entries. **It never throws**: each check catches its own error and reports it as a FAIL line with a fix (a file where a Hangar folder should be, an unreadable folder, a coordinator.json that isn't JSON); a last guard in the CLI prints one redacted line, or `{"error": …}` with `--json`, never a stack. A settings.json that can't be read or isn't a JSON object, a development folder that is missing or holds no pack, and a usage extension whose pack isn't there each warn. **Nothing personal in its output**: of a `--version` answer only the version token is kept; of settings.json only whether it loads and whether development packs are on; no environment value; the home folder as `~` in every path (its real path, a non-normalized HOME, USERPROFILE and the Windows spellings too) and any other user's folder as `<user>`, with a last pass over the whole output, so it can go into a bug report (tested with a planted variable and a home path). |
 
 The CLI starts fast: `notify` must not load the coordinator, React, or node-pty. It is a separate entry module
 that imports only `node:` built-ins, `src/protocol` and `src/platform`.
@@ -1728,7 +1728,8 @@ session depends on is therefore copied out of it on start:
 - A copy holds `host/`, `platform/` and `protocol/` from `dist` and the PTY module (its `lib/` and the binary
   for this platform and architecture only), never the CLI or the coordinator.
 - Hook config files and the host are started from that copy. The Node binary path is recorded too; if it
-  disappears (e.g. an nvm switch), `doctor` and the session view say "hooks broken" and offer Restart.
+  disappears (e.g. an nvm switch), the session view should say "hooks broken" and offer Restart (not in v0.1;
+  `doctor` checks the Node it runs on, not the one recorded for a running host).
 - The host is started as `node <copy>/host/entry.js --state … --runtime … --config … --version-id <id>`, with
   the coordinator's resolved directories (never re-derived in the detached process), a minimal environment
   (`PATH`, home, temp and locale; no tokens), no stdin, and its output appended to `<state>/logs/host-v1.log`
@@ -2293,7 +2294,16 @@ Small PRs, each green on all three OSes, each merged by the maintainer:
   - **9b**: **usage-provider extensions** (`usage-provider/1`, [6.13](#613-account-usage)): the declaration in
     the pack policy, the runner, `prefs.providers`, the cards and the warning, the Usage extensions list in Account
     usage; with LiteLLM as the reference extension in hangar-crew's `crew-usage-litellm` pack.
-- **10. `doctor`**, packaging smoke test from a packed tarball. Release checklist: **fill in the pack
+- **10. `doctor`**, packaging smoke test from a packed tarball, in two pull requests:
+  - **10a** (before any publishing): `doctor` and `status`; the package made publishable (`"private"` dropped;
+    the npm name is `package.json`'s alone, `agent-hangar`); the pack smoke test (`scripts/pack-smoke.mjs`, in
+    CI on Ubuntu, macOS and Windows) extended to the installed package end to end: `doctor --json` (no fail, no
+    home path), `start`, sign-in with `open --print`, `GET /api/packs`, a session of a fake `claude` found on
+    PATH, stop and close it, `stop`, drain the session host and see it exit, `npm uninstall`, and nothing
+    written outside Hangar's folder or into the project. The Release workflow refuses a tag whose commit isn't
+    on `main`; the README's "Release steps" put merge before tag.
+  - **10b** (after the crew packages are live on npm): the pins, and the version commit.
+  Release checklist: **fill in the pack
   integrities** in `src/packs/pins.ts` from the published 0.1.0 tarballs (`npm view <package>@0.1.0
   dist.integrity`, checked against a fresh `npm pack`), and check that `GET /api/packs` then shows each pack as
   verified. Run `test/agents/opencode-packs-offline.test.ts` against the pinned OpenCode binary
@@ -2342,8 +2352,9 @@ dashboard shows the session status once a session has ended. Viewing never accep
 | Terminal footer: "Typing on" (who has the size) and `cols×rows` | Done in 8a |
 | The session row's and the header's ⋯ menus (rename, move to group, colour, remove) | The row's ⋯ menu: move to group done in 8b; rename, colour, hide and Close & remove done in 8b2. The header keeps its Stop and Close & remove buttons |
 | The launcher's Group field | Done in 8b (automatic, a custom group, or a new one named there) |
+| The New session dialog's pre-flight line ("✓ claude 2.1 found · ✓ hooks installed · ✓ folder exists · ✓ git clean") | Done in 10a without the version: "✓ <agent> found on PATH", "hooks are added at launch, for this session only" (Hangar installs nothing in the user's settings), "✓ Folder exists" and the git note. **The agent's version in the launcher: later**: it would have the coordinator run agent binaries (`--version`) outside a launch just for a label; `agent-hangar doctor` shows the versions |
 | Custom groups: create, rename, colour, collapse, reorder, delete, and moving sessions by menu, keyboard and drag | Done in 8b ([2.2](#22-coordinator)). Selecting several sessions at once: not in v0.1 |
-| The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | Done in 8a as state cards: crashed, exited and lost sessions, and first run. The first-run card's "an agent is detected, and Hangar offers to install its hooks" is not in 8a: detection comes with `doctor` (10), and Hangar never installs hooks into the user's settings ([6.3](#63-claude-code)); sessions it starts get them. "Plan coordinator stopped" comes with the plan board (v0.3); "Hangar isn't running" is the existing banner |
+| The mocks' "other states" list (Starting, Lost, Status unknown, Crashed, ended sessions) | Done in 8a as state cards: crashed, exited and lost sessions, and first run. The first-run card lists the supported agents found on PATH (and the ones not found) since 10a, from `/api/agents`; Hangar never installs hooks into the user's settings ([6.3](#63-claude-code)), sessions it starts get them. "Plan coordinator stopped" comes with the plan board (v0.3); "Hangar isn't running" is the existing banner |
 | Command palette Tab actions and the `>` command prefix | Done in 8e: Ctrl+K; Tab lists a session's actions, `>` the commands, each with its shortcut; Stop and Close & remove go through the session's own controls ([6.14](#614-keyboard-and-accessibility)) |
 | Ctrl+N for New session | Done in 8e as **Alt+N**, with Ctrl+N where the browser passes it on (Chrome keeps it for a new window in a normal tab), and in the palette. No shortcut takes a key in the terminal; F6 leaves it ([6.14](#614-keyboard-and-accessibility)) |
 | "1 new ↑" in the inbox when items arrive above the fold | Done in 8d: "N new ↑" or "↓", whichever way the new items are out of view (the inbox is oldest first, so usually ↓) |
@@ -2379,7 +2390,7 @@ Tracked here until each lands in the step named:
 | Check Claude's hooks in the interactive TUI, not only `claude -p` (the spike saw only print mode). | Needs a logged-in agent: the maintainer's try-it run, or the recordings (5 / 7) |
 | Test the Windows Claude hook encoder (Git Bash single quotes, inferred in 1.5) with real hooks and paths containing spaces (`C:\Program Files\nodejs`), `'`, `$`, `%` and non-ASCII, before dropping the `$`/backtick refusal. Also Windows without Git, the replay boundary (7), Codex `notify`, OpenCode and pi, still open from 1.5. | 5 / 7 |
 | On each upstream `node-pty` release, check whether it ships working Linux prebuilds (installs with no build tools) and a macOS `spawn-helper` with mode 755. When it does, switch back to it: a one-line dependency change behind the host's backend interface (maintainer condition, 2026-12-30). Rerun `spike-pty` with the new version to check. | ongoing, from 3 |
-| Ship `npm-shrinkwrap.json` and pin `node-addon-api` exactly (a lockfile doesn't reach `npx` users); a clear load-failure error and `doctor` check for platforms without a prebuild. See the [PTY spike](spikes/pty.md#supply-chain). Done in 3a, except the `doctor` check (step 10), which reuses `ptyLoadFailureMessage`. | 3 / 10 |
+| Ship `npm-shrinkwrap.json` and pin `node-addon-api` exactly (a lockfile doesn't reach `npx` users); a clear load-failure error and `doctor` check for platforms without a prebuild. See the [PTY spike](spikes/pty.md#supply-chain). Done in 3a; the `doctor` check in 10a, which reuses `ptyLoadFailureMessage`. | 3 / 10 |
 | Code and tests for the conversation-ID validators and the per-target hook command encoders ([6.11](#611-conversation-references-are-untrusted), [10](#10-platform-notes)). | 5 / 7 |
 | Pin GitHub Actions to commit SHAs instead of `@v5` tags. Not done in PR #1: this session's GitHub access is limited to our own repositories, so it can't look up the upstream SHAs; do it with Dependabot (or a session that can read `actions/*`). | 2 |
 | Align with `hangar-plan/1` once hangar-crew's review settles: a `.hangar/runs/<plan-id>.jsonl` reader, interventions and decisions, per-task assignees and worktrees, the approval digest, and an undo mechanism. | v0.3 |
@@ -2389,7 +2400,7 @@ Tracked here until each lands in the step named:
 | Item | Owner | Status |
 |---|---|---|
 | crew-core and `docs/plan-format.md` (`hangar-plan/1`) are in hangar-crew PR #1, not yet merged. Delivery step 9 needs crew-core on `main` (or a published version) to pin. | maintainer (merge) | Merged: the four packs are on hangar-crew's `main`. Source packages agreed (2027-01-01): hangar-crew's release also publishes each pack's source as `@myszon01/<pack>`, the names 9a pins (hangar-crew PR #21, open). Step 10 fills in the integrities from those |
-| npm name `agent-hangar` appears unclaimed (registry 404 on 2026-12-30). Reserving or publishing it is a maintainer action; `package.json` is `private: true` until then. | maintainer | Later, with the first release |
+| npm name: unscoped `agent-hangar` for v0.1 (unclaimed: registry 404 on 2026-12-30). `private: true` is gone since 10a; publishing is a maintainer action (README → Releasing). | maintainer | With the first release |
 | Auth on by default on loopback (L3) departs from the brief's default. | maintainer | Decided here (security design); the maintainer can overrule |
 | Codex approval events: confirm whether the pinned Codex version offers a hook richer than `notify` + OSC 9. | maintainer | Answered in 6.4: 0.180.0 has lifecycle hooks, but they run shell strings and need trusting, so approval waits come from `tui.notifications` (7b) |
 | OpenCode and pi event names drift between versions; pin tested versions per adapter. | maintainer | Pinned in 6.5 and 6.6 (opencode-ai 1.19.6, pi 0.73.1), with contract tests on synthetic fixtures; recorded fixtures wait for the maintainer's capture |

@@ -51,21 +51,16 @@ describe('agent-hangar CLI', () => {
     }
   });
 
-  it('`<command> --help` prints the help; status and doctor say they come later', async () => {
+  it('`<command> --help` prints the help', async () => {
     const { runAsync } = await import('../../src/cli/main.ts');
-    for (const argv of [['start', '--help'], ['stop', '-h'], ['open', '--print', '--help'], ['host', '--help'], ['paths', '--help']]) {
+    for (const argv of [['start', '--help'], ['stop', '-h'], ['open', '--print', '--help'], ['host', '--help'], ['paths', '--help'], ['status', '--help'], ['doctor', '-h']]) {
       let out = '';
       assert.equal(await runAsync(argv, { out: (t) => (out += t), err: () => {} }), 0, argv.join(' '));
       assert.match(out, new RegExp(`^Usage: agent-hangar ${argv[0]}\\b`), 'that command\'s own help');
     }
     let err = '';
-    assert.equal(await runAsync(['status', '--help'], { out: () => {}, err: (t) => (err += t) }), 2, 'an unknown command errors, --help or not');
-    assert.match(err, /not in this build yet/);
-    for (const command of ['status', 'doctor']) {
-      const result = capture([command]);
-      assert.equal(result.code, 2);
-      assert.match(result.err, /not in this build yet \(planned for step 10\)/);
-    }
+    assert.equal(await runAsync(['doctor', '--verbose'], { out: () => {}, err: (t) => (err += t) }), 2);
+    assert.match(err, /unknown option "--verbose"/);
   });
 
   it('exits 2 on an unknown command', () => {

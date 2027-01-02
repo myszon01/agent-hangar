@@ -150,7 +150,10 @@ describe('dashboard (browser)', () => {
     assert.equal(new URL(page.url()).hash, '');
 
     // First run: no sessions yet, so the main pane offers the first one.
-    if (coordinator.sessions.views().length === 0) await page.getByRole('button', { name: 'Start your first session' }).waitFor();
+    if (coordinator.sessions.views().length === 0) {
+      await page.getByRole('button', { name: 'Start your first session' }).waitFor();
+      await page.locator('.state-card').getByText(/^✓ Found: Claude Code/).waitFor();
+    }
     await page.getByRole('button', { name: 'New session' }).click();
     // Esc closes the launcher.
     await page.keyboard.press('Escape');
@@ -859,11 +862,12 @@ describe('dashboard (browser)', () => {
       await page.getByRole('button', { name: 'New session' }).click();
       const gitNote = page.locator('#git-note');
       await page.getByLabel(/^Folder/).fill(repo);
-      await gitNote.filter({ hasText: 'Git: 1 untracked file is not committed yet. The agent will work on top of it.' }).waitFor();
+      await gitNote.filter({ hasText: '✓ Folder exists. Git: 1 untracked file is not committed yet. The agent will work on top of it.' }).waitFor();
+      await page.getByText("✓ Claude Code found on PATH. Hangar's hooks are added at launch, for this session only.").waitFor();
       await page.getByLabel(/^Folder/).fill(path.join(repo, 'missing'));
-      await gitNote.filter({ hasText: 'does not exist' }).waitFor();
+      await gitNote.filter({ hasText: /^Folder: .*does not exist/ }).waitFor();
       await page.getByLabel(/^Folder/).fill(work);
-      await gitNote.filter({ hasText: /^(Not a git repository: nothing to check\.|Git: )/ }).waitFor();
+      await gitNote.filter({ hasText: /^✓ Folder exists\. (Not a git repository: nothing to check\.|Git: )/ }).waitFor();
 
       // The cap: checked at the field, and said what it is and isn't.
       await page.getByText(/may overshoot by one turn\. A convenience, not a security control/).waitFor();
