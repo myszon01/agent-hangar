@@ -3,7 +3,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
-import { packOrder, packPathError, packText } from '../../src/protocol/packs.ts';
+import { namespacedName, packOrder, packPathError, packText } from '../../src/protocol/packs.ts';
 import type { PackPin } from '../../src/packs/pins.ts';
 import type { Entry } from '../../src/packs/bundle-adapter.ts';
 import { PackStore, integrityOf, writeEntry, type TarballFetcher } from '../../src/packs/store.ts';
@@ -227,6 +227,7 @@ describe('pack store: development folders and applying to a session', () => {
         'skills/conventions/SKILL.md': '---\nname: conventions\ndescription: c\n---\n\nRules.\n',
         'agents/deployer.md': '---\nname: deployer\ndescription: Deploys.\nmode: subagent\ntools: [bash]\nskills: [conventions]\n---\n\nDeploy.\n',
         'commands/review.md': '---\ndescription: Reviews.\n---\n\nReview.\n',
+        'agents/java-tester.md': '---\nname: java-tester\ndescription: Tests.\n---\n\nTest.\n',
       },
     }));
     const store = new PackStore({ stateDir: fresh(), developmentPacks: dev2 });
@@ -244,12 +245,48 @@ describe('pack store: development folders and applying to a session', () => {
     assert.match(agent, /packs[\\/]opencode[\\/]skills[\\/]crew-java-conventions[\\/]SKILL\.md`/);
     assert.doesNotMatch(agent, /"name":/, 'OpenCode names an agent by its file, which a name: would override');
     assert.ok(existsSync(path.join(dir, 'commands', 'crew-java-review.md')));
+    assert.ok(existsSync(path.join(dir, 'agents', 'crew-java-tester.md')), 'the pack\'s last word is not repeated');
+    // The packs' text isn't rewritten; the session's instructions map every renamed item.
+    const map = readFileSync(oc.instructionsFile!, 'utf8');
+    const listed = [...map.matchAll(/^- (skill|command|agent) (\/?[\w-]+) → (\/?[\w-]+)$/gm)].map((m) => `${m[1]} ${m[2]} ${m[3]}`);
+    const expected = [
+      ...store.views()[0]!.skills.map((s) => `skill ${s.name} ${namespacedName('crew-java', s.name)}`),
+      ...store.views()[0]!.commands.map((c) => `command /${c.name} /${namespacedName('crew-java', c.name)}`),
+      ...store.views()[0]!.agents.map((a) => `agent ${a.name} ${namespacedName('crew-java', a.name)}`),
+    ];
+    assert.deepEqual(listed.sort(), expected.sort(), 'every item, no more');
+    assert.ok(listed.includes('agent java-tester crew-java-tester') && listed.includes('command /review /crew-java-review'));
+    assert.ok(map.indexOf('Names in this session') < map.indexOf('Hangar Crew pack'), 'before the packs\' own text');
     const pi = store.apply(['crew-java'], { target: 'pi', oneFolder: false }, fresh());
+    assert.doesNotMatch(readFileSync(pi.instructionsFile!, 'utf8'), /^- agent /m, 'pi has no agents');
+    assert.match(readFileSync(pi.instructionsFile!, 'utf8'), /^- skill conventions → crew-java-conventions$/m);
     assert.ok(existsSync(path.join(pi.folders.at(-1)!, 'prompts', 'crew-java-review.md')));
     assert.match(readFileSync(path.join(pi.folders.at(-1)!, 'skills', 'crew-java-conventions', 'SKILL.md'), 'utf8'), /"name": "crew-java-conventions"/);
     assert.deepEqual(pi.names.agents, []);
     const cl = store.apply(['crew-java'], { target: 'claude', oneFolder: false }, fresh());
     assert.ok(existsSync(path.join(cl.folders.at(-1)!, 'agents', 'deployer.md')), 'Claude Code namespaces plugin agents itself');
+    assert.ok(cl.instructionsFile === undefined || !readFileSync(cl.instructionsFile, 'utf8').includes('Names in this session'), 'nothing renamed for Claude Code');
+  });
+
+  it('namespacedName: <pack>-<name>, the pack\'s last word once, scope dropped', () => {
+    assert.equal(namespacedName('crew-core', 'tester'), 'crew-core-tester');
+    assert.equal(namespacedName('crew-typescript', 'typescript-tester'), 'crew-typescript-tester');
+    assert.equal(namespacedName('crew-typescript', 'Typescript-Tester'), 'crew-typescript-Tester');
+    assert.equal(namespacedName('crew-core', 'crew-core-plan'), 'crew-core-plan');
+    assert.equal(namespacedName('@acme/crew-java', 'java'), 'crew-java-java', 'only a prefix with something after it');
+    assert.equal(namespacedName('crew', 'crew-x'), 'crew-x');
+    assert.equal(namespacedName('crew-java', 'javascript-x'), 'crew-java-javascript-x', 'a whole word only');
+  });
+
+  it('refuses a pack two of whose items would get one namespaced name', async () => {
+    const dev3 = path.join(root, 'dev-ns-same');
+    writeFixture(path.join(dev3, 'crew-java'), fixturePack('crew-java', {
+      extra: { 'agents/tester.md': '---\nname: tester\ndescription: a\n---\n\nA.\n', 'agents/java-tester.md': '---\nname: java-tester\ndescription: b\n---\n\nB.\n' },
+    }));
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev3 });
+    await store.load();
+    assert.throws(() => store.apply(['crew-java'], { target: 'opencode', oneFolder: true }, fresh()), /would both be named "crew-java-tester"/);
+    assert.doesNotThrow(() => store.apply(['crew-java'], { target: 'claude', oneFolder: false }, fresh()));
   });
 
   it('reads a development folder again on reload, and removes the copies no pack uses', async () => {

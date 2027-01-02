@@ -19,14 +19,14 @@
  * - Spend: each assistant message's `cost` (USD, from models.dev prices; cumulative per message), the latest per
  *   message summed for this run, reported when the main session goes idle.
  */
-import { lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
+import { execFile } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { AttentionSignal } from '../protocol/inbox.ts';
 import { cleanText, isRecord, showText } from '../protocol/json.ts';
 import { classifyRisk } from '../protocol/risk.ts';
-import { LaunchRefusedError, type AgentAdapter, type HookResult, type LaunchInput, type LaunchSpec } from './adapter.ts';
+import { LaunchRefusedError, type AgentAdapter, type AgentInstall, type HookResult, type LaunchInput, type LaunchSpec } from './adapter.ts';
 import { notifySender, payloadSpend, payloadText } from './script.ts';
 import { detectAgent, refuseUnsafeBatch } from './shim.ts';
 
@@ -160,7 +160,7 @@ export function parseOpencodeHook(event: string, payload: unknown): HookResult {
   return result;
 }
 
-export function opencodeAdapter(options: { platform?: NodeJS.Platform } = {}): AgentAdapter {
+export function opencodeAdapter(options: { platform?: NodeJS.Platform; resolveTimeoutMs?: number } = {}): AgentAdapter {
   const platform = options.platform ?? process.platform;
   return {
     kind: 'opencode',
@@ -217,12 +217,16 @@ export function opencodeAdapter(options: { platform?: NodeJS.Platform } = {}): A
       return { argv: [input.install.executable, ...(input.install.prefixArgs ?? []), ...args], env: added };
     },
     packs: (env) => (env['OPENCODE_CONFIG_DIR'] ? { none: OPENCODE_PACKS_REFUSED } : { layout: { target: 'opencode', oneFolder: true } }),
-    packNameConflict: (names, where) => {
-      const own = opencodeOwnNames(where.cwd, where.env);
+    packNameConflict: async (names, where) => {
+      let own: Set<string>;
+      try {
+        own = await opencodeResolvedNames(where.install, where.cwd, where.env, options.resolveTimeoutMs);
+      } catch (error) {
+        return `Hangar couldn't check the pack names against your OpenCode configuration (${error instanceof Error ? error.message : 'unknown error'}), so the session can't use its packs`;
+      }
       for (const [kind, list] of [['agent', names.agents], ['command', names.commands], ['skill', names.skills]] as const) {
         for (const name of list) {
-          const found = own[kind].get(name.toLowerCase());
-          if (found !== undefined) return `your OpenCode configuration already has ${kind === 'agent' ? 'an' : 'a'} ${kind} named ${JSON.stringify(name)} (${found}), which OpenCode would merge with the pack's, so the session can't use its packs`;
+          if (own.has(`${kind}:${name.toLowerCase()}`)) return `your OpenCode configuration already has ${kind === 'agent' ? 'an' : 'a'} ${kind} named ${JSON.stringify(name)}, which OpenCode would merge with the pack's, so the session can't use its packs`;
         }
       }
       return undefined;
@@ -248,120 +252,41 @@ export function opencodeOfflineNpm(env: Readonly<Record<string, string | undefin
 
 const OPENCODE_PACKS_REFUSED = 'OPENCODE_CONFIG_DIR is set in your environment, and Hangar would have to replace it to add a pack, so OpenCode sessions get none.';
 
-type OwnNames = Record<'agent' | 'command' | 'skill', Map<string, string>>;
+/** How long OpenCode's own config resolver may take before the session's packs are refused (section 9). */
+export const OPENCODE_RESOLVE_TIMEOUT_MS = 15_000;
 
 /**
- * The agent, command and skill names the person's own OpenCode 1.19.6 configuration and the project define, each
- * with the file it came from, lowercased: OpenCode merges a config agent or command into one of the same name (its
- * fields and permissions), and the last skill of a name wins, so a pack's may not share one. Read where OpenCode
- * reads them: the global config folder (`$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`), `~/.opencode`, and
- * every `.opencode` folder and `opencode.json`/`opencode.jsonc` from the cwd up; agents from `{agent,agents}/**\/*.md`
- * and `{mode,modes}/*.md`, commands from `{command,commands}/**\/*.md` (named by path, or their `name:`), skills from
- * `{skill,skills}/**\/SKILL.md` and `.claude/skills`, `.agents/skills`, and the `agent`, `mode` and `command` keys of
- * the JSON files and of `OPENCODE_CONFIG`. Only names are kept: nothing else in these files is read out or logged.
+ * The agent, mode, command and skill names OpenCode itself resolves for this cwd and environment, lowercased, from
+ * the pinned binary's `debug config` and `debug skill`, run with the session's cwd and the person's environment (so
+ * without Hangar's pack folder or session config, and with the same npm backoff as the launch). Whatever OpenCode
+ * reads is covered: global, managed and project folders, `OPENCODE_CONFIG`, `OPENCODE_CONFIG_CONTENT`, remote
+ * configs, skill paths. Only the names are kept; the rest of the output (which can hold the person's keys) is never
+ * logged, stored or shown. Rejects with a reason that holds no output when the resolver fails, times out or prints
+ * something that doesn't parse, and the caller then refuses the packs.
  */
-export function opencodeOwnNames(cwd: string, env: NodeJS.ProcessEnv): OwnNames {
-  const own: OwnNames = { agent: new Map(), command: new Map(), skill: new Map() };
-  const add = (kind: keyof OwnNames, name: unknown, file: string): void => {
-    if (typeof name === 'string' && name !== '' && !own[kind].has(name.toLowerCase())) own[kind].set(name.toLowerCase(), file);
-  };
-  const home = env['HOME'] ?? env['USERPROFILE'] ?? os.homedir();
-  const xdg = env['XDG_CONFIG_HOME'];
-  const configDirs = [path.join(xdg !== undefined && xdg !== '' ? xdg : path.join(home, '.config'), 'opencode'), path.join(home, '.opencode')];
-  const jsonFiles = configDirs.flatMap((d) => ['opencode.json', 'opencode.jsonc', 'config.json'].map((f) => path.join(d, f)));
-  const skillDirs = [path.join(home, '.claude', 'skills'), path.join(home, '.agents', 'skills')];
-  for (let dir = path.resolve(cwd), depth = 0; depth < 64; depth++) {
-    configDirs.push(path.join(dir, '.opencode'));
-    jsonFiles.push(path.join(dir, 'opencode.json'), path.join(dir, 'opencode.jsonc'), path.join(dir, '.opencode', 'opencode.json'), path.join(dir, '.opencode', 'opencode.jsonc'));
-    skillDirs.push(path.join(dir, '.claude', 'skills'), path.join(dir, '.agents', 'skills'));
-    const up = path.dirname(dir);
-    if (up === dir) break;
-    dir = up;
-  }
-  if (env['OPENCODE_CONFIG']) jsonFiles.push(env['OPENCODE_CONFIG']);
-  const budget = { files: 5000 };
-  for (const dir of configDirs) {
-    for (const sub of ['agent', 'agents']) for (const f of markdownUnder(path.join(dir, sub), budget)) add('agent', frontmatterName(f.file) ?? f.name, f.file);
-    for (const sub of ['mode', 'modes']) for (const f of markdownUnder(path.join(dir, sub), budget, 1)) add('agent', frontmatterName(f.file) ?? f.name, f.file);
-    for (const sub of ['command', 'commands']) for (const f of markdownUnder(path.join(dir, sub), budget)) add('command', frontmatterName(f.file) ?? f.name, f.file);
-    for (const sub of ['skill', 'skills']) skillDirs.push(path.join(dir, sub));
-  }
-  for (const dir of skillDirs) {
-    for (const f of markdownUnder(dir, budget)) if (path.basename(f.file) === 'SKILL.md') add('skill', frontmatterName(f.file) ?? path.basename(path.dirname(f.file)), f.file);
-  }
-  for (const file of jsonFiles) {
-    const config = readJsonc(file);
-    if (!isRecord(config)) continue;
-    for (const key of ['agent', 'mode'] as const) if (isRecord(config[key])) for (const name of Object.keys(config[key])) add('agent', name, file);
-    if (isRecord(config['command'])) for (const name of Object.keys(config['command'])) add('command', name, file);
-  }
-  return own;
-}
-
-/** Markdown files under `dir` (not following links), named by their path under it without `.md`, within a budget. */
-function markdownUnder(dir: string, budget: { files: number }, maxDepth = 8): { file: string; name: string }[] {
-  const out: { file: string; name: string }[] = [];
-  const walk = (at: string, rel: string, depth: number): void => {
-    let entries;
-    try {
-      entries = readdirSync(at, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      if (budget.files-- <= 0) return;
-      const relName = rel === '' ? e.name : `${rel}/${e.name}`;
-      if (e.isDirectory() && depth < maxDepth) walk(path.join(at, e.name), relName, depth + 1);
-      else if ((e.isFile() || e.isSymbolicLink()) && e.name.endsWith('.md')) out.push({ file: path.join(at, e.name), name: relName.slice(0, -3) });
-    }
-  };
-  walk(dir, '', 1);
-  return out;
-}
-
-/** The `name:` of a Markdown file's frontmatter, read from its first 8 KiB, or undefined. */
-function frontmatterName(file: string): string | undefined {
-  let text: string;
-  try {
-    if (lstatSync(file).size > 1024 * 1024) return undefined;
-    text = readFileSync(file, 'utf8').slice(0, 8192).replace(/^\uFEFF/, '');
-  } catch {
-    return undefined;
-  }
-  const block = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1];
-  const line = block === undefined ? undefined : /^name:[ \t]*(.+?)[ \t]*$/m.exec(block)?.[1];
-  return line?.replace(/^(["'])(.*)\1$/, '$2');
-}
-
-/** A JSON or JSONC file (comments and trailing commas allowed), or undefined when missing or unreadable. */
-function readJsonc(file: string): unknown {
-  let text: string;
-  try {
-    if (lstatSync(file).size > 4 * 1024 * 1024) return undefined;
-    text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
-  } catch {
-    return undefined;
-  }
-  let out = '';
-  const str = /"(?:[^"\\]|\\.)*"/y;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i]!;
-    if (c === '"') {
-      str.lastIndex = i;
-      const end = str.exec(text)?.[0] ?? text.slice(i);
-      out += end;
-      i += end.length - 1;
-    } else if (c === '/' && text[i + 1] === '/') {
-      while (i < text.length && text[i] !== '\n') i++;
-      out += '\n';
-    } else if (c === '/' && text[i + 1] === '*') {
-      const close = text.indexOf('*/', i + 2);
-      i = close < 0 ? text.length : close + 1;
-    } else out += c;
-  }
-  try {
-    return JSON.parse(out.replace(/,(\s*[}\]])/g, '$1'));
-  } catch {
-    return undefined;
-  }
+export async function opencodeResolvedNames(install: AgentInstall, cwd: string, env: NodeJS.ProcessEnv, timeoutMs = OPENCODE_RESOLVE_TIMEOUT_MS): Promise<Set<string>> {
+  const runEnv: NodeJS.ProcessEnv = { ...env, ...opencodeOfflineNpm(env), OPENCODE_DISABLE_AUTOUPDATE: '1' };
+  const run = (sub: string): Promise<unknown> =>
+    new Promise((resolve, reject) => {
+      execFile(install.executable, [...(install.prefixArgs ?? []), 'debug', sub], { cwd, env: runEnv, timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true, encoding: 'utf8' }, (error, stdout) => {
+        if (error !== null) {
+          const why = error.killed || (error as { signal?: string }).signal ? `didn't finish within ${Math.round(timeoutMs / 1000)} s` : `failed${typeof error.code === 'number' ? ` (exit ${error.code})` : ''}`;
+          reject(new Error(`OpenCode's "debug ${sub}" ${why}`));
+          return;
+        }
+        try {
+          resolve(JSON.parse(stdout));
+        } catch {
+          reject(new Error(`OpenCode's "debug ${sub}" printed something Hangar can't read`));
+        }
+      });
+    });
+  // One after the other: two at once share OpenCode's state folder, and at 1.19.6 the second then fails.
+  const config = await run('config');
+  const skills = await run('skill');
+  if (!isRecord(config) || !Array.isArray(skills)) throw new Error('OpenCode\'s resolved configuration has an unexpected shape');
+  const names = new Set<string>();
+  for (const key of ['agent', 'mode', 'command']) if (isRecord(config[key])) for (const n of Object.keys(config[key])) names.add(`${key === 'command' ? 'command' : 'agent'}:${n.toLowerCase()}`);
+  for (const s of skills) if (isRecord(s) && typeof s['name'] === 'string') names.add(`skill:${s['name'].toLowerCase()}`);
+  return names;
 }

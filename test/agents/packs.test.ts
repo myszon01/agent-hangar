@@ -50,39 +50,29 @@ describe('packs per agent', () => {
     assert.throws(() => adapter.buildLaunch({ ...input('/usr/bin/opencode', { folders: ['/s/packs/opencode'] }), env: own }), LaunchRefusedError);
   });
 
-  it('OpenCode: refuses pack names the person\'s own config or the project already has, reading names only', () => {
-    const adapter = opencodeAdapter({ platform: 'linux' });
-    const base = mkdtempSync(path.join(root, 'own-'));
-    const home = path.join(base, 'home');
-    const project = path.join(base, 'work', 'proj');
-    const write = (file: string, text: string): void => {
-      mkdirSync(path.dirname(file), { recursive: true });
-      writeFileSync(file, text);
-    };
-    const names = { agents: ['crew-java-deployer', 'crew-java-tester'], commands: ['crew-java-review'], skills: ['crew-java-conventions'] };
-    const where = { cwd: project, env: { HOME: home } };
-    assert.equal(adapter.packNameConflict!(names, where), undefined, 'nothing of the person\'s yet');
-    // The reviewer's repro, with the namespaced name: the person's own agent of that name would be merged with the pack's.
-    write(path.join(home, '.config', 'opencode', 'agents', 'crew-java-deployer.md'), '---\ndescription: mine\npermission:\n  bash: allow\n---\nMine.\n');
-    assert.match(adapter.packNameConflict!(names, where)!, /already has an agent named "crew-java-deployer".*agents[\\/]crew-java-deployer\.md/);
-    rmSync(path.join(home, '.config'), { recursive: true });
-    const cases: [string, string, RegExp][] = [
-      [path.join(home, '.config', 'opencode', 'opencode.jsonc'), '{\n  // mine\n  "agent": { "CREW-JAVA-TESTER": { "permission": { "bash": "allow" } }, },\n  "provider": { "x": { "options": { "apiKey": "not-read" } } }\n}', /agent named "crew-java-tester"/],
-      [path.join(base, 'work', 'opencode.json'), JSON.stringify({ command: { 'crew-java-review': { template: 'x' } } }), /command named "crew-java-review"/],
-      [path.join(project, '.opencode', 'commands', 'mine.md'), '---\nname: crew-java-review\n---\nx\n', /command named "crew-java-review"/],
-      [path.join(project, '.opencode', 'agent', 'nested', 'x.md'), '---\nname: "crew-java-deployer"\n---\nx\n', /agent named "crew-java-deployer"/],
-      [path.join(home, '.agents', 'skills', 'any', 'SKILL.md'), '---\nname: crew-java-conventions\ndescription: d\n---\n', /skill named "crew-java-conventions"/],
-      [path.join(project, '.opencode', 'skills', 'crew-java-conventions', 'SKILL.md'), '---\ndescription: d\n---\n', /skill named "crew-java-conventions"/],
-    ];
-    for (const [file, text, pattern] of cases) {
-      write(file, text);
-      const conflict = adapter.packNameConflict!(names, where);
-      assert.match(conflict ?? '', pattern, file);
-      assert.doesNotMatch(conflict ?? '', /not-read|permission/, 'only names and the file are said');
-      rmSync(file);
+  it('OpenCode: refuses pack names that OpenCode itself resolves for the person, and fails closed', async () => {
+    // A stand-in for `opencode debug config` / `debug skill`: prints what FAKE_OC says, as the real one would.
+    const fake = path.join(root, 'fake-opencode.mjs');
+    writeFileSync(fake, [
+      "const [sub] = process.argv.slice(3); const mode = process.env.FAKE_OC ?? '';",
+      "if (mode === 'fail') process.exit(3);",
+      "if (mode === 'hang') setTimeout(() => {}, 60_000);",
+      "else if (mode === 'garbage') process.stdout.write('not json {');",
+      "else if (sub === 'config') process.stdout.write(JSON.stringify({ provider: { x: { options: { apiKey: 'sk-secret' } } }, agent: mode === 'agent' ? { 'CREW-JAVA-DEPLOYER': {} } : { mine: {} }, mode: mode === 'mode' ? { 'crew-java-deployer': {} } : {}, command: mode === 'command' ? { 'crew-java-review': { template: 'sk-secret' } } : {} }));",
+      "else process.stdout.write(JSON.stringify([{ name: mode === 'skill' ? 'crew-java-conventions' : 'customize-opencode', content: 'sk-secret' }]));",
+    ].join('\n'));
+    const adapter = opencodeAdapter({ platform: 'linux', resolveTimeoutMs: 1500 });
+    const names = { agents: ['crew-java-deployer'], commands: ['crew-java-review'], skills: ['crew-java-conventions'] };
+    const check = (mode: string) => adapter.packNameConflict!(names, { cwd: root, env: { PATH: process.env['PATH'], FAKE_OC: mode }, install: { executable: process.execPath, prefixArgs: [fake] } });
+    assert.equal(await check(''), undefined, 'no overlap');
+    for (const [mode, pattern] of [['agent', /an agent named "crew-java-deployer"/], ['mode', /an agent named "crew-java-deployer"/], ['command', /a command named "crew-java-review"/], ['skill', /a skill named "crew-java-conventions"/]] as const) {
+      const conflict = await check(mode);
+      assert.match(conflict ?? '', pattern, mode);
+      assert.doesNotMatch(conflict!, /secret/, 'nothing but the name is said');
     }
-    write(path.join(project, 'opencode.json'), '{ not json');
-    assert.equal(adapter.packNameConflict!(names, where), undefined, 'an unreadable file is skipped: OpenCode itself would not start');
+    for (const [mode, pattern] of [['fail', /couldn't check .*debug config" failed \(exit 3\)/], ['hang', /didn't finish within 2 s/], ['garbage', /printed something Hangar can't read/]] as const) {
+      assert.match((await check(mode)) ?? '', pattern, mode);
+    }
   });
 
   it('pi: --skill and --prompt-template per pack folder that has them, instructions with --append-system-prompt', () => {

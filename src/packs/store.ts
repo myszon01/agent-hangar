@@ -59,6 +59,14 @@ export interface PackNames {
  */
 function namespaced(bundle: Bundle, pack: string): Bundle {
   const ns = (n: string): string => namespacedName(pack, n);
+  for (const [kind, list] of [['skill', bundle.skills], ['command', bundle.commands], ['agent', bundle.agents]] as const) {
+    const seen = new Map<string, string>();
+    for (const { name } of list) {
+      const other = seen.get(ns(name).toLowerCase());
+      if (other !== undefined) throw new PackRefusedError(`${pack}'s ${kind}s ${JSON.stringify(other)} and ${JSON.stringify(name)} would both be named ${JSON.stringify(ns(name))} in OpenCode and pi`);
+      seen.set(ns(name).toLowerCase(), name);
+    }
+  }
   const skillNames = new Set(bundle.skills.map((s) => s.name));
   const skillsOf = (value: unknown): unknown => {
     if (typeof value !== 'string' && !(Array.isArray(value) && value.every((v) => typeof v === 'string'))) return value;
@@ -150,6 +158,8 @@ export class PackStore {
     const written = new Set<string>();
     const instructions: string[] = [];
     const names: PackNames = { skills: [], commands: [], agents: [] };
+    // Packs' prose names their items as written (`tester`, `/plan`); where they are renamed, the agent is told how.
+    const renamed: string[] = [];
     let total = 0;
     for (const name of resolved.order) {
       const { bundle, view } = this.#packs.get(name)!;
@@ -157,6 +167,16 @@ export class PackStore {
       const dir = layout.oneFolder ? path.join(base, layout.target) : path.join(base, name);
       if (!folders.includes(dir)) folders.push(dir);
       const source = NAMESPACED_TARGETS.includes(layout.target) ? namespaced(bundle!, name) : bundle!;
+      if (source !== bundle) {
+        const pairs = (kind: string, from: readonly { name: string }[], to: readonly { name: string }[], mark = ''): string[] =>
+          from.map((item, i) => `${kind} ${mark}${item.name} → ${mark}${to[i]!.name}`);
+        const items = [
+          ...pairs('skill', bundle!.skills, source.skills),
+          ...pairs('command', bundle!.commands, source.commands, '/'),
+          ...(layout.target === 'pi' ? [] : pairs('agent', bundle!.agents, source.agents)),
+        ];
+        if (items.length > 0) renamed.push(`The ${name} pack's items are named differently in this session; where its text names one, use the new name:\n\n${items.map((i) => `- ${i}`).join('\n')}\n`);
+      }
       names.skills.push(...source.skills.map((s) => s.name));
       names.commands.push(...source.commands.map((c) => c.name));
       if (layout.target !== 'pi') names.agents.push(...source.agents.map((a) => a.name));
@@ -178,6 +198,7 @@ export class PackStore {
       const text = packInstructions(bundle!);
       if (text !== undefined) instructions.push(`<!-- ${name} ${bundle!.version} (Hangar Crew pack) -->\n\n${text}\n`);
     }
+    if (renamed.length > 0) instructions.unshift(`<!-- Names in this session (Agent Hangar) -->\n\n${renamed.join('\n')}`);
     let instructionsFile: string | undefined;
     if (instructions.length > 0) {
       instructionsFile = path.join(base, 'instructions.md');

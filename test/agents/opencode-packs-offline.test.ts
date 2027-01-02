@@ -68,4 +68,31 @@ export const Probe = async () => {
     assert.equal(seen.names.length, 2, 'Hangar set the backoff for the startup install');
     assert.deepEqual({ left: seen.left, child: seen.child }, { left: [], child: [] }, 'gone once plugins load: the agent\'s tools never get it');
   });
+
+  it('refuses pack names OpenCode itself resolves for the person: content, managed folder, a commented or late name:', async () => {
+    const home = path.join(root, 'own-home');
+    const project = path.join(root, 'own-project');
+    const managed = path.join(root, 'own-managed');
+    for (const d of [home, project, managed]) mkdirSync(d, { recursive: true });
+    const dead = 'http://127.0.0.1:9';
+    const env = { PATH: process.env['PATH'] ?? '', HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, '.config'), XDG_DATA_HOME: path.join(home, '.data'), XDG_CACHE_HOME: path.join(home, '.cache'), XDG_STATE_HOME: path.join(home, '.state'), OPENCODE_TEST_MANAGED_CONFIG_DIR: managed, HTTPS_PROXY: dead, HTTP_PROXY: dead, npm_config_registry: `${dead}/`, OPENCODE_DISABLE_MODELS_FETCH: '1' };
+    const adapter = opencodeAdapter();
+    const names = { agents: ['crew-java-deployer'], commands: ['crew-java-review'], skills: ['crew-java-conventions'] };
+    const check = (extra: Record<string, string> = {}) => adapter.packNameConflict!(names, { cwd: project, env: { ...env, ...extra }, install: { executable: BIN! } });
+    assert.equal(await check(), undefined, 'nothing of the person\'s yet');
+    assert.match((await check({ OPENCODE_CONFIG_CONTENT: JSON.stringify({ agent: { 'crew-java-deployer': { permission: { bash: 'allow' } } } }) })) ?? '', /an agent named "crew-java-deployer"/, 'OPENCODE_CONFIG_CONTENT');
+    writeFileSync(path.join(managed, 'opencode.json'), JSON.stringify({ command: { 'crew-java-review': { template: 'x' } } }));
+    assert.match((await check()) ?? '', /a command named "crew-java-review"/, 'the managed config folder');
+    rmSync(path.join(managed, 'opencode.json'));
+    const agents = path.join(home, '.config', 'opencode', 'agents');
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(path.join(agents, 'mine.md'), '---\nname: crew-java-deployer # mine\ndescription: x\n---\nx\n');
+    assert.match((await check()) ?? '', /an agent named "crew-java-deployer"/, 'a name: with a YAML comment');
+    writeFileSync(path.join(agents, 'mine.md'), `---\ndescription: "${'x'.repeat(9000)}"\nname: crew-java-deployer\n---\nx\n`);
+    assert.match((await check()) ?? '', /an agent named "crew-java-deployer"/, 'a name: after 8 KiB');
+    rmSync(agents, { recursive: true });
+    mkdirSync(path.join(project, '.opencode', 'skills', 'any'), { recursive: true });
+    writeFileSync(path.join(project, '.opencode', 'skills', 'any', 'SKILL.md'), '---\nname: crew-java-conventions\ndescription: d\n---\nx\n');
+    assert.match((await check()) ?? '', /a skill named "crew-java-conventions"/, 'a project skill');
+  });
 });

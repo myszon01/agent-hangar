@@ -149,7 +149,11 @@ export interface PackView {
  */
 export function namespacedName(pack: string, name: string): string {
   const prefix = pack.replace(/^@[^/]+\//, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-  return name.toLowerCase().startsWith(`${prefix}-`) ? name : `${prefix}-${name}`;
+  const lower = name.toLowerCase();
+  if (lower.startsWith(`${prefix}-`)) return name;
+  // crew-typescript's typescript-tester is crew-typescript-tester, not crew-typescript-typescript-tester.
+  const last = prefix.slice(prefix.lastIndexOf('-') + 1);
+  return lower.startsWith(`${last}-`) && lower.length > last.length + 1 ? `${prefix}-${name.slice(last.length + 1)}` : `${prefix}-${name}`;
 }
 
 /** Whether `target` gets namespaced names (namespacedName). */

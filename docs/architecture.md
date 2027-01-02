@@ -1831,25 +1831,40 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
   2.1.358's `general-purpose`, `statusline-setup`, `claude-code-guide` and `output-style-setup` (Claude Code
   namespaces plugin agents, so that is a second line; its built-in list could not be read cleanly from the
   binary). **In OpenCode and pi every name a pack adds is namespaced, `<pack>-<name>`** (`namespacedName` in
-  `src/protocol/packs.ts`, applied to the bundle before it is rendered: `agents/crew-java-java-developer.md`,
+  `src/protocol/packs.ts`, applied to the bundle before it is rendered: `agents/crew-java-developer.md`,
   `commands/crew-core-build.md`, `skills/crew-core-hangar-plan/` with `name: crew-core-hangar-plan`, and each
-  agent's `skills` with it; a name that already starts with `<pack>-` keeps it), and the pack's card shows the
-  name each item has there. OpenCode 1.19.6 keys a config agent or command by its path under `agents/` or
+  agent's `skills` with it; a name that already starts with `<pack>-` keeps it, and one that starts with the
+  pack's last word and `-` gets the pack's name once: crew-typescript's `typescript-tester` is
+  `crew-typescript-tester`; two items of one pack that would get the same name refuse it), and the pack's card
+  shows the name each item has there. The packs' own text isn't rewritten: the session's instructions start with
+  a generated list of each renamed item (`agent tester → crew-core-tester`, `command /plan → /crew-core-plan`,
+  `skill hangar-plan → crew-core-hangar-plan`; pi has no agents), so a hand-off to `tester` finds the agent. OpenCode 1.19.6 keys a config agent or command by its path under `agents/` or
   `commands/` (a `name:` in it would win, which Hangar drops for agents and commands) and **merges** one of the
   same name from another config folder into it: the review's pack agent `deployer` took the person's own
   `deployer`, whose `bash: allow` then ran the pack's prompt without asking (and demoted it to a subagent). The
   last skill of a name wins there. pi 0.73.1 merges nothing, but the first prompt or skill of a name wins, and the
   folders Hangar passes come first, so a pack's `/review` would shadow the person's. Claude Code namespaces plugin
-  items itself (`crew-core:tester`), so its names stay. At launch, **a namespaced name that the person's own
-  OpenCode configuration or the project already uses refuses the session's packs** (`packNameConflict` in
-  `src/agents/opencode.ts`): Hangar reads names only (agent, mode and command files by path or `name:`, the
-  `name:` of skills, including `.claude/skills` and `.agents/skills`, and the `agent`, `mode` and `command` keys
-  of `opencode.json`/`opencode.jsonc`) from the global config folder, `~/.opencode`, and every `.opencode`
-  folder and config file from the cwd up, and says which file has it; nothing else in those files is read out
-  or logged. Checked with the review's repro and OpenCode 1.19.6: the person's `deployer` keeps its prompt, mode
+  items itself (`crew-core:tester`), so its names stay. At every OpenCode launch and resume, **a namespaced name
+  that the person's own OpenCode configuration or the project already uses refuses the session's packs**
+  (`packNameConflict` and `opencodeResolvedNames` in `src/agents/opencode.ts`). OpenCode itself says which names
+  it has: the pinned binary's `opencode debug config` and `opencode debug skill`, run one after the other (two at
+  once fail at 1.19.6) in the session's cwd with the person's environment, so without Hangar's
+  `OPENCODE_CONFIG_DIR` and session config, with `OPENCODE_DISABLE_AUTOUPDATE` and the launch's npm backoff.
+  That covers whatever OpenCode reads, with no list of places in Hangar to fall behind: the global, managed
+  (`/etc/opencode`, `%ProgramData%\opencode`) and project folders, `OPENCODE_CONFIG`, `OPENCODE_CONFIG_CONTENT`,
+  remote configs (`<url>/.well-known/opencode`, the organization's), `skills.paths` and `skills.urls`, and any
+  frontmatter YAML reads (a `name:` with a comment, or after 8 KiB). A hand-written reader of those places, in
+  earlier versions of this branch, missed each of the last ones. Only the `agent`, `mode` and `command` keys and
+  the skills' names are kept; the rest of the output, which can hold the person's keys, is never logged, stored
+  or shown, and the refusal names only the item. **It fails closed**: if the resolver fails, takes more than 15 s
+  or prints something that doesn't parse, the session starts without packs and says why. Resolving reads what a
+  launch would (the person's plugins load, as they would in the session). A remote config can still change
+  between this check and the launch a second later; Hangar can't close that gap, and says so here. Checked with
+  the review's repro and OpenCode 1.19.6: the person's `deployer` keeps its prompt, mode
   and rules, the pack's `crew-java-deployer` asks before `bash` (the person's global `ask`), and a `deployer` of
-  the person's named `crew-java-deployer` refuses the launch. Packs' prose refers to roles (`tester`), which the
-  agent matches to the namespaced subagents as Claude Code does to `crew-core:tester`. The written YAML holds only double-quoted keys and strings (JSON's escapes, plus `\u` for line and
+  the person's named `crew-java-deployer` refuses the launch, as do one in `OPENCODE_CONFIG_CONTENT`, the managed
+  folder (`OPENCODE_TEST_MANAGED_CONFIG_DIR`), a commented `name:`, a `name:` after 9000 bytes and a project
+  skill (`test/agents/opencode-packs-offline.test.ts`). The written YAML holds only double-quoted keys and strings (JSON's escapes, plus `\u` for line and
   format characters), so an anchor, alias or tag in a value is plain text to any parser. It never contains `---`:
   Claude Code 2.1.358 ends frontmatter at the first `---` anywhere (`^---\s*\n([\s\S]*?)---`), so a value of
   `agent---a` broke the YAML and the agent lost its `tools` limit; each `-` of a run of three or more is written

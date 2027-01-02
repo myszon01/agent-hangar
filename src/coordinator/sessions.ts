@@ -18,7 +18,7 @@ import { constants as osConstants, homedir } from 'node:os';
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LaunchRefusedError, type AgentAdapter, type AgentAdapters, type LaunchInput, type LaunchSpec } from '../agents/adapter.ts';
+import { LaunchRefusedError, type AgentAdapter, type AgentAdapters, type LaunchInput, type LaunchSpec, type AgentInstall } from '../agents/adapter.ts';
 import { PackRefusedError } from '../packs/tarball.ts';
 import type { PackStore } from '../packs/store.ts';
 import type { PackChoice, PackView } from '../protocol/packs.ts';
@@ -471,7 +471,7 @@ export class SessionManager {
   }
 
   /** Renders the session's packs into its folder for this run (section 9); a pack gone since is an error. */
-  async #applyPacks(record: SessionRecord, adapter: AgentAdapter, sessionDir: string): Promise<LaunchInput['packs']> {
+  async #applyPacks(record: SessionRecord, adapter: AgentAdapter, install: AgentInstall, sessionDir: string): Promise<LaunchInput['packs']> {
     if (record.packs === undefined || record.packs.length === 0) return undefined;
     const takes = adapter.packs(this.#env());
     if ('none' in takes) throw new SessionError('launch_refused', takes.none);
@@ -482,7 +482,8 @@ export class SessionManager {
       // By name, as Hangar has each pack now (a new pin after an upgrade, an edited development folder); the
       // record then says what this run got.
       const applied = store.apply(record.packs.map((p) => p.name), takes.layout, sessionDir);
-      const conflict = adapter.packNameConflict?.(applied.names, { cwd: record.cwd, env: this.#env() });
+      // The agent's own view of the person's config decides (OpenCode merges same-named items; section 9).
+      const conflict = await adapter.packNameConflict?.(applied.names, { cwd: record.cwd, env: this.#env(), install });
       if (conflict !== undefined) throw new PackRefusedError(conflict);
       record.packs = applied.choices;
       return { folders: applied.folders, ...(applied.instructionsFile !== undefined && { instructionsFile: applied.instructionsFile }) };
@@ -506,7 +507,7 @@ export class SessionManager {
     }
     const sessionDir = path.join(this.#o.paths.state, 'sessions', record.id);
     mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
-    const packs = await this.#applyPacks(record, adapter, sessionDir);
+    const packs = await this.#applyPacks(record, adapter, install, sessionDir);
     let spec: LaunchSpec;
     try {
       spec = adapter.buildLaunch({ install, sessionId: record.id, cwd: record.cwd, sessionDir, notifyCommand: this.#notifyCommand(host.info.versionId), ...(resume !== undefined && { resume }), ...(record.model !== undefined && { model: record.model }), ...(packs !== undefined && { packs }), env: this.#env() });
