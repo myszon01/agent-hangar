@@ -201,7 +201,7 @@ describe('prefs and the stored file', () => {
       { account: { agent: 'codex', configDir: '/d', defaultDir: true, provider: { kind: 'router', host: 'https://x/y' } } },
       'junk',
     ] });
-    assert.deepEqual(file.prefs, { codexPlanLimits: true, warnPercent: 90 });
+    assert.deepEqual(file.prefs, { codexPlanLimits: true, warnPercent: 90, providers: [] });
     assert.equal(file.accounts.length, 1);
     assert.equal(file.accounts[0]!.account.key, accountKey('claude', '/c', { kind: 'router', host: 'gw.example' }));
     assert.deepEqual(file.accounts[0]!.report, { windows: [{ key: 'five_hour', usedPercent: 1000, resetsAtMs: 1 }] });

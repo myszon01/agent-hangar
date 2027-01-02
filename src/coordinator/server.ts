@@ -332,7 +332,7 @@ export class CoordinatorServer {
       if (parts.length === 3 && method === 'GET') return sendJson(res, 200, usage.view());
       if (parts.length === 4 && parts[3] === 'prefs' && method === 'PATCH') {
         const patch = parseUsagePrefsPatch(await readJsonBody(req));
-        if (patch === undefined) throw new HttpError(400, 'bad_request', `expected {codexPlanLimits?: boolean, warnPercent?: ${USAGE_LIMITS.warnPercent.min} to ${USAGE_LIMITS.warnPercent.max}}`);
+        if (patch === undefined) throw new HttpError(400, 'bad_request', `expected {codexPlanLimits?: boolean, warnPercent?: ${USAGE_LIMITS.warnPercent.min} to ${USAGE_LIMITS.warnPercent.max}, providers?: ["<pack>/<id>", …]}`);
         return sendJson(res, 200, usage.setPrefs(patch));
       }
       throw notFound();

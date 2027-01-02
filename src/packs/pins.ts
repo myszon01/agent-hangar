@@ -18,10 +18,11 @@ export interface PackPin {
   firstParty: true;
 }
 
-/** Every first-party pack, by name: hangar-crew's packs/ (crew-core, and the language packs that require it). */
+/** Every first-party pack, by name: hangar-crew's packs/ (crew-core, the language packs that require it, and crew-usage-litellm). */
 export const PACK_PINS: Readonly<Record<string, PackPin>> = Object.freeze({
   'crew-core': { package: '@myszon01/crew-core', version: '0.1.0', integrity: null, firstParty: true },
   'crew-java': { package: '@myszon01/crew-java', version: '0.1.0', integrity: null, firstParty: true },
   'crew-terraform': { package: '@myszon01/crew-terraform', version: '0.1.0', integrity: null, firstParty: true },
   'crew-typescript': { package: '@myszon01/crew-typescript', version: '0.1.0', integrity: null, firstParty: true },
+  'crew-usage-litellm': { package: '@myszon01/crew-usage-litellm', version: '0.1.0', integrity: null, firstParty: true },
 });

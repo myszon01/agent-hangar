@@ -15,11 +15,15 @@ import {
   type UsageWindowView,
 } from '../../src/protocol/usage.ts';
 import { formatUsd } from '../../src/protocol/spend.ts';
+import type { ProviderCardView, ProviderView } from '../../src/protocol/usage-provider.ts';
 import { api } from './api.ts';
 
 export interface UsageState {
   cards: UsageCardView[];
   prefs: UsagePrefs;
+  /** Usage-provider extensions (usage-provider/1): absent from an older coordinator. */
+  providers?: ProviderView[];
+  providerCards?: ProviderCardView[];
 }
 
 const OPEN_KEY = 'agent-hangar.usage-open';
@@ -39,7 +43,7 @@ function clock(ms: number, withDay: boolean): string {
   return new Date(ms).toLocaleString(undefined, withDay ? { weekday: 'short', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' });
 }
 
-function percentText(w: UsageWindowView): string {
+function percentText(w: { usedPercent: number }): string {
   return `${Number.isInteger(w.usedPercent) ? w.usedPercent : w.usedPercent.toFixed(1)}%`;
 }
 
@@ -55,7 +59,7 @@ export function usageSummary(cards: readonly UsageCardView[]): string {
     .join(' · ');
 }
 
-function WindowRow({ w, now }: { w: UsageWindowView; now: number }) {
+function WindowRow({ w, now }: { w: Omit<UsageWindowView, 'key'> & { key: string }; now: number }) {
   const shown = Math.min(100, w.usedPercent);
   const dollars = w.usedMicroUsd !== undefined && w.limitMicroUsd !== undefined ? ` (${formatUsd(w.usedMicroUsd)} of ${formatUsd(w.limitMicroUsd)}${w.period !== undefined ? `, ${w.period}` : ''})` : '';
   return (
@@ -99,6 +103,82 @@ function Card({ card, now }: { card: UsageCardView; now: number }) {
         {card.asOfMs !== null && card.windows.length > 0 && <> {fromLog ? `As of ${clock(card.asOfMs, now - card.asOfMs > 86_400_000)}.` : `${updatedText(card.asOfMs, now).replace(/^u/, 'U')}.`}</>}
       </p>
     </section>
+  );
+}
+
+function ProviderCard({ card, now }: { card: ProviderCardView; now: number }) {
+  return (
+    <section className="usage-card" aria-label={`${card.title} usage`}>
+      <h3>{card.title}</h3>
+      <div className="note usage-where">{card.source}</div>
+      {card.windows.length > 0 && (
+        <ul className="usage-windows">
+          {card.windows.map((w) => (
+            <WindowRow key={w.key} w={w} now={now} />
+          ))}
+        </ul>
+      )}
+      {card.spend !== undefined && card.spend.budgetMicroUsd === undefined && <p className="note">Spend {formatUsd(card.spend.usedMicroUsd)}, no budget set.</p>}
+      {card.limits !== undefined && (
+        <p className="note">
+          Rate limits: {[card.limits.rpm !== undefined ? `${card.limits.rpm.toLocaleString()} requests/min` : '', card.limits.tpm !== undefined ? `${card.limits.tpm.toLocaleString()} tokens/min` : ''].filter((t) => t !== '').join(', ')}.
+        </p>
+      )}
+      <p className="note">
+        {card.note !== undefined && <>From the extension: {card.note} </>}
+        {`${updatedText(card.asOfMs, now).replace(/^u/, 'U')}.`}
+      </p>
+    </section>
+  );
+}
+
+/** Each usage provider a loaded pack declares: off until the person turns it on, with what it runs and its last outcome. */
+function Providers({ providers, enabled, onChanged }: { providers: ProviderView[]; enabled: string[]; onChanged: () => void }) {
+  const [error, setError] = useState<string | undefined>();
+  // Shown at once; the coordinator's answer (the next state) confirms it, or puts it back.
+  const [shown, setShown] = useState<Record<string, boolean>>({});
+  const enabledKey = enabled.join(',');
+  useEffect(() => setShown({}), [enabledKey]);
+  const set = async (key: string, on: boolean) => {
+    setError(undefined);
+    setShown((s) => ({ ...s, [key]: on }));
+    try {
+      await api('PATCH', '/api/usage/prefs', { providers: on ? [...enabled, key] : enabled.filter((k) => k !== key) });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+    onChanged();
+  };
+  if (providers.length === 0) return null;
+  return (
+    <div className="usage-prefs" aria-label="Usage extensions">
+      <h3>Usage extensions</h3>
+      {providers.map((p) => {
+        const id = `usage-provider-${p.key.replace(/[^a-z0-9]+/gi, '-')}`;
+        return (
+          <div key={p.key}>
+            <label className="usage-switch" htmlFor={id}>
+              <input id={id} type="checkbox" aria-describedby={`${id}-note`} checked={shown[p.key] ?? p.enabled} disabled={!p.enabled && p.unavailable !== undefined} onChange={(e) => void set(p.key, e.target.checked)} />
+              <span>
+                {p.label} (from {p.pack}, third-party)
+              </span>
+            </label>
+            <p className={`note${p.lastError !== undefined || p.unavailable !== undefined ? ' warn' : ''}`} id={`${id}-note`}>
+              {p.unavailable !== undefined
+                ? `Can't run: ${p.unavailable}.`
+                : `Third-party code: Hangar runs its script ${p.script} every ${p.intervalSeconds >= 120 ? `${Math.round(p.intervalSeconds / 60)} min` : `${p.intervalSeconds} s`} once you turn it on. It gets your PATH, home, locale and proxy settings${p.env.length > 0 ? ` and ${p.env.join(', ')}` : ''}, none of your other environment; it keeps its own credentials, and Hangar shows only its answer.`}
+              {p.enabled && p.lastError !== undefined && ` Last run: ${p.lastError}.`}
+              {p.enabled && p.lastError === undefined && p.note !== undefined && ` ${p.note}`}
+            </p>
+          </div>
+        );
+      })}
+      {error !== undefined && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -190,7 +270,11 @@ export function UsagePanel({ usage, onChanged }: { usage: UsageState; onChanged:
           {usage.cards.map((c) => (
             <Card key={c.key} card={c} now={now} />
           ))}
+          {(usage.providerCards ?? []).map((c) => (
+            <ProviderCard key={c.key} card={c} now={now} />
+          ))}
           <Prefs prefs={usage.prefs} onChanged={onChanged} />
+          <Providers providers={usage.providers ?? []} enabled={usage.prefs.providers ?? []} onChanged={onChanged} />
         </>
       )}
     </section>

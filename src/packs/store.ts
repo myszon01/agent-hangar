@@ -35,6 +35,8 @@ export interface PackStoreOptions {
 interface Loaded {
   view: PackView;
   bundle?: Bundle;
+  /** The checked copy on disk (usage providers run from it). */
+  dir?: string;
 }
 
 /** What a launch gets: the folders to name with the agent's flags, one file with every pack's instructions, and what was applied. */
@@ -122,6 +124,27 @@ export class PackStore {
     return [...this.#packs.values()]
       .map((p) => (this.#refusals.has(p.view.name) ? { ...p.view, lastRefusal: this.#refusals.get(p.view.name)! } : p.view))
       .sort((a, b) => (a.name < b.name ? -1 : 1));
+  }
+
+  /**
+   * What to run for a pack's usage provider (usage-provider/1, section 6.13): its checked copy and the script in
+   * it. The copy is hashed again first and must be what was checked, so nothing another process changed there
+   * since the load runs. An error says why it can't run.
+   */
+  providerRun(pack: string, id: string): { ok: true; dir: string; script: string; args: string[]; env: string[] } | { ok: false; error: string } {
+    const loaded = this.#packs.get(pack);
+    if (loaded === undefined) return { ok: false, error: `the pack ${pack} isn't loaded` };
+    if (loaded.view.error !== undefined || loaded.dir === undefined) return { ok: false, error: `the pack ${pack} can't be used: ${loaded.view.error ?? 'it has no checked copy'}` };
+    const decl = loaded.view.usageProviders.find((p) => p.id === id);
+    if (decl === undefined) return { ok: false, error: `the pack ${pack} no longer declares it` };
+    let hash: string;
+    try {
+      hash = packContentHash(readPackFolder(loaded.dir));
+    } catch {
+      hash = '';
+    }
+    if (hash !== loaded.view.contentHash) return { ok: false, error: `the checked copy of ${pack} changed on disk; reload packs to check it again` };
+    return { ok: true, dir: loaded.dir, script: path.join(loaded.dir, ...decl.script.split('/')), args: [...decl.args], env: [...decl.env] };
   }
 
   /** Why a launch with `names` was refused, for their cards (section 9); `undefined` after one that worked. */
@@ -306,11 +329,12 @@ export class PackStore {
       commands: bundle.commands.map(item),
       agents: bundle.agents.map((a) => ({ ...item(a), ...(a.meta['mode'] !== undefined && { note: 'Its mode applies in OpenCode only (always subagent); Claude Code and pi ignore it.' }) })),
       executables: inspected.executables,
+      usageProviders: inspected.usageProviders.map((p) => ({ id: p.id, label: p.label, script: p.script, args: [...p.args], intervalSeconds: p.intervalSeconds, env: [...p.env] })),
       contentHash: inspected.contentHash,
       source,
       verified: trust.verified,
     };
-    return { view, bundle };
+    return { view, bundle, dir };
   }
 }
 
@@ -321,7 +345,7 @@ function choiceOf(view: PackView): PackChoice {
 function failed(candidate: PackCandidate, error: unknown): PackView {
   const source: PackSourceRef = candidate.source;
   const message = error instanceof PackRefusedError ? error.message : `it could not be read (${error instanceof Error ? error.message : String(error)})`;
-  return { name: candidate.name, version: candidate.version ?? '', description: '', requires: [], skills: [], commands: [], agents: [], executables: [], contentHash: '', source, verified: false, error: packText(message, 500) };
+  return { name: candidate.name, version: candidate.version ?? '', description: '', requires: [], skills: [], commands: [], agents: [], executables: [], usageProviders: [], contentHash: '', source, verified: false, error: packText(message, 500) };
 }
 
 /**

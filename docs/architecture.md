@@ -1450,15 +1450,48 @@ alternating by half a window, or alternating with none, each give one warning).
 **Stored** in `state/usage.json` (at most 50 accounts, the warned windows per account, when each was last used,
 the two prefs). A sign-in no session has launched with or reported for in 7 days has no card until one does. Rebuilt
 from checked parts when read back (`sanitizeUsageFile`). `GET /api/usage` gives the cards and prefs (also in
-`/api/state`), `PATCH /api/usage/prefs` takes `{codexPlanLimits?, warnPercent?}`, and SSE `usage.updated` says
+`/api/state`), `PATCH /api/usage/prefs` takes `{codexPlanLimits?, warnPercent?, providers?}`, and SSE `usage.updated` says
 they changed.
 
 **Later**, each needing a maintainer decision: an AWS usage view; router adapters through documented APIs with a
 key in the keychain; pi's `after_provider_response` rate-limit headers for API keys; the Console's organisation
 usage (an Admin API key in the keychain).
 
-**Usage-provider extensions** (`usage-provider/1`, planned for step 9, [14](#14-delivery-plan)). A pack can add a
-provider that reports usage Hangar can't read itself, LiteLLM being the reference extension in a separate pack.
+**Usage-provider extensions** (`usage-provider/1`, step 9b, [14](#14-delivery-plan)). A pack can add a
+provider that reports usage Hangar can't read itself, LiteLLM being the reference extension in a separate pack
+(hangar-crew's `crew-usage-litellm`).
+
+- **Declaration** (`src/protocol/usage-provider.ts`): the pack's `bundle.json` lists them under
+  `hangar.usageProviders`, at most 4, each `{id, label, command, intervalSeconds?}`: `id` lowercase letters, digits
+  and `-`; `command` a script under the pack's `usage/` folder (`.mjs`, `.cjs` or `.js`) and at most 8 plain
+  arguments; `intervalSeconds` 60 to 3600 (default 60); `env`, at most 8 variable names (`[A-Z][A-Z0-9_]{0,63}`)
+  it reads from the person's environment. Nothing else is accepted (no env values, no shell, no binary),
+  and a provider is named `<pack>/<id>`. It is code, so the pack policy ([9](#9-packs-hangar-crew)) treats the
+  script as an executable: allowed where a pack's code is, listed in the launcher's "Runs as code", and any other
+  file under `usage/` refuses the pack.
+- **The run** (`src/coordinator/usage-providers.ts`): Hangar's own Node runs the script from the pack's checked
+  copy, after hashing that copy again (a copy changed since it was loaded doesn't run, and the row says so), with
+  the declared arguments, the copy as cwd, an **allowlist** of the person's environment (`PROVIDER_BASE_ENV`: `PATH`, `HOME`, `USERPROFILE`,
+  `APPDATA`, `LOCALAPPDATA`, `SystemRoot`, `TEMP`/`TMP`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`,
+  `DBUS_SESSION_BUS_ADDRESS`, `LANG`, `LC_*`, `TZ`, the proxy variables in either case and `NODE_EXTRA_CA_CERTS`;
+  plus at most 8 names the provider declares in `env`, never `AGENT_HANGAR_*`), so the person's other secrets (cloud
+  keys, tokens) never reach it and the row lists what it asked for; the line
+  `usage-provider/1` on stdin and nothing else, in its own process group (its tree on Windows). At most one run
+  of a provider at a time, on its interval; ended with everything it started at 10 s or past 64 KiB of output.
+- **The answer**, one JSON object on stdout: `{protocol: "usage-provider/1", accounts: [{id, label, windows?:
+  [{key, label?, usedPercent, resetsAt?, windowMinutes?}], spend?: {usd, budgetUsd?, resetsAt?}, limits?: {rpm?,
+  tpm?}}], note?}`, or `{protocol, error}`. Up to 10 accounts and 6 windows each; percentages clamped to 0 to
+  1000, times in epoch seconds and only up to 40 days ahead, text stripped of control characters and bidirectional
+  marks and overrides and cut, and the dashboard renders all of it as text. A
+  budget becomes a **Budget** window (spend over budget), so the warning reads it like any other window. What
+  doesn't fit is dropped; an answer that isn't `usage-provider/1` is dropped whole, and its reason shown on the
+  provider's row.
+- **Where it goes**: a card per account in Account usage, titled `<label>: <account>` and labelled "Reported by
+  <pack>, third-party". The warning threshold applies, once per window and period as for the agents' windows;
+  an extension's usage belongs to no session, so its warning goes to the inbox of the **most recently started
+  running session**, and with none running the card alone shows "near limit" (the coordinator's log says so).
+  It never feeds the per-session spend cap (display and warning only). Enabling goes through `PATCH
+  /api/usage/prefs`, which needs the credential and the dashboard's own Origin like every state change.
 
 - **Delivery mode: Hangar runs the extension's command on an interval** (argv array, no shell; at most every
   60 s, a 10 s timeout, output capped at 64 KiB, nothing on stdin but a version line), rather than the extension
@@ -1470,7 +1503,9 @@ provider that reports usage Hangar can't read itself, LiteLLM being the referenc
   nothing. Each enabled extension has its own enablement, revoked by turning it off: Hangar stops running it at
   once and forgets its cards. If push is ever added, each extension gets its own revocable token, stored as a
   hash like the hook tokens (and this section changes with a maintainer decision).
-- **Never auto-installed or enabled**: a pack's provider is listed, and runs only after the person turns it on.
+- **Never auto-installed or enabled**: a pack's provider is listed, and runs only after the person turns it on
+  (`prefs.providers` in `usage.json`). One still turned on whose pack isn't loaded stays listed, so it can be
+  turned off.
 - **Untrusted output**: validated against the `usage-provider/1` shape, clamped as above, size-capped, and
   rate-limited; a malformed or oversized answer is dropped and said on the card.
 - **Cards** are labelled "reported by <extension>, third-party"; the warning applies; the spend cap does not by
@@ -1638,6 +1673,12 @@ Dropping an open item is logged and sent as a `warning` event. A file with a new
 same way, never downgraded. A session read back as `running` becomes `lost` until the host confirms it, and a
 persisted `running` lifecycle state becomes `unknown`. The sanitisers are in `src/protocol/storage.ts`.
 
+`usage.json` keeps the usage prefs (which usage providers are turned on, as `<pack>/<id>`) and the warned windows,
+never an extension's answer or anything of its credentials: a provider's key stays where the extension keeps it
+(the OS keychain, or the person's own environment), and its cards are rebuilt from its next answer. Usage-provider
+data is shown and warns; it never feeds the per-session spend cap, which reads only the spend the agent reports
+([6.12](#612-spend-as-reported-by-the-agent), [6.13](#613-account-usage)).
+
 ### 8.3 Settings layers
 
 Defaults → user config (`config/settings.json`) → project config (none in v0.1) → CLI flags. Security-relevant
@@ -1715,7 +1756,8 @@ Prompts, roles and skills are not part of this repository. They come from **Hang
 
 v0.1 loads hangar-crew's first-party packs: **crew-core** (planner, tester, developer and reviewer roles;
 `/plan` and `/build`; the `hangar-plan` skill and its scripts), and the language packs **crew-java**,
-**crew-terraform** and **crew-typescript** (a conventions skill and language roles each). A language pack declares
+**crew-terraform** and **crew-typescript** (a conventions skill and language roles each), and **crew-usage-litellm**
+(only a usage provider, [6.13](#613-account-usage)). A language pack declares
 `"hangar": { "requires": ["crew-core"] }` in its `bundle.json`, so choosing one brings crew-core with it, applied
 first. A requirement that is missing or in a cycle, or a pack that requires one that can't be used, is an error
 shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/protocol/packs.ts`).
@@ -1728,8 +1770,8 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
   not a special case.
   - **npm** (the default): each pack at the exact version pinned in `src/packs/pins.ts`, the one pin table, with
     the tarball's sha512 integrity next to it. A test checks that every first-party pack has an entry. The pinned
-    packages are hangar-crew's **source packages**, `@myszon01/crew-core`, `crew-java`, `crew-terraform` and
-    `crew-typescript`: the pack folder as it is in hangar-crew, with `files` limited to it, the `hangar-pack`
+    packages are hangar-crew's **source packages**, `@myszon01/crew-core`, `crew-java`, `crew-terraform`,
+    `crew-typescript` and `crew-usage-litellm`: the pack folder as it is in hangar-crew, with `files` limited to it, the `hangar-pack`
     keyword and `bundle.json`'s version, published by hangar-crew's tag-driven release next to its rendered
     per-agent packages (hangar-crew PR #21). The
     integrities are filled in at release ([14](#14-delivery-plan), step 10), because the 0.1.0 tarballs don't
@@ -1959,6 +2001,11 @@ How each agent takes packs for one session, as verified against the pinned versi
     refused, and its card lists every script and names the setting; with it on, the card says these are their own
     unverified scripts and lists each one. Code outside a skill is refused even there. Shell in a definition's text follows the same rule as a script. The scripts are helpers the agent may run under its own tool permissions, not code Hangar runs,
     and the launcher lists each one by path.
+  - A usage provider's script (`usage/*.mjs`, declared in `hangar.usageProviders`, [6.13](#613-account-usage))
+    follows the same rule, and unlike a skill script it is code Hangar runs, only once the person turns that
+    provider on in Account usage. A file under `usage/` that no provider declares refuses the pack. A pack that
+    adds only usage providers isn't offered in the launcher or the palette. What it reports is shown and warns,
+    and never feeds the spend cap.
   - Third-party packs, and the review-and-approve flow for anything that runs code, are v0.3.
 
 **Pack management after v0.1** (planned, not built): Hangar manages packs in general, not only the first-party
@@ -2074,7 +2121,7 @@ ingress) · terminal output ⇄ dashboard rendering · pack content ⇄ agents �
 | L8 | Command injection through names, cwd, args or hook-supplied IDs | Argument arrays only; IDs from hook payloads validated strictly and passed as `--resume=<id>` or after `--`; the one Windows `cmd.exe` fallback refuses metacharacters instead of escaping them; hook command strings use per-shell encoders ([10](#10-platform-notes)); session names are never put in argv. |
 | L9 | Resource exhaustion (huge output, many sessions, big payloads, idle connections) | The coordinator's HTTP server holds at most 256 connections, closes one after 10 s without a request, gives 10 s for headers and 30 s for a request, and holds at most 32 event streams, each re-checked on every heartbeat and closed when its credential expires or is revoked. The control handshake holds no state per challenge, so a flood of challenges doesn't stop `agent-hangar open` ([5.6](#56-dashboard-authentication)). **Accepted:** any local user can hold the 256 connections and so lock the user out of their own dashboard until they stop (the tool is local; the OS limits a user's sockets anyway). The CLI then says so plainly: "the coordinator (pid N) is running but refusing connections; another process may be flooding it". Ring buffer cap (one circular array per session, O(1) appends), frame and body limits (`ws` `maxPayload` 64 KiB so oversized messages are refused before buffering), max sessions and at most 32 kept exited sessions, a 128 KiB spawn cap, small pre-handshake frames and at most 8 handshakes at once, PTY pause/backpressure, slow-consumer drop, an 8 MiB per-connection send cap, log rotation ([5.1](#51-host-protocol-v1-coordinator--session-host)). |
 | L10 | Secrets leaking into logs or shared notes | Tokens never logged (a redaction helper wraps every logger call that could include headers or env); hook payload text is not logged unless debug is on; env passed to agents is the user's own environment plus the variables we add, listed exhaustively in each adapter (`AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL`, `AGENT_HANGAR_HOOK_TOKEN`, and per agent e.g. `OPENCODE_CONFIG`), never anything we read from config files. |
-| L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only the first-party packs (crew-core and the language packs), each pinned by exact version and an integrity hash shipped in our source and checked before the tarball is read, fetched with `npm pack --ignore-scripts` (nothing installed, no script run); links, traversal and oversized tarballs refused; hooks and MCP servers refused, in skill, command and agent frontmatter too; a pack restricts tools but never pre-approves them (a pack's OpenCode permission holds only `deny`, so the person's own rules still apply to the tools it lists; Claude Code's `allowed-tools` is dropped; no built-in agent name, OpenCode agents only as subagents), every rendered definition rebuilt by Hangar from an allowlist of keys holding only strings, and refused where an agent could read it differently; `@` references allowed only as plain relative paths; skill scripts and shell in a definition's text allowed only for such pinned first-party packs, or, when the person turns on `runUnverifiedDevelopmentScripts` in their own settings (off by default), their own development folder (labelled not verified), and listed in the launcher; applied per session in Hangar's own folder, never in the project or the agent's config; a pack whose names
+| L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only the first-party packs (crew-core, the language packs and crew-usage-litellm), each pinned by exact version and an integrity hash shipped in our source and checked before the tarball is read, fetched with `npm pack --ignore-scripts` (nothing installed, no script run); links, traversal and oversized tarballs refused; hooks and MCP servers refused, in skill, command and agent frontmatter too; a pack restricts tools but never pre-approves them (a pack's OpenCode permission holds only `deny`, so the person's own rules still apply to the tools it lists; Claude Code's `allowed-tools` is dropped; no built-in agent name, OpenCode agents only as subagents), every rendered definition rebuilt by Hangar from an allowlist of keys holding only strings, and refused where an agent could read it differently; `@` references allowed only as plain relative paths; skill scripts and shell in a definition's text allowed only for such pinned first-party packs, or, when the person turns on `runUnverifiedDevelopmentScripts` in their own settings (off by default), their own development folder (labelled not verified), and listed in the launcher; a usage provider's script under the same rule, run by Hangar only once the person turns it on, from the re-hashed checked copy, with no shell, an allowlist of the environment (never Hangar's variables or the person's other secrets), a 10 s and 64 KiB bound, and its answer validated as untrusted ([6.13](#613-account-usage)); applied per session in Hangar's own folder, never in the project or the agent's config; a pack whose names
 the person's own OpenCode configuration already has, as OpenCode itself resolves it, is refused at launch and
 resume, as it is when that check can't be made, and namespaced names must be unique across a session's packs. Pack text is shown as text, never HTML. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
 | L12 | Supply chain (PTY prebuilds, ws, xterm) | Few runtime dependencies (target: the PTY module (a node-pty fork, exact version, each bump's diff reviewed) and `ws` only, plus `@myszon01/agentic-bundle` (first-party, MIT, no dependencies, exact version) for packs, accepted in step 9; the SPA is bundled at build time); committed lockfile; an `npm-shrinkwrap.json` in the published package, since npm ignores a dependency's lockfile under `npx`; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (maintainer action). |
@@ -2224,9 +2271,9 @@ Small PRs, each green on all three OSes, each merged by the maintainer:
     fetched with `npm pack`, checked against the pinned integrity before reading, the pack policy, `GET
     /api/packs`, the launcher's Packs choice (with the reason next to it for an agent that takes none) and the
     palette's pack entries, applied per session through agentic-bundle ([9](#9-packs-hangar-crew)).
-  - **9b** (after 9a): **usage-provider extensions** (`usage-provider/1`, [6.13](#613-account-usage)), with
-    LiteLLM as the reference extension in a separate pack; each needs the maintainer's go-ahead, as the later
-    items of 6.13 do.
+  - **9b**: **usage-provider extensions** (`usage-provider/1`, [6.13](#613-account-usage)): the declaration in
+    the pack policy, the runner, `prefs.providers`, the cards and the warning, the Usage extensions list in Account
+    usage; with LiteLLM as the reference extension in hangar-crew's `crew-usage-litellm` pack.
 - **10. `doctor`**, packaging smoke test from a packed tarball. Release checklist: **fill in the pack
   integrities** in `src/packs/pins.ts` from the published 0.1.0 tarballs (`npm view <package>@0.1.0
   dist.integrity`, checked against a fresh `npm pack`), and check that `GET /api/packs` then shows each pack as

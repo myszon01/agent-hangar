@@ -252,9 +252,20 @@ export interface UsagePrefs {
   codexPlanLimits: boolean;
   /** Warn once per window and reset period at this percentage. */
   warnPercent: number;
+  /** The usage providers the person turned on (`<pack>/<id>`, usage-provider/1): none unless they do. */
+  providers: string[];
 }
 
-export const DEFAULT_USAGE_PREFS: UsagePrefs = Object.freeze({ codexPlanLimits: false, warnPercent: USAGE_LIMITS.warnPercent.default });
+export const DEFAULT_USAGE_PREFS: UsagePrefs = Object.freeze({ codexPlanLimits: false, warnPercent: USAGE_LIMITS.warnPercent.default, providers: [] as string[] });
+
+const MAX_PROVIDERS = 20;
+// Kept here rather than imported, so usage.ts stays free of usage-provider.ts (which imports it).
+const PROVIDER_KEY = /^(?:@[a-z0-9][a-z0-9._-]{0,60}\/)?[a-z0-9][a-z0-9._-]{0,80}\/[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
+
+function providerList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length > MAX_PROVIDERS || !value.every((k): k is string => typeof k === 'string' && k.length <= 200 && PROVIDER_KEY.test(k))) return undefined;
+  return [...new Set(value)];
+}
 
 export function isWarnPercent(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= USAGE_LIMITS.warnPercent.min && value <= USAGE_LIMITS.warnPercent.max;
@@ -264,7 +275,12 @@ export function isWarnPercent(value: unknown): value is number {
 export function parseUsagePrefsPatch(body: unknown): Partial<UsagePrefs> | undefined {
   if (!isRecord(body)) return undefined;
   const out: Partial<UsagePrefs> = {};
-  for (const key of Object.keys(body)) if (key !== 'codexPlanLimits' && key !== 'warnPercent') return undefined;
+  for (const key of Object.keys(body)) if (key !== 'codexPlanLimits' && key !== 'warnPercent' && key !== 'providers') return undefined;
+  if ('providers' in body) {
+    const list = providerList(body['providers']);
+    if (list === undefined) return undefined;
+    out.providers = list;
+  }
   if ('codexPlanLimits' in body) {
     if (typeof body['codexPlanLimits'] !== 'boolean') return undefined;
     out.codexPlanLimits = body['codexPlanLimits'];
@@ -353,7 +369,7 @@ export function updatedText(asOfMs: number, now: number): string {
 }
 
 /** A window's length, for telling a new period from the same one reported with a drifting reset time. */
-function windowMs(w: UsageWindow): number {
+function windowMs(w: WarnableWindow): number {
   if (w.windowMinutes !== undefined) return w.windowMinutes * 60_000;
   if (w.key === 'five_hour') return 5 * 3600_000;
   if (w.key === 'seven_day') return 7 * 86_400_000;
@@ -372,15 +388,29 @@ function windowMs(w: UsageWindow): number {
  * window and so no warning, except a gateway's spend limit.
  */
 export function windowsToWarn(account: AccountRef, report: UsageReport, warnPercent: number, warned: readonly string[], now: number): { warn: UsageWindow[]; warned: string[] } {
+  if (account.provider.kind === 'cloud') return warnWindows([], warnPercent, warned, now);
+  const windows = account.provider.kind === 'router' ? report.windows.filter((w) => w.key === 'spend_limit') : report.windows;
+  return warnWindows(windows, warnPercent, warned, now);
+}
+
+/** What the warning reads of a window: an agent's, or an extension's (usage-provider/1). */
+export interface WarnableWindow {
+  key: string;
+  usedPercent: number;
+  resetsAtMs: number | null;
+  windowMinutes?: number;
+}
+
+/** The warning's rule (windowsToWarn) for any reporter's windows, keyed `[a-z0-9_]{1,20}`. */
+export function warnWindows<W extends WarnableWindow>(windows: readonly W[], warnPercent: number, warned: readonly string[], now: number): { warn: W[]; warned: string[] } {
   const last = new Map<string, { reset: number | null; at: number; armed: boolean }>();
   for (const entry of warned) {
-    const m = /^([a-z_]{1,20})~(\d{1,16}|none)(?:~(\d{1,16}))?(~r)?$/.exec(entry);
+    const m = /^([a-z0-9_]{1,20})~(\d{1,16}|none)(?:~(\d{1,16}))?(~r)?$/.exec(entry);
     if (m !== null) last.set(m[1]!, { reset: m[2] === 'none' ? null : Number(m[2]) * 60_000, at: m[3] === undefined ? 0 : Number(m[3]) * 60_000, armed: m[4] !== undefined });
   }
-  const warn: UsageWindow[] = [];
-  if (account.provider.kind !== 'cloud') {
-    for (const w of report.windows) {
-      if (account.provider.kind === 'router' && w.key !== 'spend_limit') continue;
+  const warn: W[] = [];
+  {
+    for (const w of windows) {
       const previous = last.get(w.key);
       if (w.usedPercent < warnPercent) {
         if (previous !== undefined) previous.armed = true;
@@ -435,6 +465,8 @@ export interface StoredAccount {
 export interface UsageFile {
   prefs: UsagePrefs;
   accounts: StoredAccount[];
+  /** Per usage-provider card (`<provider>#<account>`): the windows already warned about, as in StoredAccount. */
+  providerWarned: { key: string; warned: string[] }[];
 }
 
 /** `unusedCardMs`: a sign-in no session has used or reported for this long has no card (client A, 8c). */
@@ -456,13 +488,23 @@ function storedWindow(raw: unknown): UsageWindow | undefined {
   return w;
 }
 
+/** A `warned` list read back (windowsToWarn's entries), bounded. */
+export function sanitizeWarned(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.filter((k): k is string => typeof k === 'string' && /^[a-z0-9_]{1,20}~(\d{1,16}|none)(~\d{1,16}(~r)?)?$/.test(k)).slice(-USAGE_FILE_LIMITS.maxWarned) : [];
+}
+
 /** state/usage.json read back: every part checked, unknown or broken parts dropped, sizes bounded. */
 export function sanitizeUsageFile(raw: unknown): UsageFile {
-  const out: UsageFile = { prefs: { ...DEFAULT_USAGE_PREFS }, accounts: [] };
+  const out: UsageFile = { prefs: { ...DEFAULT_USAGE_PREFS, providers: [] }, accounts: [], providerWarned: [] };
   if (!isRecord(raw)) return out;
   if (isRecord(raw['prefs'])) {
     if (typeof raw['prefs']['codexPlanLimits'] === 'boolean') out.prefs.codexPlanLimits = raw['prefs']['codexPlanLimits'];
     if (isWarnPercent(raw['prefs']['warnPercent'])) out.prefs.warnPercent = raw['prefs']['warnPercent'];
+    const providers = providerList(raw['prefs']['providers']);
+    if (providers !== undefined) out.prefs.providers = providers;
+  }
+  for (const w of Array.isArray(raw['providerWarned']) ? raw['providerWarned'].slice(0, USAGE_FILE_LIMITS.maxAccounts) : []) {
+    if (isRecord(w) && typeof w['key'] === 'string' && w['key'].length <= 260 && /^[@a-z0-9._/-]+#[a-z0-9_-]{1,40}$/.test(w['key'])) out.providerWarned.push({ key: w['key'], warned: sanitizeWarned(w['warned']) });
   }
   const seen = new Set<string>();
   for (const a of Array.isArray(raw['accounts']) ? raw['accounts'].slice(0, USAGE_FILE_LIMITS.maxAccounts) : []) {
@@ -482,7 +524,7 @@ export function sanitizeUsageFile(raw: unknown): UsageFile {
     }
     if (typeof a['asOfMs'] === 'number' && Number.isSafeInteger(a['asOfMs']) && a['asOfMs'] > 0) stored.asOfMs = a['asOfMs'];
     if (typeof a['usedMs'] === 'number' && Number.isSafeInteger(a['usedMs']) && a['usedMs'] > 0) stored.usedMs = a['usedMs'];
-    if (Array.isArray(a['warned'])) stored.warned = a['warned'].filter((k): k is string => typeof k === 'string' && /^[a-z_]{1,20}~(\d{1,16}|none)(~\d{1,16}(~r)?)?$/.test(k)).slice(-USAGE_FILE_LIMITS.maxWarned);
+    if (Array.isArray(a['warned'])) stored.warned = sanitizeWarned(a['warned']);
     out.accounts.push(stored);
   }
   return out;

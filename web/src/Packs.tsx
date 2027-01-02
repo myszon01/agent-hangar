@@ -3,7 +3,7 @@
  * against Hangar's pinned hash, or a development folder, not verified), what it adds, and every part of it that
  * runs as code. A pack that can't be used shows why and can't be chosen. Pack text is plain text, never HTML.
  */
-import { namespacedName, packOrder, type PackView } from '../../src/protocol/packs.ts';
+import { forSessions, namespacedName, packOrder, type PackView } from '../../src/protocol/packs.ts';
 
 /** The packs a choice brings in, requirements first (as the coordinator will apply them), or why it can't. */
 export function packChoice(packs: readonly PackView[], chosen: readonly string[]): { ok: true; order: string[] } | { ok: false; error: string } {
@@ -71,7 +71,7 @@ export function PackDetails({ pack }: { pack: PackView }) {
             {pack.source.kind === 'development' && <dd>Your own unverified scripts, allowed by runUnverifiedDevelopmentScripts in your settings:</dd>}
             {pack.executables.map((e) => (
               <dd key={e.path}>
-                <code>{e.path}</code> {e.kind === 'inline-shell' ? '(runs shell commands from its text before the prompt is sent)' : '(a skill script the agent can run)'}
+                <code>{e.path}</code> {e.kind === 'inline-shell' ? '(runs shell commands from its text before the prompt is sent)' : e.kind === 'usage-provider' ? '(a usage provider Hangar runs only once you turn it on in Account usage)' : '(a skill script the agent can run)'}
               </dd>
             ))}
           </>
@@ -82,7 +82,9 @@ export function PackDetails({ pack }: { pack: PackView }) {
 }
 
 export function PackPicker(props: { packs: PackView[] | undefined; chosen: string[]; onChange: (chosen: string[]) => void; unsupported: string | undefined; agentLabel: string }) {
-  const { packs, chosen } = props;
+  const { chosen } = props;
+  // A pack that only adds usage providers is turned on in Account usage, not in a session.
+  const packs = props.packs?.filter(forSessions);
   if (packs === undefined) return <p className="note">Loading packs…</p>;
   if (packs.length === 0) return null;
   const choice = packChoice(packs, chosen);

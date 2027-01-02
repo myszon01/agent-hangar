@@ -25,6 +25,8 @@ import { resolveSettings, type Settings, type SettingsLayer } from '../protocol/
 import { STORAGE_LIMITS, loadSettingsFile } from '../protocol/storage.ts';
 import { CredentialStore, HookTokens, LaunchCodes } from './auth.ts';
 import { UsageManager } from './usage.ts';
+import { ProviderRunner } from './usage-providers.ts';
+import type { AttentionSignal } from '../protocol/inbox.ts';
 import { InboxManager } from './inbox.ts';
 import { removeDiscovery, writeDiscovery } from './discovery.ts';
 import { EventLog } from './events.ts';
@@ -154,7 +156,9 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
   inbox.load();
   const hookTokens = new HookTokens(path.join(paths.state, 'tokens', 'hooks.json'));
   hookTokens.load();
-  const usage = new UsageManager({ state: paths.state, events, log, warn: (id, signal) => inbox.apply(id, [signal]) });
+  // An extension's warning has no session of its own: it goes to the latest running one (section 6.13).
+  let warnLatest: (signal: AttentionSignal) => boolean = () => false;
+  const usage = new UsageManager({ state: paths.state, events, log, warn: (id, signal) => inbox.apply(id, [signal]), warnLatest: (signal) => warnLatest(signal) });
   usage.load();
   // Packs are read when first asked for (GET /api/packs, or a launch with packs), not at start.
   const packs = new PackStore({
@@ -186,6 +190,26 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
     ...(options.agentEnv !== undefined && { env: options.agentEnv }),
   });
   sessions.load();
+  warnLatest = (signal) => {
+    const latest = sessions.views().filter((s) => s.status === 'running').sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0];
+    if (latest === undefined) return false;
+    inbox.apply(latest.id, [signal]);
+    return true;
+  };
+  // Usage providers (usage-provider/1): only those the person turned on, from the loaded packs.
+  const providers = new ProviderRunner({ packs, usage, env: options.agentEnv ?? process.env, log });
+  usage.setProviderSource(() => providers.declared(), (enabled) => {
+    void packs.load().then(() => {
+      providers.sync(enabled);
+      usage.publish();
+    });
+  });
+  if (usage.prefs.providers.length > 0) {
+    void packs.load().then(() => {
+      providers.sync(usage.prefs.providers);
+      usage.publish();
+    });
+  }
   let requestStop!: (value: { logout: boolean }) => void;
   const stopRequested = new Promise<{ logout: boolean }>((resolve) => (requestStop = resolve));
   const server = new CoordinatorServer({
@@ -270,6 +294,7 @@ async function startLocked(paths: HangarPaths, options: CoordinatorOptions, lock
       if (closed) return;
       closed = true;
       codes.clear();
+      providers.stop();
       await server.close();
       hosts.close();
       await sessions.flush();

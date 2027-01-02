@@ -420,7 +420,28 @@ from a local copy of hangar-crew, which Hangar labels **development, not verifie
     of `@opencode-ai/plugin` fails, which is expected. To run the automated version instead, in the clone:
     `AGENT_HANGAR_OPENCODE_BIN=$(command -v opencode) node --test test/agents/opencode-packs-offline.test.ts`
     (it fakes "offline" with a closed proxy; it takes about 5 seconds).
-11. Remove `developmentPacks` from `settings.json` and restart Hangar: the packs then show
+11. **Usage extension (LiteLLM).** The clone also has `crew-usage-litellm`, which only adds a usage provider. It
+    isn't in the launcher's Packs list. In **Account usage**, under **Usage extensions**, it is listed as **LiteLLM
+    (from crew-usage-litellm, third-party)**, turned **off**, and says it runs `usage/litellm.mjs` every 5 min with
+    your PATH, home, locale and proxy settings and `LITELLM_PROXY_URL`, `LITELLM_API_KEY`, none of your other
+    environment. Nothing has run yet.
+    - Without a LiteLLM proxy, start a stand-in in another terminal (it answers any request with one key at 92% of
+      its budget):
+
+      ```bash
+      node -e "require('http').createServer((q,s)=>{console.log(q.method,q.url,q.headers.authorization?'with a key':'no key');s.setHeader('Content-Type','application/json');s.end(JSON.stringify({info:{key_alias:'trial',spend:46,max_budget:50,budget_reset_at:new Date(Date.now()+864e5).toISOString(),rpm_limit:60}}))}).listen(4000,'127.0.0.1')"
+      ```
+
+    - Stop Hangar, and start it again from a shell with `LITELLM_PROXY_URL=http://127.0.0.1:4000` and
+      `LITELLM_API_KEY=sk-trial` set (a real proxy: its URL, and a **virtual** key, never the master key; the
+      pack's README says how to put the key in the keychain instead).
+    - Turn LiteLLM on. Within a few seconds a card **LiteLLM: trial** appears, "Reported by crew-usage-litellm,
+      third-party", with **Budget 92% near limit** ($46.00 of $50.00), "Rate limits: 60 requests/min." and "Key
+      from LITELLM_API_KEY, which is less safe than the keychain." With a session running, its inbox gets one
+      warning "LiteLLM: trial: Budget at 92%"; the stand-in's terminal shows one `GET /key/info with a key`.
+    - Stop the stand-in: at the next run (5 min) the row says "couldn't reach the proxy (ECONNREFUSED)", and the
+      card keeps the last answer. Turn LiteLLM off: its card goes at once, and nothing runs again.
+12. Remove `developmentPacks` from `settings.json` and restart Hangar: the packs then show
     "isn't released yet", because this build has no published pack to pin.
 
 ## 5. What Hangar writes, and how to remove everything
@@ -495,6 +516,8 @@ collect this for you, comes in step 10.)
   estimate (shown, never capped), and Codex reports none in dollars, so neither takes a cap.
 - Account usage shows only what an agent reports: nothing for OpenCode and pi, and Codex's only if you turn the
   unofficial log reader on. Claude Code reports plan limits only for Pro, Max and Ultra.
+- A usage extension's card is only as right as the extension: it is third-party data, shown and warned on, never
+  used for the spend cap. After an error the card keeps the last good answer (its "Updated" time says how old).
 - Codex, OpenCode and pi were checked against their sources at the versions in section 1 and tested with
   stand-ins, not yet with live logins; please report anything that differs.
 - You answer permission prompts in the terminal, not in the Inbox (deciding from Hangar is planned for v0.2).
