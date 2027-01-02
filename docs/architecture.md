@@ -1738,9 +1738,12 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
     (a checkout of hangar-crew's `packs/`). It replaces the pins, and every pack from it is labelled
     "development, not verified" in the launcher and the palette. It is read again each time the dashboard asks, so
     edits show without a restart. Its skill scripts are **off by default** (below).
-- **Fetch** (npm): `npm pack <package>@<exact version> --json --ignore-scripts --pack-destination <fresh folder>`,
-  an argument array with no shell, with the Windows npm shim resolved as for agents
-  ([10](#10-platform-notes)). No npm lifecycle script runs, and nothing is installed. The tarball's bytes are
+- **Fetch** (npm): `npm pack <package>@<exact version> --json --ignore-scripts --registry=https://registry.npmjs.org/
+  --@<scope>:registry=https://registry.npmjs.org/ --pack-destination <fresh folder>`, an argument array with no
+  shell, with the Windows npm shim resolved as for agents ([10](#10-platform-notes)), run **in** that fresh empty
+  folder, never in the coordinator's working directory, so a project's `.npmrc` can't point it elsewhere. The
+  registry is named for the scope too, because a `@scope:registry` line in a user's `.npmrc` beats a plain
+  `--registry`, and registry settings in the environment are dropped. No npm lifecycle script runs, and nothing is installed. The tarball's bytes are
   checked against the pinned integrity **before anything in them is read**, then kept in
   `<state>/packs/tarballs/` and checked again at each load.
 - **Read** (`src/packs/tarball.ts`, `src/packs/folder.ts`): only plain files and folders under npm's `package/`.
@@ -1748,14 +1751,19 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
   absolute paths, drive letters, `..`, `.`, backslashes, control characters, Windows-reserved names and
   characters, a path twice (also differing only in case), and a file that is also a folder. Caps: 400 files,
   512 KiB a file, 4 MiB unpacked, 2 MiB packed, 200 characters and 8 levels a path (`PACK_LIMITS`). A
-  development folder is walked with `lstat`, and a link anywhere in it (or a junction) is refused. The checked
-  files are written to `<state>/packs/source/<name>-<hash>/` (folders 0700, files 0600), and agentic-bundle reads
-  them only from there.
+  development folder is walked with `lstat`, and a link anywhere in it (or a junction) is refused. Each file is
+  then opened with `O_NOFOLLOW` where the system has it, and the open handle must be the file `lstat` saw (same
+  device and inode, still a plain file, read through that handle up to the size cap); a folder must be the same
+  before and after it is listed. A folder swapped and swapped back while it is listed is a **known limit of
+  development packs**, which are the person's own folder and labelled not verified. The checked files are written
+  **afresh at every load** to `<state>/packs/source/<name>-<hash>/` (folders 0700, files 0600), never reused from
+  an earlier load, and agentic-bundle reads them only from there; that copy is hashed again after it is read and
+  must match. Rendering works from what was read into memory, so nothing on disk reaches a session after that.
 - **Load**: read `bundle.json`, check the pack's name and version against the pin, and list its skills, commands
   and agents with their names and descriptions. List every executable part (skill `scripts/`, any file marked
   executable, any script by extension). Compute a content hash: sha256 over the sorted paths, sizes and bytes.
   `GET /api/packs` returns, for each pack, its name, version, description, requirements, skills, commands and
-  agents, executables, content hash, source (npm package and version, or the development folder), `verified`,
+  agents, executables (shell in a skill's or command's text included, below), content hash, source (npm package and version, or the development folder), `verified`,
   and the error that stops it, if any. The launcher and the palette show all of it as plain text, never HTML.
 - **Apply**: the launcher's Packs choice sends `packs` in the launch request. The coordinator resolves the
   requirements and records the packs on the session as **data**, in load order: for each, a `PackChoice` of name,
@@ -1770,7 +1778,16 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
   way (`lstat` of each folder), nothing already at that path (the file is created exclusively), and caps of 1600 entries, 1 MiB an entry and 16 MiB in
   all. A rendered entry the agent would read as configuration or code of its own is refused too
   (`renderedEntryError` in `src/packs/policy.ts`: an `opencode.json` or `plugin/` folder for OpenCode,
-  `extensions/` for pi, `hooks/`, `.mcp.json` or a manifest declaring hooks or servers for Claude Code). The folder goes when the session is removed. The packs' `AGENTS.md` go into
+  `extensions/` for pi, `hooks/`, `.mcp.json` or a manifest declaring hooks or servers for Claude Code). **A pack
+  may restrict tools, never pre-approve them** (`withoutGrants` in `src/packs/policy.ts`, applied to every rendered
+  skill, command and agent before it is written): in an OpenCode agent's `permission:` every `allow` becomes
+  `ask`, except for tools that only read (`read`, `grep`, `glob`, `list`, `todoread`, `todowrite`), so `bash`,
+  `edit`, `write`, `patch`, `webfetch`, `websearch`, `task`, MCP tools and `"*"` ask; `deny` and `ask` stay, and a
+  permission block Hangar can't read line by line is refused. agentic-bundle writes such a block from a pack
+  agent's `tools` (crew-core's developer got `bash: allow` and `edit: allow`; OpenCode 1.19.6's `debug agent` now
+  shows them as `ask`). For Claude Code, `allowed-tools` (which agentic-bundle renders from a command's `tools`,
+  and which a `SKILL.md` can carry as is) and `permissionMode` are dropped from commands, skills and agents; an
+  agent's `tools:` stays, because it only restricts. The folder goes when the session is removed. The packs' `AGENTS.md` go into
   one `instructions.md` there, requirements first. agentic-bundle is pinned exactly (0.3.3) and used only
   through its public API (`render`, `loadBundle`, `validateBundle`), all in `src/packs/bundle-adapter.ts`.
   `render(bundle, target, { dir, instructions: 'omit' })` returns the session folder's files and writes
@@ -1794,12 +1811,25 @@ How each agent takes packs for one session, as verified against the pinned versi
     planned route: a pack's servers through Hangar's MCP gateway ([2.7](#27-where-the-later-services-live)), never written into an
     agent's config. So are agent configuration files (`.mcp.json`, `opencode.json`,
     `config.toml`). hangar-crew's packs all have an empty `mcp.json`.
+  - **No hooks or servers hidden in Markdown**: a `hooks` or `mcpServers` (`mcp_servers`, `mcp`) key anywhere in a
+    skill's, command's or agent's frontmatter refuses the pack, for every pack and source, checked on the files
+    (`markdownCode`) and again on what agentic-bundle parsed (`refuseBundleGrants`). Claude Code 2.1.358 does read
+    these keys: its frontmatter help has "Hooks registered while this skill is active. Same shape as settings.json
+    `hooks`" and "Hooks registered while this agent runs", and it has a message for invalid hooks in an agent. Its
+    strings also say some agent fields are "ignored for plugin agents" (which ones could not be told from the
+    binary), so Hangar refuses the keys rather than rely on that.
+  - **Shell in a skill's or command's text is code**: Claude Code 2.1.358 runs `` !`command` `` (at the start of a
+    line or after a space) and a ```` ```! ```` fenced block before the prompt is sent (its patterns, from the
+    binary: ``(?<=^|\s)!`([^`]+)` `` and ```` ```!\s*\n?([\s\S]*?)\n?``` ````). A skill or command with either
+    is listed with the pack's executables ("runs shell commands from its text") and allowed only where scripts
+    are, below. None of hangar-crew's packs uses it: the only `` !` `` in them are code spans in crew-typescript's
+    agents (`` `!` ``), which the pattern doesn't match, and agents are not expanded.
   - Skill scripts (crew-core's `skills/hangar-plan/scripts/*.mjs`) are allowed **only for first-party packs**
     whose tarball matched the integrity shipped in Agent Hangar's own source. The one exception is explicit: the
     person's own development folder, and only when they set `runUnverifiedDevelopmentScripts: true` in their own
     `config/settings.json` (off by default; never from the dashboard). Until then a development pack with scripts is
     refused, and its card lists every script and names the setting; with it on, the card says these are their own
-    unverified scripts and lists each one. Code outside a skill is refused even there. The scripts are helpers the agent may run under its own tool permissions, not code Hangar runs,
+    unverified scripts and lists each one. Code outside a skill is refused even there. Shell in a skill's or command's text follows the same rule as a script. The scripts are helpers the agent may run under its own tool permissions, not code Hangar runs,
     and the launcher lists each one by path.
   - Third-party packs, and the review-and-approve flow for anything that runs code, are v0.3.
 
@@ -1916,7 +1946,7 @@ ingress) · terminal output ⇄ dashboard rendering · pack content ⇄ agents �
 | L8 | Command injection through names, cwd, args or hook-supplied IDs | Argument arrays only; IDs from hook payloads validated strictly and passed as `--resume=<id>` or after `--`; the one Windows `cmd.exe` fallback refuses metacharacters instead of escaping them; hook command strings use per-shell encoders ([10](#10-platform-notes)); session names are never put in argv. |
 | L9 | Resource exhaustion (huge output, many sessions, big payloads, idle connections) | The coordinator's HTTP server holds at most 256 connections, closes one after 10 s without a request, gives 10 s for headers and 30 s for a request, and holds at most 32 event streams, each re-checked on every heartbeat and closed when its credential expires or is revoked. The control handshake holds no state per challenge, so a flood of challenges doesn't stop `agent-hangar open` ([5.6](#56-dashboard-authentication)). **Accepted:** any local user can hold the 256 connections and so lock the user out of their own dashboard until they stop (the tool is local; the OS limits a user's sockets anyway). The CLI then says so plainly: "the coordinator (pid N) is running but refusing connections; another process may be flooding it". Ring buffer cap (one circular array per session, O(1) appends), frame and body limits (`ws` `maxPayload` 64 KiB so oversized messages are refused before buffering), max sessions and at most 32 kept exited sessions, a 128 KiB spawn cap, small pre-handshake frames and at most 8 handshakes at once, PTY pause/backpressure, slow-consumer drop, an 8 MiB per-connection send cap, log rotation ([5.1](#51-host-protocol-v1-coordinator--session-host)). |
 | L10 | Secrets leaking into logs or shared notes | Tokens never logged (a redaction helper wraps every logger call that could include headers or env); hook payload text is not logged unless debug is on; env passed to agents is the user's own environment plus the variables we add, listed exhaustively in each adapter (`AGENT_HANGAR_SESSION_ID`, `AGENT_HANGAR_URL`, `AGENT_HANGAR_HOOK_TOKEN`, and per agent e.g. `OPENCODE_CONFIG`), never anything we read from config files. |
-| L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only the first-party packs (crew-core and the language packs), each pinned by exact version and an integrity hash shipped in our source and checked before the tarball is read, fetched with `npm pack --ignore-scripts` (nothing installed, no script run); links, traversal and oversized tarballs refused; hooks and MCP servers refused; skill scripts allowed only for such pinned first-party packs, or, when the person turns on `runUnverifiedDevelopmentScripts` in their own settings (off by default), their own development folder (labelled not verified), and listed in the launcher; applied per session in Hangar's own folder, never in the project or the agent's config. Pack text is shown as text, never HTML. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
+| L11 | Malicious or compromised pack content | The pack policy of [9](#9-packs-hangar-crew): v0.1 loads only the first-party packs (crew-core and the language packs), each pinned by exact version and an integrity hash shipped in our source and checked before the tarball is read, fetched with `npm pack --ignore-scripts` (nothing installed, no script run); links, traversal and oversized tarballs refused; hooks and MCP servers refused, in skill, command and agent frontmatter too; a pack restricts tools but never pre-approves them (an OpenCode `allow` becomes `ask` except for read-only tools, Claude Code's `allowed-tools` is dropped); skill scripts and shell in a skill's or command's text allowed only for such pinned first-party packs, or, when the person turns on `runUnverifiedDevelopmentScripts` in their own settings (off by default), their own development folder (labelled not verified), and listed in the launcher; applied per session in Hangar's own folder, never in the project or the agent's config. Pack text is shown as text, never HTML. Prompts are still instructions to an agent: agent permission systems, not Hangar, are the runtime limit. |
 | L12 | Supply chain (PTY prebuilds, ws, xterm) | Few runtime dependencies (target: the PTY module (a node-pty fork, exact version, each bump's diff reviewed) and `ws` only, plus `@myszon01/agentic-bundle` (first-party, MIT, no dependencies, exact version) for packs, accepted in step 9; the SPA is bundled at build time); committed lockfile; an `npm-shrinkwrap.json` in the published package, since npm ignores a dependency's lockfile under `npx`; `npm ci` in CI; licenses limited to MIT/Apache-2.0/BSD/ISC; npm provenance on release (maintainer action). |
 | L13 | A second coordinator or an old host squats the endpoint, or another user binds the port of a coordinator that died | Discovery file and host handshake carry instance IDs and protocol versions; a coordinator holds `<state>/coordinator.lock` for its lifetime, so a second one can't run on the same state ([8.2](#82-files)); the coordinator refuses a host it didn't verify; the endpoint path is per-user and per-state-directory. The CLI trusts `coordinator.json` only if its PID is alive with the recorded process identity and the server proves the control secret in the control handshake ([5.6](#56-dashboard-authentication)); the secret is never sent, and `/api/health` reveals nothing a squatter could copy. **Accepted**: after a port fallback ([8.3](#83-settings-layers)) a bookmark to `:4317` may reach whoever holds that port later; launch links always carry the actual port, and a bookmark carries no credential. |
 

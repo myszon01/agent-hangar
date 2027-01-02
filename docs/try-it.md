@@ -396,7 +396,7 @@ from a local copy of hangar-crew, which Hangar labels **development, not verifie
    each labelled **development, not verified**. Open **What crew-core adds**: it lists its skill, the `build` and
    `plan` commands, the planner, tester, developer and reviewer agents, and under **Runs as code** "Your own
    unverified scripts, allowed by runUnverifiedDevelopmentScripts in your settings" and the seven
-   `skills/hangar-plan/scripts/*.mjs` files. The language packs say "Nothing: no scripts, hooks or MCP servers."
+   `skills/hangar-plan/scripts/*.mjs` files. The language packs say "Nothing: no scripts, shell in its text, hooks or MCP servers."
 4. Tick **crew-java**: crew-core is ticked too, greyed, with "Added because a chosen pack requires it."
    Untick crew-java, tick **crew-core** alone, pick **Claude Code** and your trial folder, and **Start session**.
    The session header says **Packs: crew-core**.

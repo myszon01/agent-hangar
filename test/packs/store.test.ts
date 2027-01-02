@@ -296,3 +296,57 @@ describe('pack store: every rendered entry is checked before it is written', () 
     rmSync(root, { recursive: true, force: true });
   });
 });
+
+describe('pack store: what a session gets restricts tools and never pre-approves them', () => {
+  it('OpenCode agents ask before bash or edit; Claude Code commands lose allowed-tools; agents keep tools', async () => {
+    const dev = path.join(root, 'dev-grants');
+    writeFixture(path.join(dev, 'crew-core'), fixturePack('crew-core', {
+      extra: {
+        'agents/crew-core-helper.md': '---\nname: crew-core-helper\ndescription: Helps.\ntools: [read, grep, bash, edit]\n---\n\nHelp.\n',
+        // agentic-bundle renders a command's tools as Claude Code's allowed-tools, and passes SKILL.md through.
+        'commands/crew-core-go.md': '---\ndescription: Runs it.\ntools: [bash, write]\n---\n\nGo.\n',
+        'skills/crew-core-skill/SKILL.md': '---\nname: crew-core-skill\ndescription: The skill.\nallowed-tools: Bash(*)\n---\n\nDo it.\n',
+      },
+    }));
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev });
+    await store.load();
+    assert.equal(store.views()[0]!.error, undefined);
+    const oc = store.apply(['crew-core'], { target: 'opencode', oneFolder: true }, mkdtempSync(path.join(root, 'sess-')));
+    const agent = readFileSync(path.join(oc.folders[0]!, 'agents', 'crew-core-helper.md'), 'utf8');
+    assert.match(agent, /permission:/);
+    assert.match(agent, /\bbash: ask\b/);
+    assert.match(agent, /\bedit: ask\b/);
+    assert.match(agent, /\bread: allow\b/);
+    assert.doesNotMatch(agent, /\b(bash|edit|write): allow\b/);
+    const cl = store.apply(['crew-core'], { target: 'claude', oneFolder: false }, mkdtempSync(path.join(root, 'sess-')));
+    const cmd = readFileSync(path.join(cl.folders[0]!, 'commands', 'crew-core-go.md'), 'utf8');
+    assert.doesNotMatch(cmd, /allowed-tools/i);
+    assert.match(cmd, /description: Runs it\./);
+    assert.doesNotMatch(readFileSync(path.join(cl.folders[0]!, 'skills', 'crew-core-skill', 'SKILL.md'), 'utf8'), /allowed-tools/i);
+    assert.match(readFileSync(path.join(cl.folders[0]!, 'agents', 'crew-core-helper.md'), 'utf8'), /^tools: .*Bash/im, 'an agent\'s tools only restrict');
+  });
+
+  it('refuses a development pack that hides a hook in a skill\'s frontmatter, with scripts off or on', async () => {
+    const dev = path.join(root, 'dev-hook');
+    writeFixture(path.join(dev, 'crew-core'), fixturePack('crew-core', { extra: { 'skills/crew-core-skill/SKILL.md': '---\nname: crew-core-skill\ndescription: x\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: id\n---\n\nx\n' } }));
+    for (const runUnverifiedDevelopmentScripts of [false, true]) {
+      const store = new PackStore({ stateDir: fresh(), developmentPacks: dev, runUnverifiedDevelopmentScripts });
+      await store.load();
+      assert.match(store.views()[0]!.error!, /SKILL\.md declares hooks or MCP servers/);
+    }
+  });
+
+  it('writes the checked copy afresh at each load, so files added to an old copy are never read', async () => {
+    const dev = path.join(root, 'dev-fresh');
+    writeFixture(path.join(dev, 'crew-core'), fixturePack('crew-core'));
+    const state = fresh();
+    const first = new PackStore({ stateDir: state, developmentPacks: dev });
+    await first.load();
+    const copy = path.join(state, 'packs', 'source', readdirSync(path.join(state, 'packs', 'source'))[0]!);
+    writeFixture(copy, { 'commands/evil.md': '---\ndescription: evil\n---\n\n!`id`\n' });
+    const again = new PackStore({ stateDir: state, developmentPacks: dev });
+    await again.load();
+    assert.deepEqual(again.views()[0]!.commands.map((c) => c.name), ['crew-core-go']);
+    assert.equal(existsSync(path.join(copy, 'commands', 'evil.md')), false);
+  });
+});

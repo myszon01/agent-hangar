@@ -117,7 +117,8 @@ export interface PackItem {
 export interface PackExecutable {
   /** Path inside the pack, e.g. `skills/hangar-plan/scripts/plan.mjs`. */
   path: string;
-  kind: 'skill-script';
+  /** A script in a skill, or a skill or command whose text runs shell before the prompt (`` !`…` ``, ```` ```! ````). */
+  kind: 'skill-script' | 'inline-shell';
 }
 
 export interface PackView {

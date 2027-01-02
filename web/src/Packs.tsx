@@ -54,13 +54,13 @@ export function PackDetails({ pack }: { pack: PackView }) {
         <Items title="Agents" items={pack.agents} />
         <dt>Runs as code</dt>
         {pack.executables.length === 0 ? (
-          <dd>Nothing: no scripts, hooks or MCP servers.</dd>
+          <dd>Nothing: no scripts, shell in its text, hooks or MCP servers.</dd>
         ) : (
           <>
             {pack.source.kind === 'development' && <dd>Your own unverified scripts, allowed by runUnverifiedDevelopmentScripts in your settings:</dd>}
             {pack.executables.map((e) => (
               <dd key={e.path}>
-                <code>{e.path}</code> (a skill script the agent can run)
+                <code>{e.path}</code> {e.kind === 'inline-shell' ? '(runs shell commands from its text before the prompt is sent)' : '(a skill script the agent can run)'}
               </dd>
             ))}
           </>

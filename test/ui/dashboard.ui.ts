@@ -1289,7 +1289,7 @@ describe('dashboard (browser)', () => {
       await packs.getByText(/Your own unverified scripts, allowed by runUnverifiedDevelopmentScripts/).waitFor();
       const java = packs.locator('.pack').filter({ hasText: 'What crew-java adds' });
       await java.getByText('What crew-java adds').click();
-      await java.getByText('Nothing: no scripts, hooks or MCP servers.').waitFor();
+      await java.getByText('Nothing: no scripts, shell in its text, hooks or MCP servers.').waitFor();
 
       // A language pack brings crew-core, which then can't be unticked on its own.
       await packs.getByRole('checkbox', { name: /crew-java/ }).check();

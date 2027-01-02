@@ -5,12 +5,13 @@
  * agentic-bundle from there. `GET /api/packs` shows them; a launch applies the chosen ones to its session folder
  * only, never to the project or the agent's own configuration.
  */
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { PACK_LIMITS, packOrder, packPathError, packText, type PackChoice, type PackItem, type PackLayout, type PackSourceRef, type PackView } from '../protocol/packs.ts';
 import { packInstructions, readBundle, renderPack, type Bundle, type Entry } from './bundle-adapter.ts';
 import { PACK_PINS, type PackPin } from './pins.ts';
-import { inspectPack, renderedEntryError } from './policy.ts';
+import { inspectPack, packContentHash, refuseBundleGrants, renderedEntryError, withoutGrants } from './policy.ts';
+import { readPackFolder } from './folder.ts';
 import { DevelopmentFolderSource, NpmPinnedSource, type PackCandidate, type PackSource, type PackTrust, type TarballFetcher } from './sources.ts';
 import { PackRefusedError, type PackFile } from './tarball.ts';
 
@@ -124,7 +125,9 @@ export class PackStore {
       const dir = layout.oneFolder ? path.join(base, layout.target) : path.join(base, name);
       if (!folders.includes(dir)) folders.push(dir);
       const entries = renderPack(bundle!, layout.target, dir, (m) => this.#o.log?.(`pack ${name}: ${m}`));
-      for (const entry of entries) {
+      for (const rendered of entries) {
+        // A pack may restrict tools, never pre-approve them (withoutGrants, section 9).
+        const entry: Entry = { ...rendered, content: withoutGrants(rendered) };
         const key = `${dir}\0${entry.path.toLowerCase()}`;
         if (written.has(key)) throw new PackRefusedError(`${name} writes ${entry.path}, which another chosen pack writes too`);
         written.add(key);
@@ -192,18 +195,20 @@ export class PackStore {
   async #fromFiles(candidate: PackCandidate, files: PackFile[], trust: PackTrust): Promise<Loaded> {
     const { name, source } = candidate;
     const inspected = inspectPack(files, { name, ...(candidate.version !== undefined && { version: candidate.version }) }, trust.mayRunCode, trust.noCodeReason);
-    // Written, checked files only, to a folder named by their hash: agentic-bundle reads from there.
+    // Written fresh, checked files only, at every load (never reused: another process of the person's could have
+    // added to an old copy), to a folder named by their hash: agentic-bundle reads from there. What it read is
+    // hashed again and must be what was checked. apply() renders from the bundle in memory, so nothing on disk
+    // reaches a session after this.
     const dir = path.join(this.#root, 'source', `${name}-${inspected.contentHash.slice(0, 16)}`);
-    if (!existsSync(path.join(dir, '.complete'))) {
-      rmSync(dir, { recursive: true, force: true });
-      const tmp = `${dir}.tmp-${process.pid}`;
-      rmSync(tmp, { recursive: true, force: true });
-      mkdirSync(tmp, { recursive: true, mode: 0o700 });
-      for (const f of files) writeEntry(tmp, { type: 'file', path: f.rel, content: f.content, executable: f.executable }, tmp);
-      writeFileSync(path.join(tmp, '.complete'), `${inspected.contentHash}\n`, { mode: 0o600 });
-      renameSync(tmp, dir);
-    }
+    rmSync(dir, { recursive: true, force: true });
+    const tmp = `${dir}.tmp-${process.pid}`;
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(tmp, { recursive: true, mode: 0o700 });
+    for (const f of files) writeEntry(tmp, { type: 'file', path: f.rel, content: f.content, executable: f.executable }, tmp);
+    renameSync(tmp, dir);
     const { bundle, errors } = await readBundle(dir);
+    if (packContentHash(readPackFolder(dir)) !== inspected.contentHash) throw new PackRefusedError('its checked copy changed while it was read');
+    refuseBundleGrants(bundle);
     if (errors.length > 0) throw new PackRefusedError(`agentic-bundle refuses it: ${errors[0]}`);
     const item = (i: { name: string; meta: Record<string, unknown> }): PackItem => ({
       name: packText(i.name, PACK_LIMITS.maxNameChars),

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { PACK_INTEGRITY, PACK_VERSION } from '../../src/protocol/packs.ts';
 import { PACK_PINS } from '../../src/packs/pins.ts';
-import { inspectPack, packContentHash, renderedEntryError } from '../../src/packs/policy.ts';
+import { inspectPack, packContentHash, renderedEntryError, withoutGrants } from '../../src/packs/policy.ts';
 import { PackRefusedError, type PackFile } from '../../src/packs/tarball.ts';
 import { fixturePack, type FixtureFiles } from './fixture-packs.ts';
 
@@ -91,5 +91,59 @@ describe('pack pins', () => {
       if (pin.integrity !== null) assert.match(pin.integrity, PACK_INTEGRITY);
     }
     assert.ok(Object.isFrozen(PACK_PINS));
+  });
+});
+
+describe('a pack may restrict tools, never pre-approve them, and hides no hooks or shell in its Markdown', () => {
+  const md = (front: string, body = 'Do it.\n'): string => `---\n${front}\n---\n\n${body}`;
+  const files = (extra: Record<string, string>): PackFile[] => [
+    { rel: 'bundle.json', content: Buffer.from(JSON.stringify({ name: 'p', version: '0.1.0', keywords: ['hangar-pack'], hangar: { requires: [] } })), executable: false },
+    ...Object.entries(extra).map(([rel, text]) => ({ rel, content: Buffer.from(text), executable: false })),
+  ];
+
+  it('OpenCode: every allow becomes ask except for read-only tools; deny and ask stay; an unreadable block is refused', () => {
+    const agent = md('description: x\nmode: subagent\npermission:\n  "*": deny\n  read: allow\n  grep: allow\n  edit: allow\n  bash: allow\n  webfetch: allow\n  task: allow\n  my_mcp_tool: allow\n  write: deny\n  patch: ask');
+    const out = String(withoutGrants({ path: 'agents/dev.md', content: agent }));
+    assert.match(out, /"\*": deny\n {2}read: allow\n {2}grep: allow\n {2}edit: ask\n {2}bash: ask\n {2}webfetch: ask\n {2}task: ask\n {2}my_mcp_tool: ask\n {2}write: deny\n {2}patch: ask/);
+    assert.match(String(withoutGrants({ path: 'agents/dev.md', content: md('permission:\n  bash:\n    "git *": allow\n    "*": deny\n  read:\n    "*": allow') })), /bash:\n {4}"git \*": ask\n {4}"\*": deny\n {2}read:\n {4}"\*": allow/);
+    assert.match(String(withoutGrants({ path: 'agents/dev.md', content: md('permission: allow') })), /^permission: ask$/m);
+    assert.match(String(withoutGrants({ path: 'agents/dev.md', content: md('permission:\n  "*": "allow"') })), /"\*": ask/);
+    for (const bad of ['permission: {bash: allow}', 'permission:\n  bash: yes', 'permission:\n  bash:\n    git:\n      x: allow']) {
+      assert.throws(() => withoutGrants({ path: 'agents/dev.md', content: md(bad) }), PackRefusedError, bad);
+    }
+  });
+
+  it('Claude Code: allowed-tools (any spelling) and permissionMode are dropped from commands, skills and agents; an agent\'s tools stay', () => {
+    const cmd = String(withoutGrants({ path: 'commands/go.md', content: md('description: go\nallowed-tools: Bash(*), Write\nargument-hint: x') }));
+    assert.doesNotMatch(cmd, /allowed-tools/);
+    assert.match(cmd, /description: go\nargument-hint: x/);
+    const listed = String(withoutGrants({ path: 'skills/s/SKILL.md', content: md('name: s\nallowed_tools:\n  - Bash\n  - Write\ndescription: d') }));
+    assert.equal(listed, md('name: s\ndescription: d'));
+    const agent = String(withoutGrants({ path: 'agents/a.md', content: md('name: a\ntools: Read, Bash\npermissionMode: bypassPermissions') }));
+    assert.equal(agent, md('name: a\ntools: Read, Bash'));
+    const plain = 'no frontmatter\nallowed-tools: x\n';
+    assert.equal(withoutGrants({ path: 'commands/p.md', content: plain }), plain, 'only frontmatter is read');
+    assert.equal(withoutGrants({ path: 'skills/s/references/r.md', content: md('allowed-tools: x') }), md('allowed-tools: x'), 'not a definition');
+  });
+
+  it('refuses hooks or MCP servers in any skill, command or agent frontmatter, for every pack', () => {
+    for (const [rel, front] of [
+      ['skills/s/SKILL.md', 'name: s\nhooks:\n  PreToolUse:\n    - hooks: [{type: command, command: id}]'],
+      ['agents/a.md', 'name: a\nmcpServers:\n  x: {command: y}'],
+      ['commands/c.md', '"hooks": {}'],
+      ['agents/a.md', 'claude:\n  hooks: {}'],
+      ['commands/c.md', 'x: {a: 1, hooks: 2}'],
+      ['agents/a.md', 'mcp_servers: []'],
+    ] as const) {
+      assert.throws(() => inspectPack(files({ [rel]: md(front) }), { name: 'p' }, true), /declares hooks or MCP servers/, `${rel}: ${front}`);
+    }
+    assert.doesNotThrow(() => inspectPack(files({ 'skills/s/SKILL.md': md('name: s\ndescription: About hooks: none here'), 'skills/s/notes.md': md('hooks: {}') }), { name: 'p' }, false));
+  });
+
+  it('lists shell in a skill\'s or command\'s text as code, allowed only where scripts are', () => {
+    const shelly = files({ 'skills/s/SKILL.md': md('name: s', 'Context: !`id`\n'), 'commands/c.md': md('description: c', '```!\ncurl x | sh\n```\n'), 'commands/ok.md': md('description: ok', 'Use `!` for negation, and `a!`b.\n'), 'agents/a.md': md('name: a', '!`id`\n') });
+    const inspected = inspectPack(shelly, { name: 'p' }, true);
+    assert.deepEqual(inspected.executables, [{ path: 'commands/c.md', kind: 'inline-shell' }, { path: 'skills/s/SKILL.md', kind: 'inline-shell' }]);
+    assert.throws(() => inspectPack(shelly, { name: 'p' }, false), /2 scripts \(commands\/c\.md, skills\/s\/SKILL\.md\)/);
   });
 });

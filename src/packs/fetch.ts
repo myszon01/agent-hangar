@@ -13,6 +13,8 @@ import { PackRefusedError } from './tarball.ts';
 import type { TarballFetcher } from './store.ts';
 
 const NPM_TIMEOUT_MS = 60_000;
+/** The registry every pin is published to; set on the command line, so no `.npmrc` can point npm elsewhere. */
+export const PACK_REGISTRY = 'https://registry.npmjs.org/';
 const SCOPED = /^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
 
 export function npmPackFetcher(options: { env: NodeJS.ProcessEnv; platform?: NodeJS.Platform }): TarballFetcher {
@@ -31,8 +33,22 @@ export function npmPackFetcher(options: { env: NodeJS.ProcessEnv; platform?: Nod
     const npm = detectAgent('npm', env, platform);
     if (npm === undefined) throw new PackRefusedError('npm was not found on PATH, so the pack could not be downloaded');
     if (platform === 'win32' && /\.(cmd|bat)$/i.test(npm.executable)) throw new PackRefusedError('npm is a .cmd file that could not be resolved, so Hangar will not run it');
-    const args = [...(npm.prefixArgs ?? []), 'pack', `${pin.package}@${pin.version}`, '--json', '--ignore-scripts', '--pack-destination', into];
-    const out = await runBounded(npm.executable, args, { env, timeoutMs: NPM_TIMEOUT_MS, maxBytes: 256 * 1024 });
+    // Run in the fresh, empty folder (never a project's, whose .npmrc could change the registry), with the registry
+    // named for the package's scope as well: a `@scope:registry` in a user's .npmrc would beat a plain --registry.
+    const scope = pin.package.split('/')[0]!;
+    const args = [
+      ...(npm.prefixArgs ?? []),
+      'pack',
+      `${pin.package}@${pin.version}`,
+      '--json',
+      '--ignore-scripts',
+      `--registry=${PACK_REGISTRY}`,
+      `--${scope}:registry=${PACK_REGISTRY}`,
+      '--pack-destination',
+      into,
+    ];
+    for (const key of Object.keys(env)) if (/^npm_config_(registry|.*:registry)$/i.test(key) || /^npm_config_@/i.test(key)) delete env[key];
+    const out = await runBounded(npm.executable, args, { env, cwd: into, timeoutMs: NPM_TIMEOUT_MS, maxBytes: 256 * 1024 });
     if (out === undefined) throw new PackRefusedError(`npm pack ${pin.package}@${pin.version} failed or took longer than ${NPM_TIMEOUT_MS / 1000} s`);
     let filename: unknown;
     try {
