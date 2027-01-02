@@ -217,7 +217,7 @@ describe('pack store: development folders and applying to a session', () => {
     writeFixture(path.join(meet, 'crew-a-b'), fixturePack('crew-a-b', { extra: { 'skills/x/SKILL.md': '---\nname: x\ndescription: b\n---\n' } }));
     const meeting = new PackStore({ stateDir: fresh(), developmentPacks: meet });
     await meeting.load();
-    assert.throws(() => meeting.apply(['crew-a', 'crew-a-b'], { target: 'opencode', oneFolder: true }, session), (e: unknown) => e instanceof PackRefusedError && /another chosen pack/.test(e.message));
+    assert.throws(() => meeting.apply(['crew-a', 'crew-a-b'], { target: 'opencode', oneFolder: true }, session), (e: unknown) => e instanceof PackRefusedError && /crew-a and crew-a-b both add a skill named "crew-a-b-x"/.test(e.message));
   });
 
   it('namespaces OpenCode and pi names as <pack>-<name>, with the skill folder, its name: and each agent\'s skills', async () => {
@@ -276,6 +276,23 @@ describe('pack store: development folders and applying to a session', () => {
     assert.equal(namespacedName('@acme/crew-java', 'java'), 'crew-java-java', 'only a prefix with something after it');
     assert.equal(namespacedName('crew', 'crew-x'), 'crew-x');
     assert.equal(namespacedName('crew-java', 'javascript-x'), 'crew-java-javascript-x', 'a whole word only');
+  });
+
+  it('refuses two packs of a session that add one namespaced name, in pi as in OpenCode', async () => {
+    const dev4 = path.join(root, 'dev-ns-across');
+    writeFixture(path.join(dev4, 'crew'), fixturePack('crew', { extra: { 'skills/java-x/SKILL.md': '---\nname: java-x\ndescription: a\n---\n\nA.\n' } }));
+    writeFixture(path.join(dev4, 'crew-java'), fixturePack('crew-java', { extra: { 'skills/x/SKILL.md': '---\nname: x\ndescription: b\n---\n\nB.\n' } }));
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev4 });
+    await store.load();
+    for (const layout of [{ target: 'pi', oneFolder: false }, { target: 'opencode', oneFolder: true }] as const) {
+      assert.throws(() => store.apply(['crew', 'crew-java'], layout, fresh()), /crew and crew-java both add a skill named "crew-java-x"/, layout.target);
+    }
+    assert.doesNotThrow(() => store.apply(['crew', 'crew-java'], { target: 'claude', oneFolder: false }, fresh()), 'Claude Code keeps them apart itself');
+    store.noteLaunch(['crew'], 'no');
+    assert.equal(store.views().find((v) => v.name === 'crew')!.lastRefusal, 'no', 'the card says why');
+    assert.equal(store.views().find((v) => v.name === 'crew-java')!.lastRefusal, undefined);
+    store.noteLaunch(['crew'], undefined);
+    assert.equal(store.views().find((v) => v.name === 'crew')!.lastRefusal, undefined, 'a launch that works clears it');
   });
 
   it('refuses a pack two of whose items would get one namespaced name', async () => {

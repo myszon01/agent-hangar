@@ -87,6 +87,7 @@ export class PackStore {
   readonly #o: PackStoreOptions;
   readonly #source: PackSource;
   #packs = new Map<string, Loaded>();
+  readonly #refusals = new Map<string, string>();
   #loading: Promise<void> | undefined;
 
   constructor(options: PackStoreOptions) {
@@ -118,7 +119,17 @@ export class PackStore {
   }
 
   views(): PackView[] {
-    return [...this.#packs.values()].map((p) => p.view).sort((a, b) => (a.name < b.name ? -1 : 1));
+    return [...this.#packs.values()]
+      .map((p) => (this.#refusals.has(p.view.name) ? { ...p.view, lastRefusal: this.#refusals.get(p.view.name)! } : p.view))
+      .sort((a, b) => (a.name < b.name ? -1 : 1));
+  }
+
+  /** Why a launch with `names` was refused, for their cards (section 9); `undefined` after one that worked. */
+  noteLaunch(names: readonly string[], refusal: string | undefined): void {
+    for (const name of names) {
+      if (refusal === undefined) this.#refusals.delete(name);
+      else this.#refusals.set(name, packText(refusal, PACK_LIMITS.maxDescriptionChars * 2));
+    }
   }
 
   /** The packs `chosen` brings in, requirements first; an error names what's wrong. */
@@ -160,6 +171,8 @@ export class PackStore {
     const names: PackNames = { skills: [], commands: [], agents: [] };
     // Packs' prose names their items as written (`tester`, `/plan`); where they are renamed, the agent is told how.
     const renamed: string[] = [];
+    // Across the session's packs too: pi keeps the first of a name and OpenCode the last, so a shared name refuses.
+    const owners = new Map<string, string>();
     let total = 0;
     for (const name of resolved.order) {
       const { bundle, view } = this.#packs.get(name)!;
@@ -176,6 +189,17 @@ export class PackStore {
           ...(layout.target === 'pi' ? [] : pairs('agent', bundle!.agents, source.agents)),
         ];
         if (items.length > 0) renamed.push(`The ${name} pack's items are named differently in this session; where its text names one, use the new name:\n\n${items.map((i) => `- ${i}`).join('\n')}\n`);
+      }
+      if (source !== bundle) {
+        const kinds = [['skill', source.skills], ['command', source.commands], ...(layout.target === 'pi' ? [] : [['agent', source.agents] as const])] as const;
+        for (const [kind, list] of kinds) {
+          for (const item of list) {
+            const key = `${kind}:${item.name.toLowerCase()}`;
+            const other = owners.get(key);
+            if (other !== undefined && other !== name) throw new PackRefusedError(`${other} and ${name} both add a ${kind} named ${JSON.stringify(item.name)} in ${layout.target === 'pi' ? 'pi' : 'OpenCode'}, so they can't be used together`);
+            owners.set(key, name);
+          }
+        }
       }
       names.skills.push(...source.skills.map((s) => s.name));
       names.commands.push(...source.commands.map((c) => c.name));

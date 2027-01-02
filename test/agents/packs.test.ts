@@ -10,7 +10,7 @@ import { after, describe, it } from 'node:test';
 import { LaunchRefusedError, type LaunchInput } from '../../src/agents/adapter.ts';
 import { claudeAdapter } from '../../src/agents/claude.ts';
 import { codexAdapter } from '../../src/agents/codex.ts';
-import { OPENCODE_CONFIG_FILE, opencodeAdapter } from '../../src/agents/opencode.ts';
+import { OPENCODE_CONFIG_FILE, opencodeAdapter, opencodeResolverEnv } from '../../src/agents/opencode.ts';
 import { piAdapter } from '../../src/agents/pi.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'hangar-agent-packs-'));
@@ -52,11 +52,13 @@ describe('packs per agent', () => {
 
   it('OpenCode: refuses pack names that OpenCode itself resolves for the person, and fails closed', async () => {
     // A stand-in for `opencode debug config` / `debug skill`: prints what FAKE_OC says, as the real one would.
-    const fake = path.join(root, 'fake-opencode.mjs');
+    const fake = path.join(root, 'fake-opencode.cjs');
     writeFileSync(fake, [
       "const [sub] = process.argv.slice(3); const mode = process.env.FAKE_OC ?? '';",
       "if (mode === 'fail') process.exit(3);",
       "if (mode === 'hang') setTimeout(() => {}, 60_000);",
+      // Ignores SIGTERM and leaves a child behind that holds the output open, as a wrapper might.
+      "if (mode === 'stubborn') { process.on('SIGTERM', () => {}); const c = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'ignore'] }); require('node:fs').writeFileSync(process.env.FAKE_PID, String(c.pid)); setInterval(() => {}, 1000); }",
       "else if (mode === 'garbage') process.stdout.write('not json {');",
       "else if (sub === 'config') process.stdout.write(JSON.stringify({ provider: { x: { options: { apiKey: 'sk-secret' } } }, agent: mode === 'agent' ? { 'CREW-JAVA-DEPLOYER': {} } : { mine: {} }, mode: mode === 'mode' ? { 'crew-java-deployer': {} } : {}, command: mode === 'command' ? { 'crew-java-review': { template: 'sk-secret' } } : {} }));",
       "else process.stdout.write(JSON.stringify([{ name: mode === 'skill' ? 'crew-java-conventions' : 'customize-opencode', content: 'sk-secret' }]));",
@@ -72,6 +74,37 @@ describe('packs per agent', () => {
     }
     for (const [mode, pattern] of [['fail', /couldn't check .*debug config" failed \(exit 3\)/], ['hang', /didn't finish within 2 s/], ['garbage', /printed something Hangar can't read/]] as const) {
       assert.match((await check(mode)) ?? '', pattern, mode);
+    }
+    // A resolver that ignores SIGTERM and forks a child: the check ends at the timeout, and the group is gone soon after.
+    const pidFile = path.join(root, 'grandchild.pid');
+    const started = Date.now();
+    const stubborn = await adapter.packNameConflict!(names, { cwd: root, env: { PATH: process.env['PATH'], FAKE_OC: 'stubborn', FAKE_PID: pidFile }, install: { executable: process.execPath, prefixArgs: [fake] } });
+    assert.match(stubborn ?? '', /didn't finish within 2 s.*won't start or resume the session with its packs/);
+    assert.ok(Date.now() - started < 4000, `answered in ${Date.now() - started} ms`);
+    const grandchild = Number(readFileSync(pidFile, 'utf8'));
+    const alive = (): boolean => {
+      try {
+        process.kill(grandchild, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    for (let i = 0; i < 100 && alive(); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(alive(), false, 'the child it left is ended too');
+  });
+
+  it('OpenCode: the resolver gets the session\'s environment without Hangar\'s variables, and creates no config', () => {
+    const env = opencodeResolverEnv({ PATH: '/bin', HOME: '/h', AGENT_HANGAR_HOME: '/x', AGENT_HANGAR_HOOK_TOKEN: 't', OPENCODE_API_KEY: 'k' });
+    assert.equal(env['AGENT_HANGAR_HOME'], undefined);
+    assert.equal(env['AGENT_HANGAR_HOOK_TOKEN'], undefined);
+    assert.equal(env['OPENCODE_API_KEY'], 'k', 'the person\'s own settings stay');
+    assert.equal(env['OPENCODE_DISABLE_AUTOUPDATE'], '1');
+    assert.equal(env['npm_config_fetch_retry_mintimeout'], '1000', 'the launch\'s npm backoff');
+    assert.deepEqual(JSON.parse(env['OPENCODE_CONFIG_CONTENT']!), { $schema: 'https://opencode.ai/config.json' }, 'so OpenCode creates no opencode.jsonc');
+    for (const own of [{ OPENCODE_CONFIG: '/c.json' }, { OPENCODE_CONFIG_CONTENT: '{"a":1}' }]) {
+      const kept = opencodeResolverEnv({ PATH: '/bin', ...own });
+      assert.equal(kept['OPENCODE_CONFIG_CONTENT'], own.OPENCODE_CONFIG_CONTENT, 'the person\'s own is kept as it is');
     }
   });
 

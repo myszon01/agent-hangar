@@ -200,6 +200,8 @@ describe('sessions: launch, stop, resume, remove', () => {
       await refused({ packs: ['crew-core', 'crew-core'] }, 400, /./);
       h.control.packNameConflict = 'your configuration already has an agent named "x"';
       await refused({ packs: ['crew-java'] }, 422, /packs can't be applied: your configuration already has an agent named "x"/);
+      const card = ((await h.api('GET', '/api/packs')).body['packs'] as { name: string; lastRefusal?: string }[]).find((p) => p.name === 'crew-java')!;
+      assert.match(card.lastRefusal ?? '', /already has an agent named "x"/, 'the pack\'s card says why too');
       delete h.control.packNameConflict;
       h.control.packs = false;
       await refused({ packs: ['crew-core'] }, 422, /fake: no packs/);

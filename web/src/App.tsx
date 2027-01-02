@@ -803,6 +803,13 @@ function Launcher(props: { groups: GroupModel; initialPacks: string[]; error: st
       .then((r) => setPacks(r.packs))
       .catch(() => setPacks([]));
   }, []);
+  // After a refused start, the packs' cards say why too (a pack whose names clash with the person's config).
+  useEffect(() => {
+    if (props.error === undefined) return;
+    void api<{ packs: PackView[] }>('GET', '/api/packs')
+      .then((r) => setPacks(r.packs))
+      .catch(() => undefined);
+  }, [props.error]);
   const agent = agents?.find((a) => a.kind === kind);
   // The "git clean" note for the folder, asked a moment after typing stops; only the latest answer is shown.
   const [git, setGit] = useState<{ cwd: string; text: string; warn: boolean } | undefined>();

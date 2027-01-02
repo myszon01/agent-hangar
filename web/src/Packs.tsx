@@ -112,6 +112,9 @@ export function PackPicker(props: { packs: PackView[] | undefined; chosen: strin
                 ? `Can't be used: ${pack.error}`
                 : [sentence(pack.description), pack.requires.length > 0 ? `Requires ${pack.requires.join(', ')}.` : '', required ? 'Added because a chosen pack requires it.' : ''].filter((t) => t !== '').join(' ')}
             </p>
+            {pack.error === undefined && pack.lastRefusal !== undefined && (
+              <p className="note warn" data-testid={`pack-${pack.name}-refusal`}>The last session with it wasn't started: {pack.lastRefusal}</p>
+            )}
             {pack.error === undefined && <PackDetails pack={pack} />}
           </div>
         );

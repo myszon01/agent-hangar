@@ -19,7 +19,7 @@
  * - Spend: each assistant message's `cost` (USD, from models.dev prices; cumulative per message), the latest per
  *   message summed for this run, reported when the main session goes idle.
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -222,11 +222,11 @@ export function opencodeAdapter(options: { platform?: NodeJS.Platform; resolveTi
       try {
         own = await opencodeResolvedNames(where.install, where.cwd, where.env, options.resolveTimeoutMs);
       } catch (error) {
-        return `Hangar couldn't check the pack names against your OpenCode configuration (${error instanceof Error ? error.message : 'unknown error'}), so the session can't use its packs`;
+        return `Hangar couldn't check the pack names against your OpenCode configuration (${error instanceof Error ? error.message : 'unknown error'}), so it won't start or resume the session with its packs`;
       }
       for (const [kind, list] of [['agent', names.agents], ['command', names.commands], ['skill', names.skills]] as const) {
         for (const name of list) {
-          if (own.has(`${kind}:${name.toLowerCase()}`)) return `your OpenCode configuration already has ${kind === 'agent' ? 'an' : 'a'} ${kind} named ${JSON.stringify(name)}, which OpenCode would merge with the pack's, so the session can't use its packs`;
+          if (own.has(`${kind}:${name.toLowerCase()}`)) return `your OpenCode configuration already has ${kind === 'agent' ? 'an' : 'a'} ${kind} named ${JSON.stringify(name)}, which OpenCode would merge with the pack's, so Hangar won't start or resume the session with its packs`;
         }
       }
       return undefined;
@@ -254,33 +254,108 @@ const OPENCODE_PACKS_REFUSED = 'OPENCODE_CONFIG_DIR is set in your environment, 
 
 /** How long OpenCode's own config resolver may take before the session's packs are refused (section 9). */
 export const OPENCODE_RESOLVE_TIMEOUT_MS = 15_000;
+/** After the timeout's SIGTERM, how long the resolver's process group has before SIGKILL. */
+const RESOLVE_KILL_GRACE_MS = 2_000;
+const RESOLVE_MAX_OUTPUT = 64 * 1024 * 1024;
+
+/** The environment the resolver gets: the session's, without Hangar's own variables or pack settings. */
+export function opencodeResolverEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) if (value !== undefined && !key.startsWith('AGENT_HANGAR_')) out[key] = value;
+  Object.assign(out, opencodeOfflineNpm(env), { OPENCODE_DISABLE_AUTOUPDATE: '1' });
+  // With none of these three set, OpenCode 1.19.6 creates ~/.config/opencode/opencode.jsonc (config.ts), which a
+  // session doesn't (it always has OPENCODE_CONFIG). This inline config adds nothing and, having no path, is never
+  // rewritten. The person's own, if set, is kept as it is.
+  if (!out['OPENCODE_CONFIG'] && !out['OPENCODE_CONFIG_DIR'] && !out['OPENCODE_CONFIG_CONTENT']) out['OPENCODE_CONFIG_CONTENT'] = JSON.stringify({ $schema: 'https://opencode.ai/config.json' });
+  return out;
+}
+
+/**
+ * Runs `opencode debug <sub>` and parses its JSON. It runs in a process group of its own (POSIX), and at the
+ * timeout the whole group gets SIGTERM and, 2 s later, SIGKILL; on Windows `taskkill /T /F` ends the tree. A
+ * grandchild holding the output open doesn't keep the check waiting.
+ */
+function runResolver(install: AgentInstall, sub: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const windows = process.platform === 'win32';
+    const child = spawn(install.executable, [...(install.prefixArgs ?? []), 'debug', sub], { cwd, env, detached: !windows, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let done = false;
+    const killTree = (): void => {
+      if (child.pid === undefined) return;
+      if (windows) {
+        execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => child.kill('SIGKILL'));
+        return;
+      }
+      const group = (signal: NodeJS.Signals): void => {
+        try {
+          process.kill(-child.pid!, signal);
+        } catch {
+          // The group is gone.
+        }
+      };
+      group('SIGTERM');
+      setTimeout(() => group('SIGKILL'), RESOLVE_KILL_GRACE_MS).unref();
+    };
+    const finish = (error: Error | undefined, value?: unknown): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (error !== undefined) {
+        killTree();
+        reject(error);
+      } else resolve(value);
+    };
+    const timer = setTimeout(() => finish(new Error(`OpenCode's "debug ${sub}" didn't finish within ${Math.round(timeoutMs / 1000)} s`)), timeoutMs);
+    child.stdout.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > RESOLVE_MAX_OUTPUT) finish(new Error(`OpenCode's "debug ${sub}" printed more than Hangar reads`));
+      else chunks.push(chunk);
+    });
+    child.on('error', () => finish(new Error(`OpenCode's "debug ${sub}" couldn't be started`)));
+    // On exit, not on the pipe closing: a grandchild may keep the pipe open. Its output is whatever arrived.
+    child.on('exit', (code, signal) => {
+      if (code !== 0) {
+        finish(new Error(`OpenCode's "debug ${sub}" failed${code !== null ? ` (exit ${code})` : signal !== null ? ` (${signal})` : ''}`));
+        return;
+      }
+      const parse = (): void => {
+        try {
+          finish(undefined, JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch {
+          finish(new Error(`OpenCode's "debug ${sub}" printed something Hangar can't read`));
+        }
+      };
+      // The rest of the output may come after the exit; a grandchild holding the pipe gets 1 s, then its group is ended.
+      if (child.stdout.readableEnded) parse();
+      else {
+        const late = setTimeout(() => {
+          parse();
+          killTree();
+        }, 1000);
+        child.stdout.once('end', () => {
+          clearTimeout(late);
+          parse();
+        });
+      }
+    });
+  });
+}
 
 /**
  * The agent, mode, command and skill names OpenCode itself resolves for this cwd and environment, lowercased, from
- * the pinned binary's `debug config` and `debug skill`, run with the session's cwd and the person's environment (so
- * without Hangar's pack folder or session config, and with the same npm backoff as the launch). Whatever OpenCode
- * reads is covered: global, managed and project folders, `OPENCODE_CONFIG`, `OPENCODE_CONFIG_CONTENT`, remote
- * configs, skill paths. Only the names are kept; the rest of the output (which can hold the person's keys) is never
- * logged, stored or shown. Rejects with a reason that holds no output when the resolver fails, times out or prints
- * something that doesn't parse, and the caller then refuses the packs.
+ * the pinned binary's `debug config` and `debug skill`, run with the session's cwd and environment without
+ * Hangar's variables, pack folder or session config (opencodeResolverEnv). Whatever OpenCode reads is covered:
+ * global, managed and project folders, `OPENCODE_CONFIG`, `OPENCODE_CONFIG_CONTENT`, remote configs, skill
+ * paths. Only the names are kept; the rest of the output (which can hold the person's keys) is never logged,
+ * stored or shown. Rejects with a reason that holds no output when the resolver fails, times out or prints
+ * something that doesn't parse, and the caller then refuses the launch.
  */
 export async function opencodeResolvedNames(install: AgentInstall, cwd: string, env: NodeJS.ProcessEnv, timeoutMs = OPENCODE_RESOLVE_TIMEOUT_MS): Promise<Set<string>> {
-  const runEnv: NodeJS.ProcessEnv = { ...env, ...opencodeOfflineNpm(env), OPENCODE_DISABLE_AUTOUPDATE: '1' };
-  const run = (sub: string): Promise<unknown> =>
-    new Promise((resolve, reject) => {
-      execFile(install.executable, [...(install.prefixArgs ?? []), 'debug', sub], { cwd, env: runEnv, timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true, encoding: 'utf8' }, (error, stdout) => {
-        if (error !== null) {
-          const why = error.killed || (error as { signal?: string }).signal ? `didn't finish within ${Math.round(timeoutMs / 1000)} s` : `failed${typeof error.code === 'number' ? ` (exit ${error.code})` : ''}`;
-          reject(new Error(`OpenCode's "debug ${sub}" ${why}`));
-          return;
-        }
-        try {
-          resolve(JSON.parse(stdout));
-        } catch {
-          reject(new Error(`OpenCode's "debug ${sub}" printed something Hangar can't read`));
-        }
-      });
-    });
+  const runEnv = opencodeResolverEnv(env);
+  const started = Date.now();
+  const run = (sub: string): Promise<unknown> => runResolver(install, sub, cwd, runEnv, Math.max(1, timeoutMs - (Date.now() - started)));
   // One after the other: two at once share OpenCode's state folder, and at 1.19.6 the second then fails.
   const config = await run('config');
   const skills = await run('skill');

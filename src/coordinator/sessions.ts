@@ -478,17 +478,23 @@ export class SessionManager {
     const store = this.#o.packs;
     if (store === undefined) throw new SessionError('launch_refused', 'this Hangar has no packs');
     await store.load();
+    const chosen = record.packs.map((p) => p.name);
     try {
       // By name, as Hangar has each pack now (a new pin after an upgrade, an edited development folder); the
       // record then says what this run got.
-      const applied = store.apply(record.packs.map((p) => p.name), takes.layout, sessionDir);
+      const applied = store.apply(chosen, takes.layout, sessionDir);
       // The agent's own view of the person's config decides (OpenCode merges same-named items; section 9).
       const conflict = await adapter.packNameConflict?.(applied.names, { cwd: record.cwd, env: this.#env(), install });
       if (conflict !== undefined) throw new PackRefusedError(conflict);
       record.packs = applied.choices;
+      store.noteLaunch(chosen, undefined);
       return { folders: applied.folders, ...(applied.instructionsFile !== undefined && { instructionsFile: applied.instructionsFile }) };
     } catch (error) {
-      if (error instanceof PackRefusedError) throw new SessionError('launch_refused', `the session's packs can't be applied: ${error.message}`);
+      if (error instanceof PackRefusedError) {
+        // The packs' cards say it too, not only the launcher (section 9).
+        store.noteLaunch(chosen, error.message);
+        throw new SessionError('launch_refused', `the session's packs can't be applied: ${error.message}`);
+      }
       throw error;
     }
   }

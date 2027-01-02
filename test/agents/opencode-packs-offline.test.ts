@@ -8,6 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -94,5 +95,58 @@ export const Probe = async () => {
     mkdirSync(path.join(project, '.opencode', 'skills', 'any'), { recursive: true });
     writeFileSync(path.join(project, '.opencode', 'skills', 'any', 'SKILL.md'), '---\nname: crew-java-conventions\ndescription: d\n---\nx\n');
     assert.match((await check()) ?? '', /a skill named "crew-java-conventions"/, 'a project skill');
+  });
+
+  it('the resolver leaves the person\'s config folder as it was, and writes nothing a session doesn\'t', async () => {
+    const dead = 'http://127.0.0.1:9';
+    const envOf = (home: string): Record<string, string> => ({ PATH: process.env['PATH'] ?? '', HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, '.config'), XDG_DATA_HOME: path.join(home, '.data'), XDG_CACHE_HOME: path.join(home, '.cache'), XDG_STATE_HOME: path.join(home, '.state'), HTTPS_PROXY: dead, HTTP_PROXY: dead, npm_config_registry: `${dead}/`, OPENCODE_DISABLE_MODELS_FETCH: '1' });
+    const sums = (dir: string): Record<string, string> => {
+      const out: Record<string, string> = {};
+      const walk = (d: string): void => {
+        for (const e of readdirSync(d, { withFileTypes: true })) {
+          const p = path.join(d, e.name);
+          if (e.isDirectory()) {
+            if (e.name !== 'node_modules') walk(p);
+          } else out[path.relative(dir, p)] = createHash('sha256').update(readFileSync(p)).digest('hex');
+        }
+      };
+      walk(dir);
+      return out;
+    };
+    const project = path.join(root, 'sums-project');
+    mkdirSync(project, { recursive: true });
+    const names = { agents: ['crew-java-deployer'], commands: [], skills: [] };
+    const adapter = opencodeAdapter();
+    // What OpenCode has written after any earlier start: the resolver changes nothing in it.
+    const steady = path.join(root, 'sums-steady');
+    const steadyConfig = path.join(steady, '.config', 'opencode');
+    mkdirSync(path.join(steadyConfig, 'agents'), { recursive: true });
+    writeFileSync(path.join(steadyConfig, 'opencode.json'), '{\n  "$schema": "https://opencode.ai/config.json",\n  "username": "me"\n}\n');
+    writeFileSync(path.join(steadyConfig, '.gitignore'), ['node_modules', 'package.json', 'package-lock.json', 'bun.lock', '.gitignore'].join('\n'));
+    writeFileSync(path.join(steadyConfig, 'agents', 'mine.md'), '---\ndescription: x\n---\nx\n');
+    const before = sums(steadyConfig);
+    assert.equal(await adapter.packNameConflict!(names, { cwd: project, env: envOf(steady), install: { executable: BIN! } }), undefined);
+    assert.deepEqual(sums(steadyConfig), before, 'byte for byte');
+    // From nothing, and from a config without $schema: the resolver writes what a session's start writes, no more.
+    for (const seed of [{}, { 'opencode.json': '{"username":"me"}\n' }] as Record<string, string>[]) {
+      const changed: Record<string, Record<string, string>> = {};
+      for (const who of ['resolver', 'session']) {
+        const home = path.join(root, `sums-${who}-${Object.keys(seed).length}`);
+        const config = path.join(home, '.config', 'opencode');
+        mkdirSync(config, { recursive: true });
+        for (const [f, text] of Object.entries(seed)) writeFileSync(path.join(config, f), text);
+        if (who === 'resolver') await adapter.packNameConflict!(names, { cwd: project, env: envOf(home), install: { executable: BIN! } });
+        else {
+          // OpenCode's config load with a session's settings (Hangar's OPENCODE_CONFIG), as the TUI does at start.
+          const sessionDir = path.join(root, `sums-session-dir-${Object.keys(seed).length}`);
+          mkdirSync(sessionDir, { recursive: true });
+          const spec = adapter.buildLaunch({ install: { executable: BIN! }, sessionId: 's_x', cwd: project, sessionDir, notifyCommand: [process.execPath, '-e', ''], env: envOf(home) });
+          spawnSync(BIN!, ['debug', 'config'], { cwd: project, env: { ...envOf(home), ...spec.env, OPENCODE_DISABLE_AUTOUPDATE: '1' }, encoding: 'utf8', timeout: 60_000 });
+        }
+        changed[who] = sums(config);
+      }
+      assert.deepEqual(changed['resolver'], changed['session'], JSON.stringify(Object.keys(seed)));
+      assert.ok(!('opencode.jsonc' in changed['resolver']!), 'no opencode.jsonc');
+    }
   });
 });

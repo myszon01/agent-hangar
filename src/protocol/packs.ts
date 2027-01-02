@@ -140,6 +140,8 @@ export interface PackView {
   verified: boolean;
   /** Set when the pack can't be used; the dashboard shows it on the pack's card, and the launcher won't offer it. */
   error?: string;
+  /** Why the last launch or resume with this pack was refused (e.g. its names clash with the person's OpenCode config); cleared by one that works. */
+  lastRefusal?: string;
 }
 
 /**
