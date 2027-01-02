@@ -163,8 +163,20 @@ const GRANT_KEYS = /^(hooks|mcp[-_]?servers|mcp)$/i;
 const PREAPPROVE_KEYS = /^(allowed[-_ ]?tools|permission[-_ ]?mode)$/i;
 /** A YAML merge key: Claude Code's parser merges even a quoted `"<<"`. */
 const MERGE_KEY = /^<</;
-/** OpenCode tools that only read, whose `allow` a pack may keep; every other `allow` becomes `ask`. */
-const READ_ONLY_TOOLS = new Set(['read', 'grep', 'glob', 'list', 'todoread', 'todowrite']);
+/**
+ * OpenCode 1.19.6's permissions for its own tools (its `PermissionConfig` schema and the tools' `ask` calls; `edit`
+ * covers `write` and `apply_patch`, and the rest are listed in case a later version checks them under their own
+ * name). A pack agent whose permission denies `"*"` gets an explicit `deny` for each of these it doesn't list,
+ * instead of the `"*"`, so the tools it lists fall through to the person's own rules and OpenCode's defaults.
+ */
+const OPENCODE_TOOLS = ['bash', 'edit', 'write', 'patch', 'apply_patch', 'read', 'grep', 'glob', 'list', 'lsp', 'task', 'skill', 'question', 'todoread', 'todowrite', 'webfetch', 'websearch', 'codesearch'];
+/**
+ * Built-in agent names a pack agent may not take, compared without case: OpenCode 1.19.6's (`build`, `plan`,
+ * `general`, `explore`, `compaction`, `title`, `summary`, from its agent table; a config agent of the same name is
+ * merged into the built-in one), and Claude Code 2.1.358's (which namespaces plugin agents, so this is a second
+ * line). A name is the file's path under `agents/` without `.md`, and its `name:` if it has one.
+ */
+const BUILTIN_AGENTS = new Set(['build', 'plan', 'general', 'explore', 'compaction', 'title', 'summary', 'general-purpose', 'statusline-setup', 'claude-code-guide', 'output-style-setup']);
 
 type DefinitionKind = 'skill' | 'command' | 'agent';
 
@@ -196,6 +208,14 @@ function kindOf(rel: string): DefinitionKind | undefined {
   return undefined;
 }
 
+/** Refuses a pack agent that would take a built-in agent's name. */
+function refuseBuiltinAgent(rel: string, data: Record<string, unknown>): void {
+  if (kindOf(rel) !== 'agent') return;
+  const names = [rel.replace(/^agents\//i, '').replace(/\.md$/i, ''), ...(typeof data.name === 'string' ? [data.name] : [])];
+  const taken = names.find((n) => BUILTIN_AGENTS.has(n.toLowerCase()));
+  if (taken !== undefined) throw new PackRefusedError(`${rel} is named ${JSON.stringify(taken)}, which is a built-in agent's name, so Hangar refuses it`);
+}
+
 /** True when `text` could run shell from its text in some agent. */
 export function hasInlineShell(text: string): boolean {
   return INLINE_SHELL.test(text);
@@ -222,7 +242,7 @@ export function unsafeFileRefs(text: string): string[] {
     }
     if (/[\w`]/.test(prev) || run === '') continue;
     const core = run.replace(/[.,;:!?)\]}>*_`]+$/, '');
-    if (run.includes('\\') || /["']/.test(run) || !SAFE_REF.test(core) || core.split('/').includes('..')) out.push(run.slice(0, 60));
+    if (run.includes('\\') || /["']/.test(run) || !SAFE_REF.test(core) || core.split('/').includes('..')) out.push((core || run).slice(0, 60));
   }
   return out;
 }
@@ -266,6 +286,7 @@ function parseDefinition(rel: string, raw: string): ParsedDefinition {
   try {
     parsed = parseFrontmatter(text);
   } catch (error) {
+    if (/^[ \t]*["']?<<["']?[ \t]*:/m.test(text)) throw new PackRefusedError(`${rel} has a YAML merge key (<<), which Hangar refuses`);
     throw new PackRefusedError(`${rel} has frontmatter Hangar can't read (${error instanceof Error ? error.message.slice(0, 120) : 'unreadable'})`);
   }
   const hasFrontmatter = parsed.body !== text;
@@ -306,6 +327,7 @@ export function markdownCode(files: readonly PackFile[]): PackExecutable[] {
     const text = f.content.toString('utf8');
     const { data } = parseDefinition(f.rel, text);
     refuseGrants(f.rel, data);
+    refuseBuiltinAgent(f.rel, data);
     const refs = unsafeFileRefs(text);
     if (refs.length > 0) throw new PackRefusedError(`${f.rel} has an @ reference that isn't a plain relative path (@${refs[0]}), which Hangar refuses`);
     if (hasInlineShell(text)) found.push({ path: f.rel, kind: 'inline-shell' });
@@ -323,8 +345,9 @@ export function refuseBundleGrants(bundle: { skills: { name: string; meta: Recor
 /**
  * A rendered definition rebuilt from an allowlist, for `target`: parsed with agentic-bundle's parser, it keeps only
  * the keys KEPT_KEYS lists for its agent and kind (so `allowed-tools`, `permissionMode`, a merge key and anything
- * unknown are dropped), each a plain string or a list of plain strings, and OpenCode's `permission` rebuilt with
- * every non-read-only `allow` made `ask`. Any other value (a nested map, a number, a boolean) refuses the pack, in
+ * unknown are dropped), each a plain string or a list of plain strings, and OpenCode's `permission` rebuilt to hold
+ * only `deny` (denyOnly). An OpenCode agent must be a subagent, and no agent may take a built-in one's name. Any
+ * other value (a nested map, a number, a boolean) refuses the pack, in
  * a kept key or a dropped one. The frontmatter is then written by Hangar alone: `---` fences, LF, no byte order
  * mark, only keys and double-quoted strings it produced, and parsed once more to check it reads back the same.
  */
@@ -336,12 +359,17 @@ export function withoutGrants(entry: { path: string; content: string | Buffer },
   if (!hasFrontmatter) return body;
   // Hooks and servers refuse; allowed-tools (which render writes from a command's tools) is simply not kept.
   if (keyIn(data, GRANT_KEYS) !== undefined) throw new PackRefusedError(`${entry.path} declares hooks or MCP servers, which Hangar refuses`);
+  refuseBuiltinAgent(entry.path, data);
   const kept = KEPT_KEYS[target][kind];
+  const opencodeAgent = target === 'opencode' && kind === 'agent';
+  if (opencodeAgent && data.mode !== undefined && data.mode !== 'subagent') {
+    throw new PackRefusedError(`${entry.path} is an OpenCode ${JSON.stringify(data.mode).slice(0, 20)} agent, which Hangar refuses: a pack's agents run only as subagents`);
+  }
   const clean: [string, string | string[] | Record<string, unknown>][] = [];
   for (const [key, value] of Object.entries(data)) {
-    const isPermission = target === 'opencode' && kind === 'agent' && key === 'permission';
-    if (isPermission) {
-      clean.push([key, safePermission(entry.path, value) as Record<string, unknown>]);
+    if (opencodeAgent && key === 'permission') {
+      const rules = denyOnly(entry.path, value);
+      if (Object.keys(rules).length > 0) clean.push([key, rules]);
       continue;
     }
     if (value === null || value === undefined) continue;
@@ -349,6 +377,7 @@ export function withoutGrants(entry: { path: string; content: string | Buffer },
     if (!plain) throw new PackRefusedError(`${entry.path} has frontmatter ${JSON.stringify(key).slice(0, 40)} that isn't a string or a list of strings, which Hangar refuses`);
     if (kept.includes(key)) clean.push([key, value as string | string[]]);
   }
+  if (opencodeAgent && data.mode === undefined) clean.push(['mode', 'subagent']);
   const out = `---\n${clean.map(([k, v]) => emitYaml(k, v)).join('\n')}\n---\n\n${body.replace(/^\n+/, '')}`;
   const back = parseDefinition(entry.path, out);
   if (JSON.stringify(back.data) !== JSON.stringify(Object.fromEntries(clean)) || back.body !== body.replace(/^\n+/, '')) {
@@ -359,7 +388,10 @@ export function withoutGrants(entry: { path: string; content: string | Buffer },
 
 /** A YAML double-quoted scalar: JSON's escapes, plus \u escapes for the line and format characters YAML treats apart. */
 function yamlString(s: string): string {
-  return JSON.stringify(s).replace(/[\u0080-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff0-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  if (/\p{Cs}/u.test(s)) throw new PackRefusedError(`frontmatter text ${JSON.stringify(s.slice(0, 30))} has a lone surrogate, which Hangar refuses`);
+  // Claude Code 2.1.358 ends frontmatter at the first "---" anywhere (`^---\s*\n([\s\S]*?)---`), so none is written.
+  return JSON.stringify(s)
+    .replace(/-(?=--)|(?<=--)-|(?<=-)-(?=-)/g, '\\u002d').replace(/[\u0080-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff0-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 function emitYaml(key: string, value: string | string[] | Record<string, unknown>, indent = ''): string {
@@ -371,26 +403,42 @@ function emitYaml(key: string, value: string | string[] | Record<string, unknown
   return `${k}\n${entries.map(([ik, iv]) => emitYaml(ik, iv as string | Record<string, unknown>, `${indent}  `)).join('\n')}`;
 }
 
-function action(rel: string, value: unknown, tool: string): string {
+function readAction(rel: string, value: unknown): 'allow' | 'ask' | 'deny' {
   if (value !== 'allow' && value !== 'ask' && value !== 'deny') throw new PackRefusedError(`${rel} has an OpenCode permission Hangar can't read (${JSON.stringify(value)?.slice(0, 40)})`);
-  return value === 'allow' && !READ_ONLY_TOOLS.has(tool.toLowerCase()) ? 'ask' : value;
+  return value;
 }
 
-/** An OpenCode `permission` with every non-read-only `allow` made `ask`: an action, or tools to an action or patterns. */
-function safePermission(rel: string, value: unknown): unknown {
-  if (!isObject(value)) return action(rel, value, '*');
+/**
+ * A pack agent's OpenCode `permission`, kept to `deny` rules alone. OpenCode 1.19.6 appends an agent's rules after
+ * its defaults and the person's own and takes the last match, so any `allow` or `ask` from a pack would beat the
+ * person's `deny` (and the default `*.env: ask`). So `allow` and `ask` are dropped, leaving those tools to the
+ * person's rules; a pattern map keeps only its `deny` patterns; and a `"*": "deny"` (which is how agentic-bundle
+ * writes "only these tools") becomes a `deny` for each of OPENCODE_TOOLS the agent doesn't otherwise name, because a
+ * `"*"` would also deny the tools it lists. MCP and plugin tools the agent doesn't list then follow the person's
+ * rules: a restriction lost, never a grant.
+ */
+function denyOnly(rel: string, value: unknown): Record<string, unknown> {
+  const rules: Record<string, unknown> = isObject(value) ? value : { '*': value };
   const out: Record<string, unknown> = {};
-  for (const [tool, rule] of Object.entries(value)) {
+  let denyRest = false;
+  for (const [tool, rule] of Object.entries(rules)) {
     if (!isObject(rule)) {
-      out[tool] = action(rel, rule, tool);
+      if (readAction(rel, rule) !== 'deny') continue;
+      if (tool === '*') denyRest = true;
+      else out[tool] = 'deny';
       continue;
     }
     const patterns: Record<string, unknown> = {};
     for (const [pattern, a] of Object.entries(rule)) {
       if (isObject(a) || Array.isArray(a)) throw new PackRefusedError(`${rel} has an OpenCode permission nested deeper than Hangar reads`);
-      patterns[pattern] = action(rel, a, tool);
+      if (readAction(rel, a) === 'deny') patterns[pattern] = 'deny';
     }
-    out[tool] = patterns;
+    if (Object.keys(patterns).length > 0) out[tool] = patterns;
+  }
+  if (denyRest) {
+    const named = new Set(Object.keys(rules).map((t) => t.toLowerCase()));
+    if (named.has('edit')) ['write', 'patch', 'apply_patch'].forEach((t) => named.add(t));
+    for (const tool of OPENCODE_TOOLS) if (!named.has(tool)) out[tool] = 'deny';
   }
   return out;
 }

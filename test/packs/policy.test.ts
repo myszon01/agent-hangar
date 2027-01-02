@@ -105,16 +105,54 @@ describe('a pack may restrict tools, never pre-approve them, and hides no hooks,
     assert.throws(() => inspectPack(files(extra), { name: 'p' }, true), pattern, note);
   };
 
-  it('OpenCode: every allow becomes ask except for read-only tools; deny and ask stay; an unreadable permission is refused', () => {
-    const out = rewrite('agents/dev.md', md('description: x\nmode: subagent\npermission:\n  "*": deny\n  read: allow\n  grep: allow\n  edit: allow\n  bash: allow\n  webfetch: allow\n  task: allow\n  my_mcp_tool: allow\n  write: deny\n  patch: ask'), 'opencode');
-    assert.equal(out, md('"description": "x"\n"mode": "subagent"\n"permission":\n  "*": "deny"\n  "read": "allow"\n  "grep": "allow"\n  "edit": "ask"\n  "bash": "ask"\n  "webfetch": "ask"\n  "task": "ask"\n  "my_mcp_tool": "ask"\n  "write": "deny"\n  "patch": "ask"'));
-    assert.match(rewrite('agents/dev.md', md('permission:\n  bash:\n    "git *": allow\n    "*": deny\n  read:\n    "*": allow'), 'opencode'), /"bash":\n {4}"git \*": "ask"\n {4}"\*": "deny"\n {2}"read":\n {4}"\*": "allow"/);
-    assert.match(rewrite('agents/dev.md', md('permission: allow'), 'opencode'), /^"permission": "ask"$/m);
-    assert.match(rewrite('agents/dev.md', md('permission: {bash: allow, read: allow}'), 'opencode'), /"bash": "ask"/, 'a flow map is read as the agents read it');
-    for (const bad of ['permission:\n  bash: yes', 'permission:\n  bash:\n    git:\n      x: allow', 'permission: [allow]']) {
-      assert.throws(() => rewrite('agents/dev.md', md(bad), 'opencode'), PackRefusedError, bad);
+  it('OpenCode: a pack agent\'s permission keeps only deny; "*": deny becomes a deny for each tool it doesn\'t list', () => {
+    const denyRest = ['bash', 'edit', 'write', 'patch', 'apply_patch', 'read', 'grep', 'glob', 'list', 'lsp', 'task', 'skill', 'question', 'todoread', 'todowrite', 'webfetch', 'websearch', 'codesearch'];
+    const permission = (out: string): Record<string, unknown> => {
+      const m = /"permission":\n((?: {2}.*\n)+)/.exec(out);
+      if (!m) return {};
+      const rules: Record<string, unknown> = {};
+      let tool = '';
+      for (const line of m[1]!.trimEnd().split('\n')) {
+        const [, indent, k, v] = /^( +)("(?:[^"\\]|\\.)*"):(?: (.*))?$/.exec(line)!;
+        if (indent!.length === 2) {
+          tool = JSON.parse(k!);
+          rules[tool] = v === undefined ? {} : JSON.parse(v);
+        } else (rules[tool] as Record<string, unknown>)[JSON.parse(k!)] = JSON.parse(v!);
+      }
+      return rules;
+    };
+    // The reviewer's repro: tools [read] renders as {"*": deny, read: allow}; read must follow the person's rules.
+    const readOnly = rewrite('agents/dev.md', md('description: x\nmode: subagent\npermission:\n  "*": deny\n  read: allow'), 'opencode');
+    assert.deepEqual(permission(readOnly), Object.fromEntries(denyRest.filter((t) => t !== 'read').map((t) => [t, 'deny'])));
+    const mixed = permission(rewrite('agents/dev.md', md('description: x\nmode: subagent\npermission:\n  "*": deny\n  read: allow\n  edit: ask\n  bash:\n    "git *": allow\n    "rm *": deny\n  my_mcp_tool: allow\n  webfetch: deny'), 'opencode'));
+    assert.deepEqual(mixed.bash, { 'rm *': 'deny' }, 'a pattern map keeps only its deny patterns');
+    assert.equal(mixed.webfetch, 'deny');
+    for (const listed of ['read', 'edit', 'write', 'patch', 'apply_patch', 'my_mcp_tool', '*']) assert.equal(mixed[listed], undefined, listed);
+    assert.equal(mixed.glob, 'deny');
+    assert.doesNotMatch(rewrite('agents/dev.md', md('description: x\npermission:\n  bash: allow\n  read: ask'), 'opencode'), /permission/, 'allow and ask alone leave nothing');
+    assert.doesNotMatch(rewrite('agents/dev.md', md('description: x\npermission: allow'), 'opencode'), /permission/);
+    assert.deepEqual(Object.keys(permission(rewrite('agents/dev.md', md('description: x\npermission: deny'), 'opencode'))), denyRest);
+    assert.match(rewrite('agents/dev.md', md('description: x'), 'opencode'), /"mode": "subagent"/, 'no mode would make it a primary agent too');
+    for (const bad of ['permission:\n  bash: yes', 'permission:\n  bash:\n    git:\n      x: allow', 'permission: [allow]', 'mode: primary', 'mode: all']) {
+      assert.throws(() => rewrite('agents/dev.md', md(`description: x\n${bad}`), 'opencode'), PackRefusedError, bad);
     }
     assert.throws(() => rewrite('agents/dev.md', md('permission:\n  bash: allow'), 'claude'), /isn't a string or a list of strings/, 'a map is only rebuilt for OpenCode agents');
+  });
+
+  it('refuses a pack agent named like a built-in agent of OpenCode or Claude Code, by file or by name', () => {
+    for (const [rel, front] of [['agents/build.md', 'description: x'], ['agents/Plan.md', 'description: x'], ['agents/x.md', 'name: general-purpose'], ['agents/explore.md', 'name: explore'], ['agents/summary.md', 'description: x']] as const) {
+      assert.throws(() => rewrite(rel, md(front), 'opencode'), /built-in agent's name/, rel);
+      refusesPack({ [rel]: md(front) }, /built-in agent's name/, rel);
+    }
+    assert.doesNotThrow(() => inspectPack(files({ 'agents/builder.md': md('name: builder'), 'commands/build.md': md('description: b') }), { name: 'p' }, true));
+  });
+
+  it('writes no "---" and no lone surrogate into frontmatter, which Claude Code would read as its end', () => {
+    const out = rewrite('agents/a.md', md('name: a\ndescription: "agent---a, a -- b, ----"'));
+    assert.doesNotMatch(out.split('\n---\n')[0]!.slice(4), /---/);
+    assert.match(out, /"agent\\u002d\\u002d\\u002da, a -- b, \\u002d\\u002d\\u002d\\u002d"/);
+    assert.throws(() => rewrite('agents/a.md', md('name: a\ndescription: "x \\ud800 y"')), /lone surrogate/);
+    assert.equal(rewrite('agents/a.md', md('name: a\ndescription: "ok \\ud83d\\ude00"')), md('"name": "a"\n"description": "ok 😀"'));
   });
 
   it('keeps only the keys listed for each agent and kind, as double-quoted strings Hangar writes; unknown keys are dropped', () => {
@@ -142,6 +180,7 @@ describe('a pack may restrict tools, never pre-approve them, and hides no hooks,
       if (front.includes('<<')) refusesPack({ 'skills/s/SKILL.md': md(front) }, /pre-approves tools|merge key/, front);
     }
     refusesPack({ 'skills/s/SKILL.md': md('name: s\ndescription: d\n<<: *base') }, /merge key/);
+    refusesPack({ 'skills/s/SKILL.md': md('name: s\nbase: &b\n  allowed-tools: Bash(*)\n<<: *b\ndescription: d') }, /merge key/, 'a merge through an anchor is named as one');
     // An alias or a tag is text to agentic-bundle; Hangar writes it back quoted, so no YAML parser reads it as one.
     assert.equal(rewrite('skills/s/SKILL.md', md('name: s\ndescription: *base')), md('"name": "s"\n"description": "*base"'));
     assert.equal(rewrite('skills/s/SKILL.md', md('name: s\ndescription: !!str x')), md('"name": "s"\n"description": "!!str x"'));
@@ -211,7 +250,7 @@ describe('a pack may restrict tools, never pre-approve them, and hides no hooks,
     }
     // Plain relative paths, agent names, emails, a bare @, and an @ after a backtick or a word character (read by neither agent).
     assert.doesNotThrow(() => inspectPack(files({ 'commands/c.md': md('description: c', 'Read @src/index.ts, @docs/plan.md. Ask @reviewer (@crew-core). Mail a@b.c, meet @ noon; `@Nullable`/`@NonNull`, `@/etc/x`.\n') }), { name: 'p' }, true));
-    assert.equal(renderedTextError('commands/c.md', 'x @/etc/passwd', false), 'commands/c.md has an @ reference that isn\'t a plain relative path (@/etc/passwd)');
+    assert.equal(renderedTextError('commands/c.md', 'Read @/etc/passwd.', false), 'commands/c.md has an @ reference that isn\'t a plain relative path (@/etc/passwd)');
     assert.match(renderedTextError('skills/s/SKILL.md', 'x @"../y"', true)!, /plain relative path/);
     assert.match(renderedTextError('skills/s/SKILL.md', 'x!`id`', false)!, /did not list/);
     assert.equal(renderedTextError('skills/s/SKILL.md', 'x!`id`', true), undefined);

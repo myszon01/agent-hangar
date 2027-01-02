@@ -300,7 +300,7 @@ describe('pack store: every rendered entry is checked before it is written', () 
 });
 
 describe('pack store: what a session gets restricts tools and never pre-approves them', () => {
-  it('OpenCode agents ask before bash or edit; Claude Code commands lose allowed-tools; agents keep tools', async () => {
+  it('OpenCode agents get only deny rules, so listed tools follow the person\'s own; Claude Code commands lose allowed-tools; agents keep tools', async () => {
     const dev = path.join(root, 'dev-grants');
     writeFixture(path.join(dev, 'crew-core'), fixturePack('crew-core', {
       extra: {
@@ -315,11 +315,11 @@ describe('pack store: what a session gets restricts tools and never pre-approves
     assert.equal(store.views()[0]!.error, undefined);
     const oc = store.apply(['crew-core'], { target: 'opencode', oneFolder: true }, mkdtempSync(path.join(root, 'sess-')));
     const agent = readFileSync(path.join(oc.folders[0]!, 'agents', 'crew-core-helper.md'), 'utf8');
-    assert.match(agent, /"permission":/);
-    assert.match(agent, /"bash": "ask"/);
-    assert.match(agent, /"edit": "ask"/);
-    assert.match(agent, /"read": "allow"/);
-    assert.doesNotMatch(agent, /"(bash|edit|write)": "allow"/);
+    assert.match(agent, /"permission":\n {2}"glob": "deny"\n/);
+    assert.match(agent, /"webfetch": "deny"/);
+    assert.doesNotMatch(agent, /"(allow|ask)"/);
+    assert.doesNotMatch(agent, /"(\*|read|grep|bash|edit|write)":/, 'the listed tools and "*" are left to the person\'s rules');
+    assert.match(agent, /"mode": "subagent"/);
     const cl = store.apply(['crew-core'], { target: 'claude', oneFolder: false }, mkdtempSync(path.join(root, 'sess-')));
     const cmd = readFileSync(path.join(cl.folders[0]!, 'commands', 'crew-core-go.md'), 'utf8');
     assert.doesNotMatch(cmd, /allowed-tools/i);
