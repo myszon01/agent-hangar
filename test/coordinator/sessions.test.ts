@@ -198,6 +198,9 @@ describe('sessions: launch, stop, resume, remove', () => {
       await refused({ packs: ['crew-nope'] }, 422, /no pack named crew-nope/);
       await refused({ packs: ['../x'] }, 400, /./);
       await refused({ packs: ['crew-core', 'crew-core'] }, 400, /./);
+      h.control.packNameConflict = 'your configuration already has an agent named "x"';
+      await refused({ packs: ['crew-java'] }, 422, /packs can't be applied: your configuration already has an agent named "x"/);
+      delete h.control.packNameConflict;
       h.control.packs = false;
       await refused({ packs: ['crew-core'] }, 422, /fake: no packs/);
       assert.deepEqual(((await h.api('GET', '/api/agents')).body['agents'] as { packs: unknown }[])[0]!.packs, { supported: false, reason: 'fake: no packs' });

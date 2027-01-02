@@ -1266,7 +1266,7 @@ describe('dashboard (browser)', () => {
     allPaths.add(dir);
     const dev = path.join(root, 'dev-packs');
     writeFixture(path.join(dev, 'crew-core'), fixturePack('crew-core', { scripts: true }));
-    writeFixture(path.join(dev, 'crew-java'), fixturePack('crew-java', { requires: ['crew-core'] }));
+    writeFixture(path.join(dev, 'crew-java'), fixturePack('crew-java', { requires: ['crew-core'], extra: { 'agents/deployer.md': '---\nname: deployer\ndescription: Deploys.\n---\n\nDeploy.\n' } }));
     // Markup in a pack's text stays text.
     writeFixture(path.join(dev, 'crew-html'), fixturePack('crew-html', { manifest: { description: '<img src=x onerror="window.__packXss=1">' } }));
     writeFixture(path.join(dev, 'crew-bad'), fixturePack('crew-bad', { extra: { 'hooks/hooks.json': '{}' } }));
@@ -1294,6 +1294,8 @@ describe('dashboard (browser)', () => {
       const java = packs.locator('.pack').filter({ hasText: 'What crew-java adds' });
       await java.getByText('What crew-java adds').click();
       await java.getByText('Nothing: no scripts, shell in its text, hooks or MCP servers.').waitFor();
+      // OpenCode keys agents by name and would merge a pack's into the person's own, so the card says what it's called there.
+      await java.getByText('(in OpenCode: crew-java-deployer)').waitFor();
 
       // A language pack brings crew-core, which then can't be unticked on its own.
       await packs.getByRole('checkbox', { name: /crew-java/ }).check();

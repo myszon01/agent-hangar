@@ -378,6 +378,13 @@ export function withoutGrants(entry: { path: string; content: string | Buffer },
     if (kept.includes(key)) clean.push([key, value as string | string[]]);
   }
   if (opencodeAgent && data.mode === undefined) clean.push(['mode', 'subagent']);
+  if (kind === 'skill' && target !== 'claude') {
+    // Namespaced (store.ts): the skill goes by its folder's name, which the Agent Skills spec says it must match.
+    const folder = entry.path.split('/')[1]!;
+    const at = clean.findIndex(([k]) => k === 'name');
+    if (at >= 0) clean[at] = ['name', folder];
+    else clean.unshift(['name', folder]);
+  }
   const out = `---\n${clean.map(([k, v]) => emitYaml(k, v)).join('\n')}\n---\n\n${body.replace(/^\n+/, '')}`;
   const back = parseDefinition(entry.path, out);
   if (JSON.stringify(back.data) !== JSON.stringify(Object.fromEntries(clean)) || back.body !== body.replace(/^\n+/, '')) {

@@ -128,6 +128,11 @@ export interface AgentAdapter {
    * can't without touching the project or the person's own agent configuration (then it gets none).
    */
   packs(env: NodeJS.ProcessEnv): { layout: PackLayout } | { none: string };
+  /**
+   * At launch, after the packs are applied: why a pack's skill, command or agent name can't be used because the
+   * person's own configuration or the project already has one (OpenCode merges them), or undefined. Reads names only.
+   */
+  packNameConflict?(names: { skills: readonly string[]; commands: readonly string[]; agents: readonly string[] }, where: { cwd: string; env: NodeJS.ProcessEnv }): string | undefined;
   /** Things the launcher should say about launching this agent here (e.g. a user setting Hangar overrides). */
   notes?(env: NodeJS.ProcessEnv): string[];
   /**

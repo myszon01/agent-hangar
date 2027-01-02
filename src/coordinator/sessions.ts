@@ -482,6 +482,8 @@ export class SessionManager {
       // By name, as Hangar has each pack now (a new pin after an upgrade, an edited development folder); the
       // record then says what this run got.
       const applied = store.apply(record.packs.map((p) => p.name), takes.layout, sessionDir);
+      const conflict = adapter.packNameConflict?.(applied.names, { cwd: record.cwd, env: this.#env() });
+      if (conflict !== undefined) throw new PackRefusedError(conflict);
       record.packs = applied.choices;
       return { folders: applied.folders, ...(applied.instructionsFile !== undefined && { instructionsFile: applied.instructionsFile }) };
     } catch (error) {

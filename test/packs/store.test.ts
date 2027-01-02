@@ -209,7 +209,44 @@ describe('pack store: development folders and applying to a session', () => {
     store.apply(['crew-a'], { target: 'claude', oneFolder: false }, session);
     store.apply(['crew-b'], { target: 'claude', oneFolder: false }, session);
     assert.deepEqual(readdirSync(path.join(session, 'packs')).sort(), ['crew-b', 'instructions.md']);
-    assert.throws(() => store.apply(['crew-a', 'crew-b'], { target: 'opencode', oneFolder: true }, session), (e: unknown) => e instanceof PackRefusedError && /another chosen pack/.test(e.message));
+    // Namespaced for OpenCode, the two "shared" skills no longer meet; names that still do are refused.
+    const both = store.apply(['crew-a', 'crew-b'], { target: 'opencode', oneFolder: true }, session);
+    assert.ok(both.names.skills.includes('crew-a-shared') && both.names.skills.includes('crew-b-shared'));
+    const meet = path.join(root, 'dev-meet');
+    writeFixture(path.join(meet, 'crew-a'), fixturePack('crew-a', { extra: { 'skills/b-x/SKILL.md': '---\nname: b-x\ndescription: a\n---\n' } }));
+    writeFixture(path.join(meet, 'crew-a-b'), fixturePack('crew-a-b', { extra: { 'skills/x/SKILL.md': '---\nname: x\ndescription: b\n---\n' } }));
+    const meeting = new PackStore({ stateDir: fresh(), developmentPacks: meet });
+    await meeting.load();
+    assert.throws(() => meeting.apply(['crew-a', 'crew-a-b'], { target: 'opencode', oneFolder: true }, session), (e: unknown) => e instanceof PackRefusedError && /another chosen pack/.test(e.message));
+  });
+
+  it('namespaces OpenCode and pi names as <pack>-<name>, with the skill folder, its name: and each agent\'s skills', async () => {
+    const dev2 = path.join(root, 'dev-ns');
+    writeFixture(path.join(dev2, 'crew-java'), fixturePack('crew-java', {
+      extra: {
+        'skills/conventions/SKILL.md': '---\nname: conventions\ndescription: c\n---\n\nRules.\n',
+        'agents/deployer.md': '---\nname: deployer\ndescription: Deploys.\ntools: [bash]\nskills: [conventions]\n---\n\nDeploy.\n',
+        'commands/review.md': '---\ndescription: Reviews.\n---\n\nReview.\n',
+      },
+    }));
+    const store = new PackStore({ stateDir: fresh(), developmentPacks: dev2 });
+    await store.load();
+    assert.equal(store.views()[0]!.error, undefined);
+    const oc = store.apply(['crew-java'], { target: 'opencode', oneFolder: true }, fresh());
+    const dir = oc.folders[0]!;
+    assert.ok(oc.names.agents.includes('crew-java-deployer') && oc.names.commands.includes('crew-java-review') && oc.names.skills.includes('crew-java-conventions'), JSON.stringify(oc.names));
+    assert.ok(!existsSync(path.join(dir, 'agents', 'deployer.md')) && !existsSync(path.join(dir, 'commands', 'review.md')));
+    assert.match(readFileSync(path.join(dir, 'skills', 'crew-java-conventions', 'SKILL.md'), 'utf8'), /^"name": "crew-java-conventions"$/m);
+    const agent = readFileSync(path.join(dir, 'agents', 'crew-java-deployer.md'), 'utf8');
+    assert.ok(agent.includes(path.join(dir, 'skills', 'crew-java-conventions').replaceAll('\\', '/')) || agent.includes(path.join(dir, 'skills', 'crew-java-conventions')), agent);
+    assert.doesNotMatch(agent, /"name":/, 'OpenCode names an agent by its file, which a name: would override');
+    assert.ok(existsSync(path.join(dir, 'commands', 'crew-java-review.md')));
+    const pi = store.apply(['crew-java'], { target: 'pi', oneFolder: false }, fresh());
+    assert.ok(existsSync(path.join(pi.folders.at(-1)!, 'prompts', 'crew-java-review.md')));
+    assert.match(readFileSync(path.join(pi.folders.at(-1)!, 'skills', 'crew-java-conventions', 'SKILL.md'), 'utf8'), /"name": "crew-java-conventions"/);
+    assert.deepEqual(pi.names.agents, []);
+    const cl = store.apply(['crew-java'], { target: 'claude', oneFolder: false }, fresh());
+    assert.ok(existsSync(path.join(cl.folders.at(-1)!, 'agents', 'deployer.md')), 'Claude Code namespaces plugin agents itself');
   });
 
   it('reads a development folder again on reload, and removes the copies no pack uses', async () => {

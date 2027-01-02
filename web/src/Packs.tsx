@@ -3,7 +3,7 @@
  * against Hangar's pinned hash, or a development folder, not verified), what it adds, and every part of it that
  * runs as code. A pack that can't be used shows why and can't be chosen. Pack text is plain text, never HTML.
  */
-import { packOrder, type PackView } from '../../src/protocol/packs.ts';
+import { namespacedName, packOrder, type PackView } from '../../src/protocol/packs.ts';
 
 /** The packs a choice brings in, requirements first (as the coordinator will apply them), or why it can't. */
 export function packChoice(packs: readonly PackView[], chosen: readonly string[]): { ok: true; order: string[] } | { ok: false; error: string } {
@@ -19,17 +19,27 @@ export function packSourceText(pack: PackView): string {
   return `${pack.source.package}@${pack.source.version} from npm${pack.verified ? ', verified against the hash in Hangar' : ''}`;
 }
 
-function Items({ title, items }: { title: string; items: PackView['skills'] }) {
+/** `agents`: the agents a pack item is renamed in (section 9: OpenCode and pi key them by name alone). */
+function Items({ title, items, pack, agents }: { title: string; items: PackView['skills']; pack: string; agents: string }) {
   if (items.length === 0) return null;
   return (
     <>
       <dt>{title}</dt>
-      {items.map((i) => (
-        <dd key={i.name}>
-          <code>{i.name}</code>
-          {i.description !== '' && ` — ${i.description}`}
-        </dd>
-      ))}
+      {items.map((i) => {
+        const renamed = namespacedName(pack, i.name);
+        return (
+          <dd key={i.name}>
+            <code>{i.name}</code>
+            {renamed !== i.name && (
+              <>
+                {' '}
+                (in {agents}: <code>{renamed}</code>)
+              </>
+            )}
+            {i.description !== '' && ` — ${i.description}`}
+          </dd>
+        );
+      })}
     </>
   );
 }
@@ -49,9 +59,9 @@ export function PackDetails({ pack }: { pack: PackView }) {
             </dd>
           </>
         )}
-        <Items title="Skills" items={pack.skills} />
-        <Items title="Commands" items={pack.commands} />
-        <Items title="Agents" items={pack.agents} />
+        <Items title="Skills" items={pack.skills} pack={pack.name} agents="OpenCode and pi" />
+        <Items title="Commands" items={pack.commands} pack={pack.name} agents="OpenCode and pi" />
+        <Items title="Agents" items={pack.agents} pack={pack.name} agents="OpenCode" />
         <dt>Runs as code</dt>
         {pack.executables.length === 0 ? (
           <dd>Nothing: no scripts, shell in its text, hooks or MCP servers.</dd>

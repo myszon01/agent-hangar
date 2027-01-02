@@ -7,7 +7,7 @@
  */
 import { chmodSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { PACK_LIMITS, packOrder, packPathError, packText, type PackChoice, type PackItem, type PackLayout, type PackSourceRef, type PackView } from '../protocol/packs.ts';
+import { NAMESPACED_TARGETS, PACK_LIMITS, namespacedName, packOrder, packPathError, packText, type PackChoice, type PackItem, type PackLayout, type PackSourceRef, type PackView } from '../protocol/packs.ts';
 import { packInstructions, readBundle, renderPack, type Bundle, type Entry } from './bundle-adapter.ts';
 import { PACK_PINS, type PackPin } from './pins.ts';
 import { inspectPack, packContentHash, refuseBundleGrants, renderedEntryError, renderedTextError, withoutGrants } from './policy.ts';
@@ -42,6 +42,34 @@ export interface AppliedPacks {
   choices: PackChoice[];
   folders: string[];
   instructionsFile?: string;
+  /** The names the session's skills, commands and agents go by in the agent (namespaced for OpenCode and pi). */
+  names: PackNames;
+}
+
+export interface PackNames {
+  skills: string[];
+  commands: string[];
+  agents: string[];
+}
+
+/**
+ * `bundle` with every skill, command and agent named namespacedName(pack, name), and each agent's `skills` with it,
+ * so render writes `skills/<pack>-<skill>/` (the folder must match the name for the Agent Skills spec, which pi
+ * checks), `agents/<pack>-<agent>.md` and `commands/<pack>-<command>.md`.
+ */
+function namespaced(bundle: Bundle, pack: string): Bundle {
+  const ns = (n: string): string => namespacedName(pack, n);
+  const skillNames = new Set(bundle.skills.map((s) => s.name));
+  const skillsOf = (value: unknown): unknown => {
+    if (typeof value !== 'string' && !(Array.isArray(value) && value.every((v) => typeof v === 'string'))) return value;
+    return [value].flat().flatMap((s) => String(s).split(',')).map((s) => s.trim()).filter(Boolean).map((s) => (skillNames.has(s) ? ns(s) : s));
+  };
+  return {
+    ...bundle,
+    skills: bundle.skills.map((s) => ({ ...s, name: ns(s.name) })),
+    commands: bundle.commands.map((c) => ({ ...c, name: ns(c.name) })),
+    agents: bundle.agents.map((a) => ({ ...a, name: ns(a.name), meta: a.meta.skills === undefined ? a.meta : { ...a.meta, skills: skillsOf(a.meta.skills) } })),
+  };
 }
 
 /** Caps on what rendering may write for one session, checked here whatever the renderer does. */
@@ -121,13 +149,18 @@ export class PackStore {
     const folders: string[] = [];
     const written = new Set<string>();
     const instructions: string[] = [];
+    const names: PackNames = { skills: [], commands: [], agents: [] };
     let total = 0;
     for (const name of resolved.order) {
       const { bundle, view } = this.#packs.get(name)!;
       const shellListed = view.executables.some((e) => e.kind === 'inline-shell');
       const dir = layout.oneFolder ? path.join(base, layout.target) : path.join(base, name);
       if (!folders.includes(dir)) folders.push(dir);
-      const entries = renderPack(bundle!, layout.target, dir, (m) => this.#o.log?.(`pack ${name}: ${m}`));
+      const source = NAMESPACED_TARGETS.includes(layout.target) ? namespaced(bundle!, name) : bundle!;
+      names.skills.push(...source.skills.map((s) => s.name));
+      names.commands.push(...source.commands.map((c) => c.name));
+      if (layout.target !== 'pi') names.agents.push(...source.agents.map((a) => a.name));
+      const entries = renderPack(source, layout.target, dir, (m) => this.#o.log?.(`pack ${name}: ${m}`));
       for (const rendered of entries) {
         // A pack may restrict tools, never pre-approve them (withoutGrants, section 9).
         const entry: Entry = { ...rendered, content: withoutGrants(rendered, layout.target) };
@@ -149,7 +182,7 @@ export class PackStore {
       writeFileSync(instructionsFile, instructions.join('\n'), { mode: 0o600 });
     }
     const choices = resolved.order.map((name) => choiceOf(this.#packs.get(name)!.view));
-    return { choices, folders, ...(instructionsFile !== undefined && { instructionsFile }) };
+    return { choices, folders, names, ...(instructionsFile !== undefined && { instructionsFile }) };
   }
 
   async #loadAll(): Promise<void> {

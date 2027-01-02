@@ -140,6 +140,19 @@ export interface PackView {
   error?: string;
 }
 
+/**
+ * The name a pack's skill, command or agent `name` gets in the agents that key them by name alone (OpenCode, which
+ * merges a config agent or command into the person's own of the same name, and pi, where the first one loaded
+ * wins): `<pack>-<name>`, unless it already starts with that (section 9). Claude Code namespaces plugins itself.
+ */
+export function namespacedName(pack: string, name: string): string {
+  const prefix = pack.replace(/^@[^/]+\//, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return name.toLowerCase().startsWith(`${prefix}-`) ? name : `${prefix}-${name}`;
+}
+
+/** Whether `target` gets namespaced names (namespacedName). */
+export const NAMESPACED_TARGETS: readonly PackTarget[] = ['opencode', 'pi'];
+
 /** Cuts a pack's text to `max` code points, on one line: it is shown as plain text and never as HTML. */
 export function packText(value: unknown, max: number): string {
   if (typeof value !== 'string') return '';

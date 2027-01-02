@@ -1810,7 +1810,14 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
   the agent doesn't name (`bash`, `edit`, `write`, `patch`, `apply_patch`, `read`, `grep`, `glob`, `list`, `lsp`,
   `task`, `skill`, `question`, `todoread`, `todowrite`, `webfetch`, `websearch`, `codesearch`), since a `"*"` would
   also deny the ones it names. MCP and plugin tools it doesn't name then follow the person's rules: a restriction
-  lost, never a grant. Checked with OpenCode 1.19.6's `debug agent`: with the person's `read *.env: deny` and
+  lost, never a grant. So is `external_directory`, which the old `"*"` denied: a listed `read` of a file outside
+  the project now follows the person's rule, whose default is `ask`. Hangar can't deny it, because a pack agent
+  reads its skills from the session's pack folder, outside the project (the skill line agentic-bundle writes
+  names its absolute path), and OpenCode allows that folder only through its default `external_directory` rules,
+  which a later `deny` would beat; denying it with the pack folder allowed would be an `allow` of Hangar's making.
+  A pack's own `permission` map (say `edit: {"*.md": deny}`) is not passed on either: agentic-bundle writes
+  `permission` from the agent's `tools` alone, so the restriction is lost, never turned into a grant (the
+  pack-author notes in hangar-crew's README say so). Checked with OpenCode 1.19.6's `debug agent`: with the person's `read *.env: deny` and
   `bash: deny`, a pack agent listing `read` and `bash` is denied both on `.env` and `bash`; with no rules of theirs,
   `.env` asks; unlisted tools are denied. A pack's OpenCode agent must be a `subagent` (`primary` or `all` is
   refused; with no `mode` Hangar writes `subagent`, since OpenCode's default `all` would make it a primary agent),
@@ -1819,7 +1826,26 @@ shown on the pack's card, and the pack can't be chosen (`packOrder` in `src/prot
   name is merged into the built-in one, so `agents/build.md` would replace the default agent), and Claude Code
   2.1.358's `general-purpose`, `statusline-setup`, `claude-code-guide` and `output-style-setup` (Claude Code
   namespaces plugin agents, so that is a second line; its built-in list could not be read cleanly from the
-  binary). The written YAML holds only double-quoted keys and strings (JSON's escapes, plus `\u` for line and
+  binary). **In OpenCode and pi every name a pack adds is namespaced, `<pack>-<name>`** (`namespacedName` in
+  `src/protocol/packs.ts`, applied to the bundle before it is rendered: `agents/crew-java-java-developer.md`,
+  `commands/crew-core-build.md`, `skills/crew-core-hangar-plan/` with `name: crew-core-hangar-plan`, and each
+  agent's `skills` with it; a name that already starts with `<pack>-` keeps it), and the pack's card shows the
+  name each item has there. OpenCode 1.19.6 keys a config agent or command by its path under `agents/` or
+  `commands/` (a `name:` in it would win, which Hangar drops for agents and commands) and **merges** one of the
+  same name from another config folder into it: the review's pack agent `deployer` took the person's own
+  `deployer`, whose `bash: allow` then ran the pack's prompt without asking (and demoted it to a subagent). The
+  last skill of a name wins there. pi 0.73.1 merges nothing, but the first prompt or skill of a name wins, and the
+  folders Hangar passes come first, so a pack's `/review` would shadow the person's. Claude Code namespaces plugin
+  items itself (`crew-core:tester`), so its names stay. At launch, **a namespaced name that the person's own
+  OpenCode configuration or the project already uses refuses the session's packs** (`packNameConflict` in
+  `src/agents/opencode.ts`): Hangar reads names only (agent, mode and command files by path or `name:`, the
+  `name:` of skills, including `.claude/skills` and `.agents/skills`, and the `agent`, `mode` and `command` keys
+  of `opencode.json`/`opencode.jsonc`) from the global config folder, `~/.opencode`, and every `.opencode`
+  folder and config file from the cwd up, and says which file has it; nothing else in those files is read out
+  or logged. Checked with the review's repro and OpenCode 1.19.6: the person's `deployer` keeps its prompt, mode
+  and rules, the pack's `crew-java-deployer` asks before `bash` (the person's global `ask`), and a `deployer` of
+  the person's named `crew-java-deployer` refuses the launch. Packs' prose refers to roles (`tester`), which the
+  agent matches to the namespaced subagents as Claude Code does to `crew-core:tester`. The written YAML holds only double-quoted keys and strings (JSON's escapes, plus `\u` for line and
   format characters), so an anchor, alias or tag in a value is plain text to any parser. It never contains `---`:
   Claude Code 2.1.358 ends frontmatter at the first `---` anywhere (`^---\s*\n([\s\S]*?)---`), so a value of
   `agent---a` broke the YAML and the agent lost its `tools` limit; each `-` of a run of three or more is written

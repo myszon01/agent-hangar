@@ -15,6 +15,8 @@ export interface FakeAgentControl {
   hooks: boolean;
   /** false: the fake agent takes no packs. */
   packs?: boolean;
+  /** Set: packNameConflict answers this (the person's own config already has one of the packs' names). */
+  packNameConflict?: string;
 }
 
 /** Kind `claude`, with Claude's hook parser: the fake agent reports through the real `notify`. */
@@ -30,6 +32,7 @@ export function fakeAdapters(): { adapters: AgentAdapters; control: FakeAgentCon
     noResumeReason: 'Nothing to resume: the fake agent hadn\'t started a conversation yet.',
     detect: async () => (control.installed ? { executable: process.execPath, version: 'fake' } : undefined),
     packs: () => (control.packs === false ? { none: 'fake: no packs' } : { layout: { target: 'claude', oneFolder: false } }),
+    packNameConflict: (names) => (control.packNameConflict !== undefined && names.agents.length + names.skills.length + names.commands.length > 0 ? control.packNameConflict : undefined),
     buildLaunch: ({ install, sessionDir, resume, notifyCommand, model, packs }) => ({
       argv: [
         install.executable,
