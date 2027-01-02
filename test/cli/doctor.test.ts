@@ -250,7 +250,8 @@ describe('agent-hangar doctor', () => {
           }
         }
       } finally {
-        if (unprivileged) chmodSync(path.join(home, 'hangar', 'state'), 0o700);
+        // Only the unreadable layout changed a mode; put it back so the temporary folder can be removed.
+        if (name === 'state cannot be entered') chmodSync(path.join(home, 'hangar', 'state'), 0o700);
       }
     }
   });
