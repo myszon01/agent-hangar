@@ -7,6 +7,7 @@ import { EventLog } from '../../src/coordinator/events.ts';
 import { UsageManager } from '../../src/coordinator/usage.ts';
 import { ProviderRunner, providerEnv } from '../../src/coordinator/usage-providers.ts';
 import { PackStore } from '../../src/packs/store.ts';
+import { providerMayRead } from '../../src/protocol/usage-provider.ts';
 import type { AttentionSignal } from '../../src/protocol/inbox.ts';
 import { fixturePack, writeFixture } from '../packs/fixture-packs.ts';
 
@@ -59,7 +60,11 @@ describe('usage providers (usage-provider/1)', () => {
     const [run] = seenRuns();
     assert.equal(run!.input, 'usage-provider/1\n');
     assert.deepEqual(run!.args, ['--flag']);
-    for (const n of run!.names) assert.ok(['PATH', 'HOME', 'TMPDIR', 'FAKE_SEEN', 'FAKE_ANSWER', 'MY_PROVIDER_SETTING'].includes(n) || /^(?:LANG|LC_\w+|TZ|TEMP|TMP|XDG_\w+|DBUS_SESSION_BUS_ADDRESS|HTTPS?_PROXY|NO_PROXY|https?_proxy|no_proxy|NODE_EXTRA_CA_CERTS|__CF_USER_TEXT_ENCODING)$/.test(n), `${n} reached it`);
+    // Only the allowlist and what it declared. The OS layer adds a few on its own: macOS's __CF_USER_TEXT_ENCODING, and
+    // on Windows libuv's required variables (user and system folder names, never a secret).
+    const declared = ['FAKE_SEEN', 'FAKE_ANSWER', 'MY_PROVIDER_SETTING'];
+    const systemAdded = new Set(['__CF_USER_TEXT_ENCODING', 'HOMEDRIVE', 'HOMEPATH', 'LOGONSERVER', 'SYSTEMDRIVE', 'USERDOMAIN', 'USERNAME', 'WINDIR', 'PATH', 'SYSTEMROOT', 'TEMP', 'USERPROFILE']);
+    for (const n of run!.names) assert.ok(providerMayRead(n, declared, process.platform === 'win32') || systemAdded.has(n.toUpperCase()), `${n} reached it`);
     assert.ok(!run!.names.includes('AWS_SECRET_ACCESS_KEY') && !run!.names.includes('GITHUB_TOKEN') && !run!.names.includes('AGENT_HANGAR_HOOK_TOKEN'));
     assert.equal(run!.mine, 'kept', 'a variable it declared');
     assert.ok(run!.cwd.includes(`${path.sep}source${path.sep}crew-usage-fake-`), run!.cwd);

@@ -1475,7 +1475,8 @@ provider that reports usage Hangar can't read itself, LiteLLM being the referenc
   `APPDATA`, `LOCALAPPDATA`, `SystemRoot`, `TEMP`/`TMP`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`,
   `DBUS_SESSION_BUS_ADDRESS`, `LANG`, `LC_*`, `TZ`, the proxy variables in either case and `NODE_EXTRA_CA_CERTS`;
   plus at most 8 names the provider declares in `env`, never `AGENT_HANGAR_*`), so the person's other secrets (cloud
-  keys, tokens) never reach it and the row lists what it asked for; the line
+  keys, tokens) never reach it and the row lists what it asked for (on Windows, Node's process layer also adds the
+  system's own folder and user names, such as `WINDIR` and `USERNAME`, which hold no secret); the line
   `usage-provider/1` on stdin and nothing else, in its own process group (its tree on Windows). At most one run
   of a provider at a time, on its interval; ended with everything it started at 10 s or past 64 KiB of output.
 - **The answer**, one JSON object on stdout: `{protocol: "usage-provider/1", accounts: [{id, label, windows?:
