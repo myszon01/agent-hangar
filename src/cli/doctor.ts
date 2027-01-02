@@ -8,9 +8,9 @@
  * names and states only: never a file's content or an environment variable's value, and the home directory as `~`,
  * so its output can go into a bug report.
  */
-import { accessSync, constants, existsSync, lstatSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import type { AgentAdapters } from '../agents/adapter.ts';
 import { gitBash } from '../agents/claude-statusline.ts';
@@ -24,6 +24,7 @@ import { PACK_PINS, type PackPin } from '../packs/pins.ts';
 import { readFileBounded } from '../platform/files.ts';
 import { HangarPathError, resolveHangarPaths, type HangarPaths } from '../platform/paths.ts';
 import { runBoundedDetailed } from '../platform/process.ts';
+import { absolutePathEntries } from '../platform/which.ts';
 import { resolveSettings } from '../protocol/settings.ts';
 import { STORAGE_LIMITS } from '../protocol/storage.ts';
 import { sanitizeUsageFile } from '../protocol/usage.ts';
@@ -89,9 +90,27 @@ function findSpawnHelper(platform: NodeJS.Platform, arch: string): string | unde
   return undefined;
 }
 
-/** The first version-looking token of a `--version` answer; nothing else of it is kept. */
+/**
+ * The first version of a `--version` answer, without its `v`: `1.2.3` or `1.2`, with at most a short pre-release
+ * (`-beta.1`), never build metadata (`+…`), nor part of a longer dotted run such as an IP address. Nothing else of
+ * the answer is kept.
+ */
 export function versionToken(output: string): string | undefined {
-  return /\b\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]{1,30})?\b/.exec(output.slice(0, DOCTOR_LIMITS.maxBytes))?.[0];
+  return /(?<![\w.:/@-])v?(\d{1,6}\.\d{1,6}(?:\.\d{1,6})?(?:-[0-9A-Za-z.]{1,20})?)(?![\w.])/.exec(output.slice(0, DOCTOR_LIMITS.maxBytes))?.[1];
+}
+
+/** The environment of a command doctor runs: the provider allowlist (plus `extra`), PATH with absolute entries only. */
+function commandEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, extra: readonly string[] = []): NodeJS.ProcessEnv {
+  const out = providerEnv(env, extra, platform);
+  for (const key of Object.keys(out)) if (/^path$/i.test(key) && out[key] !== undefined) out[key] = absolutePathEntries(out[key]!, platform);
+  return out;
+}
+
+/** Where doctor's commands run: a folder no other user can write to, and no project whose config they'd read. */
+export function commandCwd(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string {
+  if (platform !== 'win32') return '/';
+  const drive = env['SystemDrive'] ?? env['SYSTEMDRIVE'];
+  return drive !== undefined && /^[A-Za-z]:$/.test(drive) ? `${drive}\\` : 'C:\\';
 }
 
 /** `file` with the home directory shown as `~` (only as a whole leading path component). */
@@ -106,9 +125,9 @@ export function tildePath(file: string, home: string, platform: NodeJS.Platform)
   return sep.test(rest[0]!) ? `~${rest}` : file;
 }
 
-async function commandVersion(executable: string, prefixArgs: readonly string[], env: NodeJS.ProcessEnv): Promise<{ version?: string; error?: string }> {
-  // Run in the temporary folder, not the caller's project, whose config an agent could read at start.
-  const result = await runBoundedDetailed(executable, [...prefixArgs, '--version'], { env, cwd: tmpdir(), timeoutMs: DOCTOR_LIMITS.timeoutMs, maxBytes: DOCTOR_LIMITS.maxBytes, overflow: 'truncate' });
+async function commandVersion(executable: string, prefixArgs: readonly string[], env: NodeJS.ProcessEnv, cwd: string): Promise<{ version?: string; error?: string }> {
+  // Never in the caller's project, whose config an agent could read at start.
+  const result = await runBoundedDetailed(executable, [...prefixArgs, '--version'], { env, cwd, timeoutMs: DOCTOR_LIMITS.timeoutMs, maxBytes: DOCTOR_LIMITS.maxBytes, overflow: 'truncate' });
   if (result.kind === 'ok') {
     const version = versionToken(result.stdout);
     return version !== undefined ? { version } : { error: 'it ran, but printed no version' };
@@ -187,7 +206,8 @@ export async function runDoctor(input: DoctorInputs): Promise<DoctorReport> {
   }
 
   // Only names of the person's environment reach these commands: the provider allowlist (PATH, HOME, locale, proxy).
-  const env = providerEnv(input.env, [], platform);
+  const env = commandEnv(input.env, platform);
+  const cwd = commandCwd(platform, input.env);
   let agentsFound = 0;
   const agentChecks: Check[] = [];
   for (const adapter of input.adapters.values()) {
@@ -198,7 +218,7 @@ export async function runDoctor(input: DoctorInputs): Promise<DoctorReport> {
       continue;
     }
     agentsFound++;
-    const { version, error } = await commandVersion(install.executable, install.prefixArgs ?? [], env);
+    const { version, error } = await commandVersion(install.executable, install.prefixArgs ?? [], env, cwd);
     const where = tildePath(install.executable, home, platform);
     agentChecks.push(version !== undefined
       ? { id, label: adapter.label, status: 'ok', detail: `${version} (${where})` }
@@ -221,7 +241,7 @@ export async function runDoctor(input: DoctorInputs): Promise<DoctorReport> {
   const npm = detectAgent('npm', env, platform);
   if (npm === undefined) checks.push({ id: 'npm', label: 'npm', status: 'warn', detail: 'not found on PATH', fix: 'Hangar downloads its packs with npm; install npm (it comes with Node.js) to use them.' });
   else {
-    const { version, error } = await commandVersion(npm.executable, npm.prefixArgs ?? [], env);
+    const { version, error } = await commandVersion(npm.executable, npm.prefixArgs ?? [], env, cwd);
     checks.push(version !== undefined ? { id: 'npm', label: 'npm', status: 'ok', detail: version } : { id: 'npm', label: 'npm', status: 'warn', detail: `found, but ${error}`, fix: 'Packs need a working npm.' });
   }
 
@@ -234,10 +254,10 @@ export async function runDoctor(input: DoctorInputs): Promise<DoctorReport> {
  * folder (section 5.6): from `xdg-settings get default-web-browser`, then where that desktop file lives.
  */
 async function confinedBrowser(fullEnv: NodeJS.ProcessEnv, home: string): Promise<'snap' | 'Flatpak' | undefined> {
-  const env = providerEnv(fullEnv, ['XDG_CURRENT_DESKTOP', 'XDG_DATA_DIRS', 'DISPLAY', 'WAYLAND_DISPLAY'], 'linux');
+  const env = commandEnv(fullEnv, 'linux', ['XDG_CURRENT_DESKTOP', 'XDG_DATA_DIRS', 'DISPLAY', 'WAYLAND_DISPLAY']);
   const xdg = detectAgent('xdg-settings', env, 'linux');
   if (xdg === undefined) return undefined;
-  const result = await runBoundedDetailed(xdg.executable, ['get', 'default-web-browser'], { env, cwd: tmpdir(), timeoutMs: DOCTOR_LIMITS.timeoutMs, maxBytes: 512, overflow: 'truncate' });
+  const result = await runBoundedDetailed(xdg.executable, ['get', 'default-web-browser'], { env, cwd: '/', timeoutMs: DOCTOR_LIMITS.timeoutMs, maxBytes: 512, overflow: 'truncate' });
   if (result.kind !== 'ok') return undefined;
   const desktop = result.stdout.trim();
   if (!/^[\w.-]{1,120}\.desktop$/.test(desktop)) return undefined;
@@ -304,12 +324,50 @@ function packChecks(paths: HangarPaths | undefined, pins: Readonly<Record<string
   return checks;
 }
 
-/** Every occurrence of the home directory in `text` shown as `~`. */
-export function tildeAll(text: string, home: string, platform: NodeJS.Platform): string {
-  const trimmed = home.replace(/[\\/]+$/, '');
-  if (trimmed === '') return text;
-  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return text.replace(new RegExp(`${escaped}(?=$|[\\\\/\\s'"),:;])`, platform === 'win32' || platform === 'darwin' ? 'gi' : 'g'), '~');
+/**
+ * The spellings of the home folder that can turn up in output: as given (HOME may be unnormalized), normalized,
+ * its real path (both realpath forms: on Windows `.native` can expand an 8.3 short name, or give it), the HOME and
+ * USERPROFILE values, and on Windows each with forward slashes and as `/c/Users/…` (Git Bash, MSYS).
+ */
+export function homeAliases(home: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  const base = [home, env['HOME'], env['USERPROFILE']].filter((h): h is string => h !== undefined && h.trim() !== '');
+  const forms = new Set<string>();
+  for (const h of base) {
+    forms.add(h);
+    forms.add(p.normalize(h));
+    for (const real of [realpathSync, realpathSync.native]) {
+      try {
+        forms.add(real(h));
+      } catch {
+        // Not there: its other forms still count.
+      }
+    }
+  }
+  if (platform === 'win32') {
+    for (const f of [...forms]) {
+      forms.add(f.replace(/\\/g, '/'));
+      const drive = /^([A-Za-z]):[\\/](.*)$/.exec(f);
+      if (drive !== null) forms.add(`/${drive[1]!.toLowerCase()}/${drive[2]!.replace(/\\/g, '/')}`);
+    }
+  }
+  return [...forms].map((f) => f.replace(/[\\/]+$/, '')).filter((f) => f !== '' && f !== '/' && !/^[A-Za-z]:$/.test(f));
+}
+
+/**
+ * Every occurrence of the home folder in `text` as `~` (each of `homes`, longest first); then any other user's
+ * folder under /home, /Users or C:\Users as `<user>`, so a path that names someone (an 8.3 short name too)
+ * never goes out.
+ */
+export function tildeAll(text: string, homes: string | readonly string[], platform: NodeJS.Platform): string {
+  const caseless = platform === 'win32' || platform === 'darwin';
+  const list = (typeof homes === 'string' ? [homes] : [...homes]).map((h) => h.replace(/[\\/]+$/, '')).filter((h) => h !== '').sort((a, b) => b.length - a.length);
+  let out = text;
+  for (const h of list) {
+    const escaped = h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(`${escaped}(?=$|[\\\\/\\s'"),:;])`, caseless ? 'gi' : 'g'), '~');
+  }
+  return out.replace(/((?:^|[\s'"(=])(?:[A-Za-z]:[\\/]|\/[A-Za-z]\/|\/)(?:Users|home)[\\/])(?!<user>)[^\\/\s'"),:;]+/gi, '$1<user>');
 }
 
 export function formatReport(report: DoctorReport): string {
@@ -326,7 +384,7 @@ export function formatReport(report: DoctorReport): string {
 }
 
 /** The report as text or JSON, with the home directory shown as `~` everywhere (a last pass over the output). */
-export function renderReport(report: DoctorReport, json: boolean, home: string, platform: NodeJS.Platform): string {
+export function renderReport(report: DoctorReport, json: boolean, home: string | readonly string[], platform: NodeJS.Platform): string {
   if (!json) return tildeAll(formatReport(report), home, platform);
   const redacted: DoctorReport = { ...report, checks: report.checks.map((c) => ({ ...c, detail: tildeAll(c.detail, home, platform), ...(c.fix !== undefined && { fix: tildeAll(c.fix, home, platform) }) })) };
   return `${JSON.stringify(redacted, null, 2)}\n`;

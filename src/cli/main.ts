@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { CoordinatorRunningError, defaultAdapters, runCoordinator } from '../coordinator/main.ts';
 import { runHost } from '../host/main.ts';
 import { coordinatorHealth, CoordinatorUnreachableError, DashboardOpenError, findCoordinator, openDashboard, stopCoordinator } from './dashboard.ts';
-import { defaultDoctorInputs, hostListening, renderReport, runDoctor } from './doctor.ts';
+import { defaultDoctorInputs, homeAliases, hostListening, renderReport, runDoctor } from './doctor.ts';
 import { HangarPathError, resolveHangarPaths, type HangarPaths } from '../platform/paths.ts';
 
 /** "Claude Code, Codex, OpenCode and pi": the agents this build launches, from the adapter registry. */
@@ -245,7 +245,7 @@ export async function runAsync(argv: readonly string[], io: Io): Promise<number>
     if (argv[0] === 'doctor') {
       const inputs = defaultDoctorInputs(readVersion(), defaultAdapters());
       const report = await runDoctor(inputs);
-      io.out(renderReport(report, json, inputs.home, inputs.platform));
+      io.out(renderReport(report, json, homeAliases(inputs.home, inputs.env, inputs.platform), inputs.platform));
       return report.checks.some((c) => c.status === 'fail') ? 1 : 0;
     }
     const resolved = paths(io);

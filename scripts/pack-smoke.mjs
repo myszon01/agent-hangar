@@ -27,7 +27,7 @@ try {
     if (!files.includes(required)) throw new Error(`packed tarball is missing ${required}`);
   }
   if (!files.some((f) => /^dist\/web\/assets\/index-[A-Za-z0-9_-]+\.js$/.test(f))) throw new Error('packed tarball is missing the dashboard bundle');
-  if (files.some((f) => f.endsWith('.map') && f.startsWith('dist/web/'))) throw new Error('the dashboard bundle ships source maps');
+  if (files.some((f) => f.endsWith('.map'))) throw new Error('the package ships source maps (package.json files leaves them out)');
   const tarball = join(work, packed[0].filename);
 
   const app = join(work, 'app');

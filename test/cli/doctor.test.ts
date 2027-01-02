@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { AgentAdapter, AgentAdapters } from '../../src/agents/adapter.ts';
-import { renderReport, runDoctor, tildeAll, tildePath, versionToken, type DoctorInputs } from '../../src/cli/doctor.ts';
+import { commandCwd, homeAliases, renderReport, runDoctor, tildeAll, tildePath, versionToken, type DoctorInputs } from '../../src/cli/doctor.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'hangar-doctor-'));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -52,7 +52,7 @@ describe('agent-hangar doctor', () => {
       ['claude', fakeAgent('claude', 'Claude Code', record, 'ok')],
       ['codex', fakeAgent('codex', 'Codex', path.join(root, 'none.json'), 'missing')],
     ]) as unknown as AgentAdapters;
-    const env = { PATH: process.env['PATH'], HOME: home, USERPROFILE: home, AGENT_HANGAR_HOME: hangar, PLANTED_SECRET: PLANTED, NODE_OPTIONS: '--no-warnings', GITHUB_TOKEN: PLANTED, ...(process.platform === 'win32' && { SystemRoot: process.env['SystemRoot'], PATHEXT: process.env['PATHEXT'] }) };
+    const env = { PATH: process.env['PATH'], HOME: home, USERPROFILE: home, AGENT_HANGAR_HOME: hangar, PLANTED_SECRET: PLANTED, NODE_OPTIONS: '--no-warnings', GITHUB_TOKEN: PLANTED, ...(process.platform === 'win32' && { SystemRoot: process.env['SystemRoot'], SystemDrive: process.env['SystemDrive'], PATHEXT: process.env['PATHEXT'] }) };
     const inputs: DoctorInputs = { version: '0.1.0', adapters, env, platform: process.platform, arch: process.arch, nodeVersion: 'v24.9.0', home, ptyError: () => `the terminal module failed to load from ${home}${path.sep}node_modules\nReinstall it.` };
     const before = snapshot(root);
     const report = await runDoctor(inputs);
@@ -74,8 +74,8 @@ describe('agent-hangar doctor', () => {
     assert.deepEqual(seen.args, ['--version']);
     for (const name of ['PLANTED_SECRET', 'NODE_OPTIONS', 'GITHUB_TOKEN', 'AGENT_HANGAR_HOME']) assert.ok(!seen.names.includes(name), `${name} not passed to --version`);
     assert.ok(seen.names.includes('PATH'));
-    // macOS: the temporary folder is behind /var → /private/var, so compare real paths.
-    assert.equal(realpathSync(seen.cwd), realpathSync(tmpdir()), 'run outside any project');
+    // A folder no other user can write to, and no project: / (the system drive's root on Windows).
+    assert.equal(seen.cwd, process.platform === 'win32' ? `${process.env['SystemDrive'] ?? 'C:'}\\` : '/', 'run outside any project');
 
     for (const json of [true, false]) {
       const out = renderReport(report, json, home, process.platform);
@@ -132,10 +132,36 @@ describe('agent-hangar doctor', () => {
     assert.equal(tildePath('/home/ann/bin/claude', '/home/ann', 'linux'), '~/bin/claude');
     assert.equal(tildePath('/home/anna/bin', '/home/ann', 'linux'), '/home/anna/bin');
     assert.equal(tildePath('C:\\Users\\Ann\\AppData\\x', 'c:\\users\\ann', 'win32'), '~\\AppData\\x');
-    assert.equal(tildeAll('from /home/ann/x and "/home/ann", not /home/anna', '/home/ann', 'linux'), 'from ~/x and "~", not /home/anna');
+    assert.equal(tildeAll('from /home/ann/x and "/home/ann", not /home/anna', '/home/ann', 'linux'), 'from ~/x and "~", not /home/<user>', 'another user: not ~, and no name');
     assert.equal(versionToken('codex-cli 0.58.0\n'), '0.58.0');
     assert.equal(versionToken('2.1.3 (Claude Code)'), '2.1.3');
     assert.equal(versionToken('no version here'), undefined);
+    assert.equal(versionToken('v1.2.3'), '1.2.3');
+    assert.equal(versionToken('pi v0.9.1'), '0.9.1');
+    assert.equal(versionToken('1.2.3+sk-ant-api03-XXXX'), '1.2.3');
+    assert.equal(versionToken('1.0.0-beta.2 (x)'), '1.0.0-beta.2');
+    assert.equal(versionToken('proxy http://10.1.2.3:8080 refused'), undefined);
+    assert.equal(versionToken('connect to 192.168.1.20 failed'), undefined);
+  });
+
+  it('home redaction covers its other spellings, and other users\' folders', () => {
+    const real = mkdtempSync(path.join(root, 'realhome-'));
+    const link = path.join(root, 'linkhome');
+    symlinkSync(real, link, process.platform === 'win32' ? 'junction' : 'dir');
+    const aliases = homeAliases(`${link}/`, { HOME: `${link}//.` }, process.platform);
+    assert.ok(aliases.includes(realpathSync(real)), 'the real path');
+    assert.ok(aliases.includes(path.normalize(link)), 'the normalized path');
+    const text = `a ${realpathSync(real)}/x b ${link}/y c ${path.normalize(`${link}//.`)}`;
+    const out = tildeAll(text, aliases, process.platform);
+    assert.ok(!out.includes(real) && !out.includes(link), out);
+    // Windows forms, matched case-insensitively.
+    const win = homeAliases('C:\\Users\\Ann', {}, 'win32');
+    assert.ok(win.includes('/c/Users/Ann') && win.includes('C:/Users/Ann'));
+    assert.equal(tildeAll('x c:\\users\\ann\\a, /c/users/ann/b, C:/Users/Ann/c', win, 'win32'), 'x ~\\a, ~/b, ~/c');
+    // Anyone else's folder (an 8.3 short name too) shows no name.
+    assert.equal(tildeAll('at C:\\Users\\ANNSMI~1\\x and /home/bob/y', win, 'win32'), 'at C:\\Users\\<user>\\x and /home/<user>/y');
+    assert.equal(commandCwd('linux', {}), '/');
+    assert.equal(commandCwd('win32', { SystemDrive: 'D:' }), 'D:\\');
   });
 
   it('the CLI prints JSON with no home path and no planted value, and writes nothing', { timeout: 60_000 }, async () => {

@@ -2,7 +2,8 @@ name: Release
 
 # Push a tag like v0.1.0 on main to release agent-hangar to npm (README → Releasing). The package is *staged* on
 # npm by default and goes live once the maintainer approves it with 2FA (`npm run approve`). Run it by hand
-# (Actions → Release → Run workflow) for a dry run.
+# (Actions → Release → Run workflow) for a dry run; a real manual run is refused except on main. Only the publish
+# job holds the npm token (from the `npm` environment, README → Release steps) and an id-token.
 #
 # A tag must be created on main *after* the version commit is merged (README → Releasing): the build job refuses a
 # tag whose version isn't package.json's, or whose commit isn't on main.
@@ -43,6 +44,11 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version-file: .nvmrc
+      - name: A real manual run must be on main
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry-run && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error title=Not on main::A manual run that publishes must be on main, not $GITHUB_REF. Run it on main, or as a dry run."
+          exit 1
       - name: A tag must point at a commit on main
         if: github.ref_type == 'tag'
         run: |
@@ -89,6 +95,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: npm
     permissions:
       contents: read
       id-token: write # npm trusted publishing (OIDC), once configured
@@ -105,7 +112,8 @@ jobs:
           name: agent-hangar-tarball
           path: artifacts
       - name: npm with staged publishing
-        run: npm install -g npm@12
+        # An exact version: this job holds the token.
+        run: npm install -g npm@12.2.3 --ignore-scripts
       - name: Stage on npm (or publish, if NPM_PUBLISH_MODE=publish)
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

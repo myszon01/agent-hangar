@@ -67,6 +67,10 @@ tarball (`src/packs/pins.ts`), so those pins are filled in after the crew packag
 
 **Release steps** (in this order):
 
+0. Once, before the first release: in the repository's Settings → Environments, create the environment `npm`.
+   Under deployment branches and tags, allow the tag pattern `v*` and the branch `main`. Add the `NPM_TOKEN`
+   secret to it, then delete the repository-level `NPM_TOKEN`, so only the publish job, on a release tag or
+   `main`, can read it. Until it's moved, the repository secret still works.
 1. Merge the version pull request (it sets `version` in `package.json` and `npm-shrinkwrap.json`) into `main`.
 2. Only then create the tag, **on `main`**, from a fresh pull: `git switch main && git pull && git tag v0.1.0 &&
    git push origin v0.1.0`. Never tag the pull request's branch, or tag before the merge.
@@ -90,7 +94,7 @@ git switch main && git pull
 git tag v0.1.0 && git push origin v0.1.0
 
 # 3. Approve the staged version with 2FA (npm prompts for the code)
-npm install -g npm@12 && npm login
+npm install -g npm@12.2.3 && npm login
 npm run approve                            # `npm run approve -- --dry-run` only shows what's staged
 ```
 
