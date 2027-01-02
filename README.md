@@ -68,18 +68,20 @@ Releases are done by the maintainer. The npm package name is `package.json`'s `n
 
 1. Turn on 2FA for your npm account. Create a granular access token with read and write access that can publish
    the new package (a name not yet on npm can't be selected, so allow all packages, or the scope for a scoped
-   name); it doesn't need to bypass 2FA.
+   name), and that may publish without a 2FA code (the workflow publishes directly; with staging, below, it
+   needn't).
 2. In this repository's *Settings → Environments*, create the environment `npm`. Under deployment branches and
    tags, allow the tag pattern `v*` and the branch `main`. Add the token to it as the secret `NPM_TOKEN`, and
    delete any repository-level `NPM_TOKEN` (*Settings → Secrets and variables → Actions*), so only the publish
    job, on a release tag or `main`, can read it. (Until it's moved, a repository secret still works.)
-3. On your machine: `npm install -g npm@12.2.3 && npm login` (staged publishing and `npm run approve` need npm 12).
+3. Only for staging (below): on your machine, `npm install -g npm@12.2.3 && npm login` (`npm run approve` needs
+   npm 12).
 
 **Release steps** (in this order; Hangar Crew goes first, because Agent Hangar pins each crew pack by the sha512
 of its published tarball):
 
-1. **Hangar Crew**: release it by its own README's release steps (merge its version PR, tag `main`, `npm run
-   approve` in that repository), and check that its packages are live on npm.
+1. **Hangar Crew**: release it by its own README's release steps (merge its version PR, tag `main`; its run
+   publishes), and check that its packages are live on npm.
 2. **The pins pull request, here**: a pull request fills in `src/packs/pins.ts` with each crew pack's published
    version and sha512, each checked against npm on its own. Merge it. Pins are never edited by hand on `main`.
 3. **The version pull request, here**: it sets `version` in `package.json` and `npm-shrinkwrap.json`. Merge it
@@ -87,12 +89,13 @@ of its published tarball):
 4. **Tag `main`**, only after that merge, from a fresh pull: `git switch main && git pull && git tag v0.1.0 && git
    push origin v0.1.0`. Never tag a pull request's branch, or tag before the merge. The Release workflow checks
    that the tag is `v` plus `package.json`'s version and that its commit is on `main`, runs `npm run check`, packs
-   the tarball, runs the pack smoke test, and *stages* the tarball on npm.
-5. **Approve** it with 2FA: `npm run approve` (`npm run approve -- --dry-run` only shows what's staged).
+   the tarball, runs the pack smoke test, and **publishes** the tarball on npm with the `npm` environment's token:
+   pushing the tag is the approval.
+5. **Check** that `npm view agent-hangar version` shows the new version.
 6. **A wrong tag**: delete it (`git push origin :refs/tags/v0.1.0`, then `git tag -d v0.1.0`) and tag again.
    **Deleting a GitHub release does not delete its tag**, and a tag that stays can start the workflow again.
 
-Steps 3 to 5 as commands:
+Steps 3 and 4 as commands:
 
 ```bash
 git switch -c release/v0.1.0 origin/main
@@ -101,21 +104,22 @@ git commit -am "Release v0.1.0"
 git push -u origin release/v0.1.0          # open a PR, merge it
 
 git switch main && git pull
-git tag v0.1.0 && git push origin v0.1.0   # starts the Release workflow
-
-npm run approve                            # npm prompts for the 2FA code
+git tag v0.1.0 && git push origin v0.1.0   # starts the Release workflow, which publishes
 ```
 
 The [Release workflow](.github/workflows/release.yml) keeps the tarball as the run's `agent-hangar-tarball`
-artifact; a staged version stays off npm until you approve it. A version that is already published or staged is
-skipped, so re-running a release is safe. *Actions → Release → Run workflow* does a dry run; a manual run that
-publishes is refused except on `main`.
+artifact. A version that is already published is skipped, so re-running a release is safe; a published version
+can't be published again, so a broken one needs a new version. *Actions → Release → Run workflow* does a dry run,
+which publishes nothing; a manual run that publishes is refused except on `main`.
 
-After the first release, you can switch to npm Trusted Publishing: on npmjs.com, in the package's *Settings →
-Trusted Publisher → GitHub Actions*, enter this repository, `release.yml` and the environment `npm`. Then set the
-repository variable `NPM_PUBLISH_MODE` to `publish` (*Settings → Secrets and variables → Actions → Variables*) and
-delete the `NPM_TOKEN` secret: releases then go live when the tag is pushed, with provenance. To keep the 2FA
-approval step instead, leave `NPM_PUBLISH_MODE` unset.
+**Staging instead (opt-in):** set the repository variable `NPM_PUBLISH_MODE` to `stage` (*Settings → Secrets and
+variables → Actions → Variables*). The workflow then *stages* the tarball with `npm stage publish` (skipping a
+version already staged), and it stays off npm until you approve it with 2FA: `npm run approve` (`npm run approve
+-- --dry-run` only shows what's staged).
+
+**After v0.1: Trusted Publishing.** On npmjs.com, in the package's *Settings → Trusted Publisher → GitHub
+Actions*, enter this repository, `release.yml` and the environment `npm`; then delete the `NPM_TOKEN` secret:
+releases publish with provenance and no token.
 
 ## Security
 
